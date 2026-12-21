@@ -1,0 +1,260 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Private owner-only user profile containing account details, onboarding metadata, private PII, and social counters.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "displayName": { "type": "string" },
+        "username": { "type": "string" },
+        "bio": { "type": "string" },
+        "email": { "type": "string", "description": "PII: owner-only email address." },
+        "photoUrl": { "type": "string" },
+        "dateOfBirth": { "type": "string", "description": "PII: owner-only ISO YYYY-MM-DD date of birth (18+ verified)." },
+        "city": { "type": "string" },
+        "gender": { "type": "string", "description": "PII: owner-only optional gender selection." },
+        "interests": { "type": "array", "items": { "type": "string" } },
+        "profileCompleted": { "type": "boolean" },
+        "postsCount": { "type": "integer" },
+        "friendsCount": { "type": "integer" },
+        "joinedEventsCount": { "type": "integer" },
+        "hostedEventsCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client must submit FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "displayName", "username", "bio", "postsCount", "friendsCount", "joinedEventsCount", "hostedEventsCount", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-PII public profile card safe for social discovery without exposing email, date of birth, gender, or precise location.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "username": { "type": "string" },
+        "bio": { "type": "string" },
+        "areaLabel": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "interests": { "type": "array", "items": { "type": "string" } },
+        "discoverable": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "username", "bio", "areaLabel", "discoverable", "createdAt", "updatedAt"]
+    },
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Atomic unique username index mapping lowercase username ID to owner UID. Get-only, no list.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "updatedAt"]
+    },
+    "SocialEvent": {
+      "title": "SocialEvent",
+      "description": "Community event displayed on the social map and event directory.",
+      "type": "object",
+      "properties": {
+        "hostId": { "type": "string" },
+        "hostName": { "type": "string" },
+        "hostPhotoUrl": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "category": { "type": "string", "enum": ["BIRTHDAY", "PARTY", "FOOD", "GAMING", "SPORTS", "MOVIES", "MUSIC", "COFFEE", "TRAVEL"] },
+        "areaLabel": { "type": "string" },
+        "coarseLat": { "type": "number" },
+        "coarseLng": { "type": "number" },
+        "visibility": { "type": "string", "enum": ["PUBLIC", "PRIVATE"] },
+        "attendeeCount": { "type": "integer" },
+        "maxAttendees": { "type": "integer" },
+        "scheduledLabel": { "type": "string" },
+        "bannerUrl": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostId", "hostName", "title", "description", "category", "areaLabel", "coarseLat", "coarseLng", "visibility", "attendeeCount", "maxAttendees", "scheduledLabel", "createdAt", "updatedAt"]
+    },
+    "CompanyActivity": {
+      "title": "CompanyActivity",
+      "description": "Find Company request looking for a partner to join an activity.",
+      "type": "object",
+      "properties": {
+        "creatorId": { "type": "string" },
+        "creatorName": { "type": "string" },
+        "creatorPhotoUrl": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "activityType": { "type": "string" },
+        "category": { "type": "string", "enum": ["COFFEE", "DINNER", "PARTY", "FOOD", "SPORTS", "GAMING", "MOVIES", "TRAVEL", "WALKING"] },
+        "areaLabel": { "type": "string" },
+        "coarseLat": { "type": "number" },
+        "coarseLng": { "type": "number" },
+        "status": { "type": "string", "enum": ["OPEN", "FILLED", "CLOSED"] },
+        "neededCount": { "type": "integer" },
+        "timeLabel": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["creatorId", "creatorName", "title", "description", "activityType", "category", "areaLabel", "coarseLat", "coarseLng", "status", "neededCount", "timeLabel", "createdAt", "updatedAt"]
+    },
+    "UserAvailability": {
+      "title": "UserAvailability",
+      "description": "Opt-in Available Now presence with coarse area coordinates only.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "optedIn": { "type": "boolean" },
+        "areaLabel": { "type": "string" },
+        "coarseLat": { "type": "number" },
+        "coarseLng": { "type": "number" },
+        "mood": { "type": "string" },
+        "note": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "optedIn", "areaLabel", "coarseLat", "coarseLng", "mood", "note", "updatedAt"]
+    },
+    "SocialPost": {
+      "title": "SocialPost",
+      "description": "Social feed post shared by a user.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorUsername": { "type": "string" },
+        "authorPhotoUrl": { "type": "string" },
+        "caption": { "type": "string" },
+        "mediaType": { "type": "string", "enum": ["PHOTO", "VIDEO"] },
+        "mediaUrl": { "type": "string" },
+        "locationLabel": { "type": "string" },
+        "visibility": { "type": "string", "enum": ["PUBLIC", "FRIENDS"] },
+        "likesCount": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "authorUsername", "caption", "mediaType", "visibility", "likesCount", "commentsCount", "createdAt", "updatedAt"]
+    },
+    "EventMemory": {
+      "title": "EventMemory",
+      "description": "Saved memory attached to an event.",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string" },
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "caption": { "type": "string" },
+        "mediaUrl": { "type": "string" },
+        "visibility": { "type": "string", "enum": ["PUBLIC", "PRIVATE"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventId", "authorId", "authorName", "caption", "visibility", "createdAt"]
+    },
+    "MeetingRequest": {
+      "title": "MeetingRequest",
+      "description": "Request to meet up for an event, activity, or coffee.",
+      "type": "object",
+      "properties": {
+        "requesterId": { "type": "string" },
+        "hostId": { "type": "string" },
+        "participantUids": { "type": "array" },
+        "targetType": { "type": "string", "enum": ["EVENT", "ACTIVITY", "PERSON"] },
+        "targetId": { "type": "string" },
+        "title": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "ACCEPTED", "DECLINED", "CANCELLED"] },
+        "message": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requesterId", "hostId", "participantUids", "targetType", "targetId", "title", "status", "message", "createdAt", "updatedAt"]
+    },
+    "Friendship": {
+      "title": "Friendship",
+      "description": "Friend request or accepted friendship between two users.",
+      "type": "object",
+      "properties": {
+        "requesterId": { "type": "string" },
+        "recipientId": { "type": "string" },
+        "participantUids": { "type": "array" },
+        "status": { "type": "string", "enum": ["PENDING", "ACCEPTED", "DECLINED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requesterId", "recipientId", "participantUids", "status", "createdAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Participant-scoped chat thread metadata.",
+      "type": "object",
+      "properties": {
+        "participantUids": { "type": "array" },
+        "title": { "type": "string" },
+        "lastMessage": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["participantUids", "title", "lastMessage", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual message inside a conversation with denormalized participantUids.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "participantUids": { "type": "array" },
+        "text": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["conversationId", "senderId", "participantUids", "text", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "User-scoped notification item.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "type": { "type": "string", "enum": ["EVENT", "MEETUP", "FRIEND", "SYSTEM"] },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "type", "title", "body", "read", "createdAt"]
+    },
+    "UserReport": {
+      "title": "UserReport",
+      "description": "Safety or moderation report submitted by a signed-in user.",
+      "type": "object",
+      "properties": {
+        "reporterId": { "type": "string" },
+        "targetType": { "type": "string", "enum": ["USER", "EVENT", "ACTIVITY", "POST"] },
+        "targetId": { "type": "string" },
+        "reason": { "type": "string" },
+        "status": { "type": "string", "enum": ["OPEN", "REVIEWED", "CLOSED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["reporterId", "targetType", "targetId", "reason", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": { "schema": { "$ref": "#/entities/UserAccount" }, "description": "Private owner-only user accounts." },
+    "/publicProfiles/{userId}": { "schema": { "$ref": "#/entities/PublicProfile" }, "description": "Non-PII public profile cards." },
+    "/usernames/{username}": { "schema": { "$ref": "#/entities/UsernameReservation" }, "description": "Unique username reservation registry (no list)." },
+    "/events/{eventId}": { "schema": { "$ref": "#/entities/SocialEvent" }, "description": "Social map events." },
+    "/activities/{activityId}": { "schema": { "$ref": "#/entities/CompanyActivity" }, "description": "Find Company activity requests." },
+    "/userAvailability/{userId}": { "schema": { "$ref": "#/entities/UserAvailability" }, "description": "Opt-in Available Now presence." },
+    "/posts/{postId}": { "schema": { "$ref": "#/entities/SocialPost" }, "description": "Social feed posts." },
+    "/eventMemories/{memoryId}": { "schema": { "$ref": "#/entities/EventMemory" }, "description": "Shared event memories." },
+    "/meetings/{meetingId}": { "schema": { "$ref": "#/entities/MeetingRequest" }, "description": "Meetup requests between participants." },
+    "/friendships/{friendshipId}": { "schema": { "$ref": "#/entities/Friendship" }, "description": "Friend connections and requests." },
+    "/conversations/{conversationId}": { "schema": { "$ref": "#/entities/Conversation" }, "description": "Chat conversations." },
+    "/conversations/{conversationId}/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessage" }, "description": "Chat messages with denormalized participantUids." },
+    "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/AppNotification" }, "description": "User-scoped notifications." },
+    "/reports/{reportId}": { "schema": { "$ref": "#/entities/UserReport" }, "description": "User-submitted safety reports." }
+  }
+}

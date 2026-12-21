@@ -1,0 +1,297 @@
+package com.example
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.authentication.AuthScreen
+import com.example.authentication.signOutFromSaath
+import com.example.common.SaathBrandMark
+import com.example.common.friendlyFirestoreErrorMessage
+import com.example.models.UserAccount
+import com.example.navigation.SaathAppScaffold
+import com.example.onboarding.OnboardingRoute
+import com.example.onboarding.OnboardingValidator
+import com.example.onboarding.ProfileSetupScreen
+import com.example.onboarding.ProfileSetupViewModel
+import com.example.repositories.SaathFirestoreProvider
+import com.example.repositories.UserRepository
+import com.example.ui.theme.SaathTheme
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+
+private sealed interface OnboardingGateState {
+    data object Loading : OnboardingGateState
+    data class NeedsProfileSetup(val existingAccount: UserAccount?) : OnboardingGateState
+    data class Completed(val account: UserAccount) : OnboardingGateState
+    data class Error(val message: String) : OnboardingGateState
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val systemDark = isSystemInDarkTheme()
+            var darkThemeOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
+            val isDark = darkThemeOverride ?: systemDark
+
+            SaathTheme(darkTheme = isDark) {
+                SaathRoot(
+                    isDarkTheme = isDark,
+                    onToggleTheme = { darkThemeOverride = !isDark }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SaathRoot(
+    isDarkTheme: Boolean,
+    onToggleTheme: () -> Unit
+) {
+    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            currentUser = auth.currentUser
+        }
+        Firebase.auth.addAuthStateListener(listener)
+        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    }
+
+    val user = currentUser
+    if (user == null) {
+        AuthScreen(
+            onAuthSuccess = { currentUser = Firebase.auth.currentUser }
+        )
+    } else {
+        key(user.uid) {
+            AuthenticatedOnboardingGate(
+                user = user,
+                isDarkTheme = isDarkTheme,
+                onToggleTheme = onToggleTheme
+            )
+        }
+    }
+}
+
+@Composable
+private fun AuthenticatedOnboardingGate(
+    user: FirebaseUser,
+    isDarkTheme: Boolean,
+    onToggleTheme: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val db = remember(context) { SaathFirestoreProvider.getInstance(context) }
+    val userRepo = remember(db) { UserRepository(db, Firebase.auth) }
+
+    var gateState by remember { mutableStateOf<OnboardingGateState>(OnboardingGateState.Loading) }
+    var retryToken by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(user.uid, retryToken) {
+        gateState = OnboardingGateState.Loading
+        val result = userRepo.getUserAccount(user.uid)
+        gateState = result.fold(
+            onSuccess = { account ->
+                when (OnboardingValidator.determineDestination(account)) {
+                    OnboardingRoute.HOME_MAP -> OnboardingGateState.Completed(account!!)
+                    OnboardingRoute.PROFILE_SETUP -> OnboardingGateState.NeedsProfileSetup(account)
+                }
+            },
+            onFailure = { err ->
+                OnboardingGateState.Error(
+                    friendlyFirestoreErrorMessage(
+                        err,
+                        "Couldn't load your AirMate profile. Please check your connection and try again."
+                    )
+                )
+            }
+        )
+    }
+
+    when (val state = gateState) {
+        OnboardingGateState.Loading -> OnboardingLoadingScreen()
+
+        is OnboardingGateState.Error -> OnboardingErrorScreen(
+            message = state.message,
+            onRetry = { retryToken += 1 },
+            onSignOut = { signOutFromSaath(credentialManager, scope) }
+        )
+
+        is OnboardingGateState.NeedsProfileSetup -> {
+            val setupViewModel: ProfileSetupViewModel = viewModel(
+                key = "onboarding_${user.uid}",
+                factory = viewModelFactory {
+                    initializer {
+                        ProfileSetupViewModel(
+                            userRepository = userRepo,
+                            user = user,
+                            existingAccount = state.existingAccount
+                        )
+                    }
+                }
+            )
+            ProfileSetupScreen(
+                viewModel = setupViewModel,
+                userId = user.uid,
+                onCompleted = { savedAccount ->
+                    gateState = OnboardingGateState.Completed(savedAccount)
+                },
+                onExitToWelcome = {
+                    signOutFromSaath(credentialManager, scope)
+                }
+            )
+        }
+
+        is OnboardingGateState.Completed -> {
+            SaathAppScaffold(
+                user = user,
+                isDarkTheme = isDarkTheme,
+                onToggleTheme = onToggleTheme
+            )
+        }
+    }
+}
+
+@Composable
+private fun OnboardingLoadingScreen() {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .testTag("onboarding_loading_screen"),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            SaathBrandMark(size = 56.dp)
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = "AirMate",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            Spacer(modifier = Modifier.height(20.dp))
+            CircularProgressIndicator(
+                modifier = Modifier.size(28.dp),
+                strokeWidth = 3.dp,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "Checking your profile...",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun OnboardingErrorScreen(
+    message: String,
+    onRetry: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(24.dp)
+            .testTag("onboarding_error_screen"),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier.widthIn(max = 420.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            SaathBrandMark(size = 52.dp)
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = "Couldn't load your profile",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onBackground,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(24.dp))
+            Button(
+                onClick = onRetry,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("onboarding_retry_button")
+            ) {
+                Text("Try Again")
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onSignOut,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("onboarding_error_sign_out_button")
+            ) {
+                Text("Sign Out")
+            }
+        }
+    }
+}

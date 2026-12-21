@@ -1,0 +1,420 @@
+package com.example.feed
+
+import android.content.Intent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.PeopleOutline
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.common.EmptyStateCard
+import com.example.common.ErrorBanner
+import com.example.common.SaathAvatar
+import com.example.common.SampleDataBadge
+import com.example.models.MediaType
+import com.example.models.SocialPost
+import com.example.ui.theme.SaathCoral
+import com.example.ui.theme.SaathNavy
+import com.example.ui.theme.SaathTeal
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun FeedScreen(
+    viewModel: FeedViewModel,
+    snackbarHostState: SnackbarHostState,
+    onExploreMapClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var activeCommentPost by remember { mutableStateOf<SocialPost?>(null) }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(WindowInsets.statusBars)
+    ) {
+        // Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = "Feed",
+                    style = MaterialTheme.typography.headlineLarge,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Text(
+                    text = "Moments & stories around your city",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            SampleDataBadge("DEMO POSTS")
+        }
+
+        // Tabs: Friends | Explore Public
+        PrimaryTabRow(
+            selectedTabIndex = state.selectedTab.ordinal,
+            containerColor = MaterialTheme.colorScheme.background
+        ) {
+            FeedTab.entries.forEach { tab ->
+                Tab(
+                    selected = tab == state.selectedTab,
+                    onClick = { viewModel.selectTab(tab) },
+                    text = { Text(tab.label, style = MaterialTheme.typography.titleSmall) },
+                    modifier = Modifier.testTag("feed_tab_${tab.name.lowercase()}")
+                )
+            }
+        }
+
+        state.errorMessage?.let { msg ->
+            ErrorBanner(
+                message = msg,
+                onDismiss = { viewModel.dismissError() },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+            )
+        }
+
+        when (state.selectedTab) {
+            FeedTab.FRIENDS -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 20.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    EmptyStateCard(
+                        icon = Icons.Rounded.PeopleOutline,
+                        title = "No friends connected yet",
+                        description = "AirMate never adds fake friendships. Connect with real people at nearby events or switch to Explore Public to browse sample stories.",
+                        actionLabel = "Explore Map",
+                        onActionClick = onExploreMapClick
+                    )
+                }
+            }
+            FeedTab.EXPLORE -> {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = 12.dp, bottom = 104.dp, start = 14.dp, end = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    items(state.explorePosts, key = { it.id.ifBlank { it.authorUsername + it.caption.take(8) } }) { post ->
+                        val isLiked = post.id in state.likedPostIds
+                        val isSaved = post.id in state.savedPostIds
+                        PostCard(
+                            post = post,
+                            liked = isLiked,
+                            saved = isSaved,
+                            onLikeClick = { viewModel.toggleLike(post.id) },
+                            onCommentClick = { activeCommentPost = post },
+                            onShareClick = {
+                                val sendIntent = Intent().apply {
+                                    action = Intent.ACTION_SEND
+                                    putExtra(Intent.EXTRA_TEXT, "${post.authorName} on AirMate: ${post.caption}")
+                                    type = "text/plain"
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Share AirMate post"))
+                            },
+                            onSaveClick = {
+                                viewModel.toggleSave(post.id)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        if (!isSaved) "Saved to bookmarks" else "Removed from bookmarks"
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    activeCommentPost?.let { post ->
+        ModalBottomSheet(onDismissRequest = { activeCommentPost = null }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp)
+            ) {
+                Text("Comments (${post.commentsCount})", style = MaterialTheme.typography.titleLarge)
+                Spacer(modifier = Modifier.height(12.dp))
+                EmptyStateCard(
+                    icon = Icons.Outlined.ChatBubbleOutline,
+                    title = "Comments coming in next milestone",
+                    description = "Commenting and real-time threads will connect directly to Cloud Firestore in Build 02."
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PostCard(
+    post: SocialPost,
+    liked: Boolean,
+    saved: Boolean,
+    onLikeClick: () -> Unit,
+    onCommentClick: () -> Unit,
+    onShareClick: () -> Unit,
+    onSaveClick: () -> Unit
+) {
+    val displayLikes = post.likesCount + if (liked) 1L else 0L
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        shadowElevation = 2.dp
+    ) {
+        Column {
+            // Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SaathAvatar(
+                    initials = post.authorName.take(2),
+                    photoUrl = post.authorPhotoUrl,
+                    size = 40.dp,
+                    accentColor = Color(post.sampleAvatarColorHex)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = post.authorName,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (post.sampleData) SampleDataBadge("DEMO")
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "@${post.authorUsername} • ${post.sampleTimeLabel}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (!post.locationLabel.isNullOrBlank()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.LocationOn,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = post.locationLabel.substringBefore(" •"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
+            // Media Surface (Photo or Video Placeholder)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(4f / 3f)
+                    .background(
+                        Brush.linearGradient(listOf(SaathNavy, SaathTeal.copy(alpha = 0.7f)))
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (post.sampleImageRes != null) {
+                    Image(
+                        painter = painterResource(id = post.sampleImageRes),
+                        contentDescription = post.caption,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.matchParentSize()
+                    )
+                } else {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            imageVector = Icons.Rounded.Videocam,
+                            contentDescription = "Media post",
+                            tint = Color.White,
+                            modifier = Modifier.size(44.dp)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = if (post.mediaType == MediaType.VIDEO.name) "Video post" else "Photo post",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White
+                        )
+                    }
+                }
+
+                if (post.mediaType == MediaType.VIDEO.name) {
+                    Box(
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(CircleShape)
+                            .background(SaathNavy.copy(alpha = 0.68f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Video preview",
+                            tint = Color.White,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        color = SaathNavy.copy(alpha = 0.78f)
+                    ) {
+                        Text(
+                            text = "VIDEO PREVIEW",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // Action Row: Like / Comment / Share / Save
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onLikeClick, modifier = Modifier.testTag("like_button_${post.id}")) {
+                    Icon(
+                        imageVector = if (liked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
+                        contentDescription = if (liked) "Unlike post" else "Like post",
+                        tint = if (liked) SaathCoral else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                IconButton(onClick = onCommentClick, modifier = Modifier.testTag("comment_button_${post.id}")) {
+                    Icon(
+                        imageVector = Icons.Outlined.ChatBubbleOutline,
+                        contentDescription = "Comments",
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                IconButton(onClick = onShareClick, modifier = Modifier.testTag("share_button_${post.id}")) {
+                    Icon(
+                        imageVector = Icons.Outlined.Share,
+                        contentDescription = "Share post",
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Spacer(modifier = Modifier.weight(1f))
+                IconButton(onClick = onSaveClick, modifier = Modifier.testTag("save_button_${post.id}")) {
+                    Icon(
+                        imageVector = if (saved) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                        contentDescription = if (saved) "Unsave post" else "Save post",
+                        tint = if (saved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            // Likes + Caption
+            Column(modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp)) {
+                Text(
+                    text = "$displayLikes likes",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = buildAnnotatedString {
+                        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                            append(post.authorUsername)
+                            append(" ")
+                        }
+                        append(post.caption)
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (post.commentsCount > 0) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "View all ${post.commentsCount} comments",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}

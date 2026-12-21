@@ -1,0 +1,6 @@
+{
+  "name": "AirMate",
+  "description": "Your People, Your Place. Discover nearby events, find company for activities, connect on an interactive social map, and share moments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
