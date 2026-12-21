@@ -1,0 +1,198 @@
+
+name: Build & Auto-Release AirMate APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: airmate-main-release
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate version
+        id: version
+        shell: bash
+        run: |
+          git fetch --tags --force
+
+          LAST_TAG=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+          if [ -z "$LAST_TAG" ]; then
+            LAST_TAG="v0.0.0"
+          fi
+
+          VERSION="${LAST_TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+
+          MESSAGE=$(git log -1 --pretty=%s)
+
+          if [[ "$MESSAGE" == *"BREAKING CHANGE"* || "$MESSAGE" == *"!:"* ]]; then
+            MAJOR=$((MAJOR + 1))
+            MINOR=0
+            PATCH=0
+          elif [[ "$MESSAGE" == feat:* || "$MESSAGE" == *"[minor]"* ]]; then
+            MINOR=$((MINOR + 1))
+            PATCH=0
+          else
+            PATCH=$((PATCH + 1))
+          fi
+
+          NEXT_VERSION="$MAJOR.$MINOR.$PATCH"
+          NEXT_TAG="v$NEXT_VERSION"
+
+          if git rev-parse "$NEXT_TAG" >/dev/null 2>&1; then
+            echo "Release tag already exists: $NEXT_TAG"
+            exit 1
+          fi
+
+          echo "version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
+          echo "version_code=$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Restore AirMate debug signing key
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
+          elif [ -f debug.keystore ]; then
+            echo "Using existing repository debug.keystore"
+          else
+            echo "ERROR: DEBUG_KEYSTORE_BASE64 secret or debug.keystore is missing."
+            exit 1
+          fi
+
+          keytool -list \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey
+
+      - name: Update app version
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+
+          path = "app/build.gradle.kts"
+          with open(path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          content, code_count = re.subn(
+              r'versionCode\s*=\s*\d+',
+              f'versionCode = {os.environ["APP_VERSION_CODE"]}',
+              content,
+              count=1
+          )
+          content, name_count = re.subn(
+              r'versionName\s*=\s*"[^"]*"',
+              f'versionName = "{os.environ["APP_VERSION"]}"',
+              content,
+              count=1
+          )
+
+          if code_count != 1 or name_count != 1:
+              raise SystemExit("Could not update versionCode/versionName")
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(content)
+          PY
+
+      - name: Build AirMate APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK
+        id: apk
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK" ]; then
+            echo "APK not found"
+            exit 1
+          fi
+
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n 1)
+
+          BADGING=$("$AAPT" dump badging "$APK")
+
+          echo "$BADGING" | grep "package: name='com.aistudio.project.life'"
+
+          echo "$BADGING" | grep "versionName='$APP_VERSION'"
+
+          mkdir -p release-assets
+          cp "$APK" "release-assets/AirMate-v${APP_VERSION}.apk"
+
+          cd release-assets
+          sha256sum *.apk > SHA256SUMS.txt
+
+          cat > update-metadata.json <<EOF
+          {
+            "appName": "AirMate",
+            "packageName": "com.aistudio.project.life",
+            "version": "${APP_VERSION}",
+            "versionCode": "${{ steps.version.outputs.version_code }}",
+            "apk": "AirMate-v${APP_VERSION}.apk"
+          }
+          EOF
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirMate-APK
+          path: release-assets/*
+          retention-days: 30
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: AirMate ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## AirMate Android Release
+
+            - Version: ${{ steps.version.outputs.version }}
+            - Package: com.aistudio.project.life
+            - Build: Debug APK
+
+            Download the APK below to install AirMate.
+          files: |
+            release-assets/AirMate-v${{ steps.version.outputs.version }}.apk
+            release-assets/SHA256SUMS.txt
+            release-assets/update-metadata.json
