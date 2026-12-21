@@ -71,12 +71,14 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.authentication.signOutFromSaath
+import com.example.common.sanitizePublicPhotoUrl
 import com.example.events.CreateWorkflowSheet
 import com.example.feed.FeedScreen
 import com.example.feed.FeedViewModel
 import com.example.map.MapHomeScreen
 import com.example.map.MapViewModel
 import com.example.messaging.InboxScreen
+import com.example.messaging.InboxSection
 import com.example.messaging.InboxViewModel
 import com.example.profile.ProfileScreen
 import com.example.profile.ProfileViewModel
@@ -118,7 +120,9 @@ fun SaathAppScaffold(
                 val fs = SaathFirestoreProvider.getInstance(app)
                 MapViewModel(
                     DiscoveryRepository(fs, Firebase.auth),
-                    InboxRepository(fs, Firebase.auth)
+                    InboxRepository(fs, Firebase.auth),
+                    UserRepository(fs, Firebase.auth),
+                    user.uid
                 )
             }
         }
@@ -137,7 +141,12 @@ fun SaathAppScaffold(
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
-                InboxViewModel(InboxRepository(SaathFirestoreProvider.getInstance(app), Firebase.auth), user.uid)
+                val fs = SaathFirestoreProvider.getInstance(app)
+                InboxViewModel(
+                    InboxRepository(fs, Firebase.auth),
+                    DiscoveryRepository(fs, Firebase.auth),
+                    user.uid
+                )
             }
         }
     )
@@ -146,7 +155,12 @@ fun SaathAppScaffold(
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
-                ProfileViewModel(UserRepository(SaathFirestoreProvider.getInstance(app), Firebase.auth), user.uid)
+                val fs = SaathFirestoreProvider.getInstance(app)
+                ProfileViewModel(
+                    UserRepository(fs, Firebase.auth),
+                    DiscoveryRepository(fs, Firebase.auth),
+                    user.uid
+                )
             }
         }
     )
@@ -219,8 +233,16 @@ fun SaathAppScaffold(
                     composable(SaathRoutes.MAP) {
                         MapHomeScreen(
                             viewModel = mapViewModel,
+                            currentUserDisplayName = profileState.account?.displayName?.ifBlank { null }
+                                ?: user.displayName
+                                ?: "AirMate Member",
+                            currentUserPhotoUrl = sanitizePublicPhotoUrl(profileState.account?.photoUrl)
+                                ?: sanitizePublicPhotoUrl(user.photoUrl?.toString()),
                             unreadNotificationsCount = inboxState.unreadCount,
-                            onNotificationsClick = { navigateTo(SaathRoutes.INBOX) },
+                            onNotificationsClick = {
+                                inboxViewModel.selectSection(InboxSection.NOTIFICATIONS)
+                                navigateTo(SaathRoutes.INBOX)
+                            },
                             snackbarHostState = snackbarHostState
                         )
                     }
@@ -234,7 +256,12 @@ fun SaathAppScaffold(
                     composable(SaathRoutes.INBOX) {
                         InboxScreen(
                             viewModel = inboxViewModel,
-                            onExploreClick = { navigateTo(SaathRoutes.MAP) }
+                            snackbarHostState = snackbarHostState,
+                            onExploreClick = { navigateTo(SaathRoutes.MAP) },
+                            onOpenEventId = { eventId ->
+                                navigateTo(SaathRoutes.MAP)
+                                mapViewModel.openEventById(eventId)
+                            }
                         )
                     }
                     composable(SaathRoutes.PROFILE) {
@@ -246,6 +273,10 @@ fun SaathAppScaffold(
                             onToggleTheme = onToggleTheme,
                             onSignOutClick = {
                                 signOutFromSaath(credentialManager, scope)
+                            },
+                            onOpenEvent = { event ->
+                                navigateTo(SaathRoutes.MAP)
+                                mapViewModel.selectMarker(com.example.models.MapMarkerItem.EventMarker(event))
                             },
                             centerLat = mapState.centerLat,
                             centerLng = mapState.centerLng
@@ -260,7 +291,8 @@ fun SaathAppScaffold(
         CreateWorkflowSheet(
             displayName = profileState.account?.displayName ?: user.displayName ?: "AirMate Explorer",
             username = profileState.account?.username ?: "airmate_user",
-            photoUrl = profileState.account?.photoUrl ?: user.photoUrl?.toString(),
+            photoUrl = sanitizePublicPhotoUrl(profileState.account?.photoUrl)
+                ?: sanitizePublicPhotoUrl(user.photoUrl?.toString()),
             centerLat = mapState.centerLat,
             centerLng = mapState.centerLng,
             discoveryRepository = discoveryRepo,

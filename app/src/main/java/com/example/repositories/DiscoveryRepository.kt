@@ -1,22 +1,34 @@
 package com.example.repositories
 
+import android.graphics.Bitmap
+import com.example.common.Base64ImageHelper
+import com.example.common.EncodedImage
 import com.example.common.OperationType
 import com.example.common.handleFirestoreError
+import com.example.common.sanitizePublicPhotoUrl
+import com.example.location.LocationHelper
 import com.example.models.CompanyActivity
+import com.example.models.EventAttendee
+import com.example.models.EventBannerDoc
 import com.example.models.EventCategory
+import com.example.models.EventComment
+import com.example.models.EventInvitation
 import com.example.models.MediaType
 import com.example.models.SocialEvent
 import com.example.models.SocialPost
 import com.example.models.UserAvailability
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import java.util.Date
 
 class DiscoveryRepository(
     private val db: FirebaseFirestore,
@@ -34,6 +46,36 @@ class DiscoveryRepository(
             .map { snapshot ->
                 snapshot.toObjects(SocialEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
             }
+
+    // Aligned with firestore.rules: allow list when hostId == request.auth.uid (includes PRIVATE events)
+    fun observeMyHostedEvents(hostUid: String): Flow<List<SocialEvent>> =
+        db.collection("events")
+            .whereEqualTo("hostId", hostUid)
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObjects(SocialEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+            }
+
+    suspend fun getEventById(eventId: String): Result<SocialEvent?> {
+        val path = "events/$eventId"
+        return try {
+            requireUserId()
+            if (eventId.isBlank()) return Result.success(null)
+            val snap = db.collection("events").document(eventId).get().await()
+            val event = if (snap.exists()) {
+                snap.toObject(SocialEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            } else {
+                null
+            }
+            Result.success(event)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            Result.failure(e)
+        }
+    }
 
     // Aligned with firestore.rules: allow list when status == 'OPEN'
     fun observeOpenActivities(): Flow<List<CompanyActivity>> =
@@ -62,6 +104,236 @@ class DiscoveryRepository(
                 snapshot.toObjects(SocialPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
             }
 
+    fun observeMyEventAttendance(eventId: String, userId: String): Flow<EventAttendee?> =
+        db.collection("events")
+            .document(eventId)
+            .collection("attendees")
+            .document(userId)
+            .snapshots()
+            .map { snap ->
+                if (snap.exists()) {
+                    snap.toObject(EventAttendee::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                } else {
+                    null
+                }
+            }
+
+    fun observeEventAttendees(eventId: String, hostView: Boolean): Flow<List<EventAttendee>> {
+        val base = db.collection("events").document(eventId).collection("attendees")
+        val query = if (hostView) base else base.whereEqualTo("status", "APPROVED")
+        return query.snapshots().map { snap ->
+            snap.toObjects(EventAttendee::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        }
+    }
+
+    // --- Event Banners (eventBanners/{eventId}, compressed Base64 JPEG <= 300 KB) ---
+
+    suspend fun saveEventBanner(eventId: String, encoded: EncodedImage): Result<Bitmap?> {
+        val path = "eventBanners/$eventId"
+        return try {
+            val uid = requireUserId()
+            require(eventId.isNotBlank()) { "Invalid event ID." }
+            require(encoded.mimeType == Base64ImageHelper.MIME_JPEG) { "Banner must be JPEG." }
+            require(encoded.byteSize in 1..Base64ImageHelper.BANNER_MAX_BYTES) {
+                "Event banner must be 300 KB or smaller."
+            }
+            require(encoded.imageBase64.length <= Base64ImageHelper.BANNER_MAX_BASE64_CHARS) {
+                "Encoded banner exceeds size limit."
+            }
+            require(
+                encoded.width in 1..Base64ImageHelper.BANNER_MAX_WIDTH &&
+                    encoded.height in 1..Base64ImageHelper.BANNER_MAX_HEIGHT
+            ) {
+                "Banner dimensions must be at most 1200x600 px."
+            }
+            val payload = mapOf(
+                "eventId" to eventId,
+                "hostId" to uid,
+                "imageBase64" to encoded.imageBase64,
+                "mimeType" to encoded.mimeType,
+                "byteSize" to encoded.byteSize.toLong(),
+                "width" to encoded.width.toLong(),
+                "height" to encoded.height.toLong(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("eventBanners").document(eventId).set(payload).await()
+            val bitmap = Base64ImageHelper.decodeBase64ToBitmap(
+                encoded.imageBase64,
+                Base64ImageHelper.BANNER_MAX_BYTES
+            )
+            if (bitmap != null) {
+                Base64ImageHelper.putCachedBannerBitmap(eventId, bitmap)
+            }
+            Result.success(bitmap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getEventBannerBitmap(eventId: String, forceRefresh: Boolean = false): Result<Bitmap?> {
+        val path = "eventBanners/$eventId"
+        return try {
+            requireUserId()
+            if (eventId.isBlank()) return Result.success(null)
+            if (!forceRefresh) {
+                Base64ImageHelper.getCachedBannerBitmap(eventId)?.let { cached ->
+                    return Result.success(cached)
+                }
+            }
+            val snap = db.collection("eventBanners").document(eventId).get().await()
+            if (!snap.exists()) {
+                Base64ImageHelper.removeCachedBannerBitmap(eventId)
+                return Result.success(null)
+            }
+            val doc = snap.toObject(EventBannerDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val bitmap = Base64ImageHelper.decodeBase64ToBitmap(
+                doc?.imageBase64,
+                Base64ImageHelper.BANNER_MAX_BYTES
+            )
+            if (bitmap != null) {
+                Base64ImageHelper.putCachedBannerBitmap(eventId, bitmap)
+            }
+            Result.success(bitmap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteEventBanner(eventId: String): Result<Unit> {
+        val path = "eventBanners/$eventId"
+        return try {
+            requireUserId()
+            if (eventId.isBlank()) return Result.success(Unit)
+            db.collection("eventBanners").document(eventId).delete().await()
+            Base64ImageHelper.removeCachedBannerBitmap(eventId)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- Event RSVP ---
+
+    suspend fun joinOrRequestEvent(
+        event: SocialEvent,
+        displayName: String,
+        photoUrl: String?
+    ): Result<String> {
+        var path = "events/${event.id}/attendees"
+        return try {
+            val uid = requireUserId()
+            require(event.id.isNotBlank() && !event.sampleData) { "Cannot RSVP to a sample preview event." }
+            require(event.hostId != uid) { "You are the host of this event." }
+            require(event.status == "ACTIVE") { "This event is no longer accepting RSVPs." }
+
+            val attendeeRef = db.collection("events").document(event.id).collection("attendees").document(uid)
+            path = attendeeRef.path
+            val desiredStatus = if (event.requiresApproval) "REQUESTED" else "APPROVED"
+            val safePhoto = sanitizePublicPhotoUrl(photoUrl)
+
+            val resultingStatus = db.runTransaction { tx ->
+                val existing = tx.get(attendeeRef)
+                if (existing.exists()) {
+                    val currentStatus = existing.getString("status") ?: "APPROVED"
+                    throw IllegalStateException(
+                        when (currentStatus) {
+                            "APPROVED" -> "You have already joined this event."
+                            "REQUESTED" -> "Your join request is already pending host approval."
+                            "DECLINED" -> "Your request for this event was declined by the host."
+                            else -> "You already have an RSVP record for this event."
+                        }
+                    )
+                }
+                val payload = mutableMapOf<String, Any?>(
+                    "eventId" to event.id,
+                    "userId" to uid,
+                    "displayName" to displayName.trim().ifBlank { "AirMate Member" }.take(80),
+                    "photoUrl" to safePhoto,
+                    "status" to desiredStatus,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                @Suppress("UNCHECKED_CAST")
+                tx.set(attendeeRef, payload.filterValues { it != null } as Map<String, Any>)
+                desiredStatus
+            }.await()
+
+            Result.success(resultingStatus)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun leaveEvent(eventId: String): Result<Unit> {
+        var path = "events/$eventId/attendees"
+        return try {
+            val uid = requireUserId()
+            require(eventId.isNotBlank()) { "Invalid event ID." }
+            val attendeeRef = db.collection("events").document(eventId).collection("attendees").document(uid)
+            path = attendeeRef.path
+            attendeeRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun respondToEventAttendee(
+        eventId: String,
+        attendeeUid: String,
+        approve: Boolean
+    ): Result<Unit> {
+        val path = "events/$eventId/attendees/$attendeeUid"
+        return try {
+            val uid = requireUserId()
+            require(eventId.isNotBlank() && attendeeUid.isNotBlank()) { "Invalid attendee details." }
+            val eventRef = db.collection("events").document(eventId)
+            val attendeeRef = eventRef.collection("attendees").document(attendeeUid)
+            val newStatus = if (approve) "APPROVED" else "DECLINED"
+
+            db.runTransaction { tx ->
+                val eventSnap = tx.get(eventRef)
+                if (!eventSnap.exists() || eventSnap.getString("hostId") != uid) {
+                    throw IllegalStateException("Only the event host can manage attendee requests.")
+                }
+                val attSnap = tx.get(attendeeRef)
+                if (!attSnap.exists()) {
+                    throw IllegalStateException("Attendee record no longer exists.")
+                }
+                tx.update(
+                    attendeeRef,
+                    mapOf(
+                        "status" to newStatus,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- Event Create / Edit / Cancel ---
+
     suspend fun createEvent(
         title: String,
         description: String,
@@ -72,34 +344,75 @@ class DiscoveryRepository(
         maxAttendees: Long,
         scheduledLabel: String,
         hostName: String,
-        hostPhotoUrl: String?
+        hostPhotoUrl: String?,
+        requiresApproval: Boolean = false,
+        visibility: String = "PUBLIC",
+        startTimeMillis: Long? = null,
+        endTimeMillis: Long? = null,
+        venueLabel: String? = null,
+        contributionDetails: String? = null,
+        rules: String? = null,
+        bannerImage: EncodedImage? = null
     ): Result<String> {
         var path = "events"
         return try {
             val uid = requireUserId()
             val cleanTitle = title.trim()
             require(cleanTitle.length in 3..100) { "Title must be between 3 and 100 characters." }
+            require(coarseLat.isFinite() && coarseLng.isFinite()) { "Invalid coordinates." }
+            val safeVisibility = if (visibility.equals("PRIVATE", ignoreCase = true)) "PRIVATE" else "PUBLIC"
+            if (startTimeMillis != null && endTimeMillis != null) {
+                require(endTimeMillis > startTimeMillis) { "End time must be after start time." }
+            }
+            val (safeLat, safeLng) = LocationHelper.coarsen(
+                coarseLat.coerceIn(-90.0, 90.0),
+                coarseLng.coerceIn(-180.0, 180.0)
+            )
             val docRef = db.collection("events").document()
             path = docRef.path
             val rawMap = mutableMapOf<String, Any?>(
                 "hostId" to uid,
                 "hostName" to hostName.ifBlank { "AirMate Host" }.take(80),
-                "hostPhotoUrl" to hostPhotoUrl?.takeIf { it.isNotBlank() }?.take(500),
+                "hostPhotoUrl" to sanitizePublicPhotoUrl(hostPhotoUrl),
                 "title" to cleanTitle,
                 "description" to description.trim().take(1000),
                 "category" to category.name,
                 "areaLabel" to areaLabel.trim().ifBlank { "Downtown Area" }.take(100),
-                "coarseLat" to coarseLat.coerceIn(-90.0, 90.0),
-                "coarseLng" to coarseLng.coerceIn(-180.0, 180.0),
-                "visibility" to "PUBLIC",
+                "coarseLat" to safeLat,
+                "coarseLng" to safeLng,
+                "visibility" to safeVisibility,
                 "attendeeCount" to 1L,
                 "maxAttendees" to maxAttendees.coerceIn(1L, 5000L),
                 "scheduledLabel" to scheduledLabel.trim().ifBlank { "Soon" }.take(80),
+                "startTimeMillis" to startTimeMillis,
+                "endTimeMillis" to endTimeMillis,
+                "startTimestamp" to startTimeMillis?.let { Timestamp(Date(it)) },
+                "endTimestamp" to endTimeMillis?.let { Timestamp(Date(it)) },
+                "venueLabel" to venueLabel?.trim()?.takeIf { it.isNotEmpty() }?.take(120),
+                "contributionDetails" to contributionDetails?.trim()?.takeIf { it.isNotEmpty() }?.take(300),
+                "rules" to rules?.trim()?.takeIf { it.isNotEmpty() }?.take(500),
+                "hasBanner" to false,
+                "requiresApproval" to requiresApproval,
+                "status" to "ACTIVE",
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             @Suppress("UNCHECKED_CAST")
             docRef.set(rawMap.filterValues { it != null } as Map<String, Any>).await()
+
+            if (bannerImage != null) {
+                val bannerRes = saveEventBanner(docRef.id, bannerImage)
+                if (bannerRes.isSuccess) {
+                    runCatching {
+                        docRef.update(
+                            mapOf(
+                                "hasBanner" to true,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    }
+                }
+            }
             Result.success(docRef.id)
         } catch (e: CancellationException) {
             throw e
@@ -108,6 +421,297 @@ class DiscoveryRepository(
             Result.failure(e)
         }
     }
+
+    suspend fun updateEvent(
+        eventId: String,
+        title: String,
+        description: String,
+        category: EventCategory,
+        areaLabel: String,
+        maxAttendees: Long,
+        scheduledLabel: String,
+        requiresApproval: Boolean,
+        visibility: String,
+        startTimeMillis: Long?,
+        endTimeMillis: Long?,
+        venueLabel: String?,
+        contributionDetails: String?,
+        rules: String?,
+        newBanner: EncodedImage?,
+        removeBanner: Boolean,
+        currentHasBanner: Boolean
+    ): Result<Unit> {
+        val path = "events/$eventId"
+        return try {
+            val uid = requireUserId()
+            require(eventId.isNotBlank()) { "Invalid event ID." }
+            val cleanTitle = title.trim()
+            require(cleanTitle.length in 3..100) { "Title must be between 3 and 100 characters." }
+            val safeVisibility = if (visibility.equals("PRIVATE", ignoreCase = true)) "PRIVATE" else "PUBLIC"
+            if (startTimeMillis != null && endTimeMillis != null) {
+                require(endTimeMillis > startTimeMillis) { "End time must be after start time." }
+            }
+
+            var finalHasBanner = currentHasBanner
+            if (removeBanner) {
+                deleteEventBanner(eventId).getOrThrow()
+                finalHasBanner = false
+            } else if (newBanner != null) {
+                saveEventBanner(eventId, newBanner).getOrThrow()
+                finalHasBanner = true
+            }
+
+            val eventRef = db.collection("events").document(eventId)
+            val updates = mutableMapOf<String, Any>(
+                "title" to cleanTitle,
+                "description" to description.trim().take(1000),
+                "category" to category.name,
+                "areaLabel" to areaLabel.trim().ifBlank { "Downtown Area" }.take(100),
+                "maxAttendees" to maxAttendees.coerceIn(1L, 5000L),
+                "scheduledLabel" to scheduledLabel.trim().ifBlank { "Soon" }.take(80),
+                "requiresApproval" to requiresApproval,
+                "visibility" to safeVisibility,
+                "hasBanner" to finalHasBanner,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            updates["startTimeMillis"] = startTimeMillis ?: FieldValue.delete()
+            updates["endTimeMillis"] = endTimeMillis ?: FieldValue.delete()
+            updates["startTimestamp"] = startTimeMillis?.let { Timestamp(Date(it)) } ?: FieldValue.delete()
+            updates["endTimestamp"] = endTimeMillis?.let { Timestamp(Date(it)) } ?: FieldValue.delete()
+            updates["venueLabel"] = venueLabel?.trim()?.takeIf { it.isNotEmpty() }?.take(120) ?: FieldValue.delete()
+            updates["contributionDetails"] = contributionDetails?.trim()?.takeIf { it.isNotEmpty() }?.take(300) ?: FieldValue.delete()
+            updates["rules"] = rules?.trim()?.takeIf { it.isNotEmpty() }?.take(500) ?: FieldValue.delete()
+
+            db.runTransaction { tx ->
+                val snap = tx.get(eventRef)
+                if (!snap.exists() || snap.getString("hostId") != uid) {
+                    throw IllegalStateException("Only the event host can edit this event.")
+                }
+                tx.update(eventRef, updates)
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun cancelEvent(eventId: String): Result<Unit> {
+        val path = "events/$eventId"
+        return try {
+            val uid = requireUserId()
+            require(eventId.isNotBlank()) { "Invalid event ID." }
+            val eventRef = db.collection("events").document(eventId)
+            db.runTransaction { tx ->
+                val snap = tx.get(eventRef)
+                if (!snap.exists() || snap.getString("hostId") != uid) {
+                    throw IllegalStateException("Only the event host can cancel this event.")
+                }
+                tx.update(
+                    eventRef,
+                    mapOf(
+                        "status" to "CANCELLED",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- Private Event Invitations (eventInvitations/${eventId}_${inviteeUid}) ---
+
+    fun observeMyInvitations(inviteeUid: String): Flow<List<EventInvitation>> =
+        db.collection("eventInvitations")
+            .whereEqualTo("inviteeId", inviteeUid)
+            .snapshots()
+            .map { snap ->
+                snap.toObjects(EventInvitation::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+            }
+
+    fun observeEventInvitations(eventId: String, hostId: String): Flow<List<EventInvitation>> =
+        db.collection("eventInvitations")
+            .whereEqualTo("eventId", eventId)
+            .whereEqualTo("hostId", hostId)
+            .snapshots()
+            .map { snap ->
+                snap.toObjects(EventInvitation::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+            }
+
+    suspend fun inviteUserToEvent(
+        event: SocialEvent,
+        inviteeUid: String,
+        hostName: String,
+        inviteeName: String? = null
+    ): Result<Unit> {
+        val docId = "${event.id}_${inviteeUid}"
+        val path = "eventInvitations/$docId"
+        return try {
+            val uid = requireUserId()
+            require(event.hostId == uid) { "Only the event host can send invitations." }
+            require(inviteeUid.isNotBlank() && inviteeUid != uid) { "You cannot invite yourself." }
+            require(event.status == "ACTIVE") { "Cannot invite users to a cancelled or closed event." }
+            require(docId.length <= 128) { "Invalid invitation ID." }
+
+            val invRef = db.collection("eventInvitations").document(docId)
+            val raw = mutableMapOf<String, Any?>(
+                "eventId" to event.id,
+                "eventTitle" to event.title.take(100),
+                "hostId" to uid,
+                "hostName" to hostName.ifBlank { event.hostName }.ifBlank { "Host" }.take(80),
+                "inviteeId" to inviteeUid,
+                "inviteeName" to inviteeName?.trim()?.takeIf { it.isNotEmpty() }?.take(80),
+                "status" to "PENDING",
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            @Suppress("UNCHECKED_CAST")
+            invRef.set(raw.filterValues { it != null } as Map<String, Any>).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun respondToEventInvitation(eventId: String, accept: Boolean): Result<Unit> {
+        var path = "eventInvitations"
+        return try {
+            val uid = requireUserId()
+            val docId = "${eventId}_${uid}"
+            path = "eventInvitations/$docId"
+            val newStatus = if (accept) "ACCEPTED" else "DECLINED"
+            db.collection("eventInvitations").document(docId)
+                .update(
+                    mapOf(
+                        "status" to newStatus,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun revokeEventInvitation(eventId: String, inviteeUid: String): Result<Unit> {
+        val docId = "${eventId}_${inviteeUid}"
+        val path = "eventInvitations/$docId"
+        return try {
+            requireUserId()
+            db.collection("eventInvitations").document(docId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- Text-Based Event Memories via Comments (events/{eventId}/comments/{commentId}) ---
+
+    fun observeEventComments(eventId: String): Flow<List<EventComment>> =
+        db.collection("events")
+            .document(eventId)
+            .collection("comments")
+            .orderBy("createdAt", Query.Direction.ASCENDING)
+            .snapshots()
+            .map { snap ->
+                snap.toObjects(EventComment::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+
+    suspend fun addEventComment(
+        eventId: String,
+        authorName: String,
+        text: String
+    ): Result<String> {
+        var path = "events/$eventId/comments"
+        return try {
+            val uid = requireUserId()
+            val clean = text.trim()
+            require(clean.isNotEmpty()) { "Comment cannot be empty." }
+            require(clean.length <= 500) { "Comment must be 500 characters or fewer." }
+            val docRef = db.collection("events").document(eventId).collection("comments").document()
+            path = docRef.path
+            val payload = mapOf(
+                "eventId" to eventId,
+                "authorId" to uid,
+                "authorName" to authorName.trim().ifBlank { "AirMate Member" }.take(80),
+                "text" to clean,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            docRef.set(payload).await()
+            Result.success(docRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateEventComment(
+        eventId: String,
+        commentId: String,
+        text: String
+    ): Result<Unit> {
+        val path = "events/$eventId/comments/$commentId"
+        return try {
+            requireUserId()
+            val clean = text.trim()
+            require(clean.isNotEmpty()) { "Comment cannot be empty." }
+            require(clean.length <= 500) { "Comment must be 500 characters or fewer." }
+            db.collection("events").document(eventId).collection("comments").document(commentId)
+                .update(
+                    mapOf(
+                        "text" to clean,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteEventComment(eventId: String, commentId: String): Result<Unit> {
+        val path = "events/$eventId/comments/$commentId"
+        return try {
+            requireUserId()
+            db.collection("events").document(eventId).collection("comments").document(commentId)
+                .delete()
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- Find Company Activities & Text-Only Feed Posts ---
 
     suspend fun createActivity(
         title: String,
@@ -127,20 +731,30 @@ class DiscoveryRepository(
             val uid = requireUserId()
             val cleanTitle = title.trim()
             require(cleanTitle.length in 3..100) { "Title must be between 3 and 100 characters." }
+            require(coarseLat.isFinite() && coarseLng.isFinite()) { "Invalid coordinates." }
+            val (safeLat, safeLng) = LocationHelper.coarsen(
+                coarseLat.coerceIn(-90.0, 90.0),
+                coarseLng.coerceIn(-180.0, 180.0)
+            )
             val docRef = db.collection("activities").document()
             path = docRef.path
-            val safeCategory = if (category in setOf("COFFEE", "PARTY", "FOOD", "SPORTS", "GAMING", "MOVIES", "TRAVEL", "WALKING")) category else "COFFEE"
+            val normalizedCategory = category.trim().uppercase()
+            val safeCategory = if (
+                normalizedCategory in setOf(
+                    "COFFEE", "DINNER", "PARTY", "FOOD", "SPORTS", "GAMING", "MOVIES", "TRAVEL", "WALKING"
+                )
+            ) normalizedCategory else "COFFEE"
             val rawMap = mutableMapOf<String, Any?>(
                 "creatorId" to uid,
                 "creatorName" to creatorName.ifBlank { "AirMate Member" }.take(80),
-                "creatorPhotoUrl" to creatorPhotoUrl?.takeIf { it.isNotBlank() }?.take(500),
+                "creatorPhotoUrl" to sanitizePublicPhotoUrl(creatorPhotoUrl),
                 "title" to cleanTitle,
                 "description" to description.trim().take(600),
                 "activityType" to activityType.trim().ifBlank { "Hangout partner" }.take(60),
                 "category" to safeCategory,
                 "areaLabel" to areaLabel.trim().ifBlank { "Nearby Area" }.take(100),
-                "coarseLat" to coarseLat.coerceIn(-90.0, 90.0),
-                "coarseLng" to coarseLng.coerceIn(-180.0, 180.0),
+                "coarseLat" to safeLat,
+                "coarseLng" to safeLng,
                 "status" to "OPEN",
                 "neededCount" to neededCount.coerceIn(1L, 50L),
                 "timeLabel" to timeLabel.trim().ifBlank { "Today" }.take(80),
@@ -160,7 +774,7 @@ class DiscoveryRepository(
 
     suspend fun createPost(
         caption: String,
-        mediaType: MediaType,
+        mediaType: MediaType = MediaType.TEXT,
         locationLabel: String?,
         authorName: String,
         authorUsername: String,
@@ -170,7 +784,7 @@ class DiscoveryRepository(
         return try {
             val uid = requireUserId()
             val cleanCaption = caption.trim()
-            require(cleanCaption.isNotEmpty()) { "Caption cannot be empty." }
+            require(cleanCaption.isNotEmpty()) { "Post text cannot be empty." }
             val docRef = db.collection("posts").document()
             path = docRef.path
             val safeUsername = authorUsername.take(32).ifBlank { "airmate_${uid.take(4)}" }.let {
@@ -180,9 +794,10 @@ class DiscoveryRepository(
                 "authorId" to uid,
                 "authorName" to authorName.ifBlank { "AirMate Member" }.take(80),
                 "authorUsername" to safeUsername,
-                "authorPhotoUrl" to authorPhotoUrl?.takeIf { it.isNotBlank() }?.take(500),
+                "authorPhotoUrl" to sanitizePublicPhotoUrl(authorPhotoUrl),
                 "caption" to cleanCaption.take(1000),
-                "mediaType" to mediaType.name,
+                // Build 03B strict media policy: Feed posts are text-only.
+                "mediaType" to MediaType.TEXT.name,
                 "locationLabel" to locationLabel?.trim()?.takeIf { it.isNotBlank() }?.take(100),
                 "visibility" to "PUBLIC",
                 "likesCount" to 0L,

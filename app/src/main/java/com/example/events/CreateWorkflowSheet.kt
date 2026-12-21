@@ -1,9 +1,5 @@
 package com.example.events
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,15 +16,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Celebration
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.GroupAdd
 import androidx.compose.material.icons.rounded.RadioButtonChecked
-import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -38,7 +32,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -57,20 +50,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.common.sanitizePublicPhotoUrl
 import com.example.data.SaathSampleData
-import com.example.models.EventCategory
 import com.example.models.MediaType
 import com.example.repositories.DiscoveryRepository
 import com.example.repositories.UserRepository
 import com.example.ui.theme.SaathAvailableGreen
 import com.example.ui.theme.SaathBlue
 import com.example.ui.theme.SaathCoral
-import com.example.ui.theme.SaathPurple
 import com.example.ui.theme.SaathTealDark
 import kotlinx.coroutines.launch
 
 private enum class CreateFlowStep {
-    MENU, EVENT, ACTIVITY, AVAILABILITY, PHOTO_POST, VIDEO_POST
+    MENU, EVENT, ACTIVITY, AVAILABILITY, TEXT_POST
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -92,12 +84,10 @@ fun CreateWorkflowSheet(
     var isSubmitting by remember { mutableStateOf(false) }
     var formError by remember { mutableStateOf<String?>(null) }
 
-    // Event Form State
-    var eventTitle by remember { mutableStateOf("") }
-    var eventDesc by remember { mutableStateOf("") }
-    var eventArea by remember { mutableStateOf("Downtown Area") }
-    var eventSchedule by remember { mutableStateOf("Sat • 6:00 PM") }
-    var eventCategory by remember { mutableStateOf(EventCategory.COFFEE) }
+    val safePublicPhotoUrl = remember(photoUrl) { sanitizePublicPhotoUrl(photoUrl) }
+
+    // Event Form State (reuses shared EventFormState + Material 3 date/time pickers + Base64 banner)
+    var eventForm by remember { mutableStateOf(EventFormState()) }
 
     // Activity Form State
     var actTitle by remember { mutableStateOf("") }
@@ -111,14 +101,9 @@ fun CreateWorkflowSheet(
     var availMood by remember { mutableStateOf("Coffee") }
     var availNote by remember { mutableStateOf("") }
 
-    // Post Form State
+    // Text-Only Feed Post State (Build 03B policy: no photo/video Feed posts)
     var postCaption by remember { mutableStateOf("") }
     var postLocation by remember { mutableStateOf("") }
-    var pickedMediaUri by remember { mutableStateOf<Uri?>(null) }
-
-    val mediaPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri -> pickedMediaUri = uri }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -141,8 +126,7 @@ fun CreateWorkflowSheet(
                             CreateFlowStep.EVENT -> "Create an Event"
                             CreateFlowStep.ACTIVITY -> "Find Company"
                             CreateFlowStep.AVAILABILITY -> "Available Now"
-                            CreateFlowStep.PHOTO_POST -> "Create Photo Post"
-                            CreateFlowStep.VIDEO_POST -> "Create Video Post"
+                            CreateFlowStep.TEXT_POST -> "Create Text Post"
                             CreateFlowStep.MENU -> "Create"
                         },
                         style = MaterialTheme.typography.titleLarge
@@ -172,7 +156,7 @@ fun CreateWorkflowSheet(
                         icon = Icons.Rounded.Celebration,
                         tint = SaathTealDark,
                         title = "Create an Event",
-                        subtitle = "Host a coffee meetup, party, movie night, or trip",
+                        subtitle = "Host a public or private meetup with schedule, rules & banner",
                         tag = "create_option_event",
                         onClick = { step = CreateFlowStep.EVENT }
                     )
@@ -197,80 +181,78 @@ fun CreateWorkflowSheet(
                     Spacer(modifier = Modifier.height(16.dp))
                     HorizontalDivider()
                     Spacer(modifier = Modifier.height(16.dp))
-                    Text("Social Posts", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Community Feed", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(
-                            onClick = { step = CreateFlowStep.PHOTO_POST },
-                            modifier = Modifier.weight(1f).height(52.dp).testTag("create_option_photo")
-                        ) {
-                            Icon(Icons.Rounded.AddPhotoAlternate, null, tint = SaathBlue, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Photo Post")
-                        }
-                        OutlinedButton(
-                            onClick = { step = CreateFlowStep.VIDEO_POST },
-                            modifier = Modifier.weight(1f).height(52.dp).testTag("create_option_video")
-                        ) {
-                            Icon(Icons.Rounded.Videocam, null, tint = SaathPurple, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Video Post")
-                        }
-                    }
+                    CreateOptionRow(
+                        icon = Icons.Rounded.EditNote,
+                        tint = SaathBlue,
+                        title = "Text Post",
+                        subtitle = "Share a text update with your city (no media uploads on Feed)",
+                        tag = "create_option_text_post",
+                        onClick = { step = CreateFlowStep.TEXT_POST }
+                    )
                 }
 
                 CreateFlowStep.EVENT -> {
-                    OutlinedTextField(eventTitle, { eventTitle = it }, label = { Text("Event title") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(eventDesc, { eventDesc = it }, label = { Text("What's happening?") }, minLines = 2, modifier = Modifier.fillMaxWidth())
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text("Category", style = MaterialTheme.typography.labelLarge)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        EventCategory.entries.forEach { cat ->
-                            FilterChip(
-                                selected = cat == eventCategory,
-                                onClick = { eventCategory = cat },
-                                label = { Text(cat.displayName) }
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(eventArea, { eventArea = it }, label = { Text("Neighborhood / Area label") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(eventSchedule, { eventSchedule = it }, label = { Text("Date & time label") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    EventFormFields(
+                        state = eventForm,
+                        onStateChange = {
+                            formError = null
+                            eventForm = it
+                        },
+                        hasExistingBanner = false
+                    )
                     Spacer(modifier = Modifier.height(18.dp))
                     Button(
-                        enabled = !isSubmitting && eventTitle.trim().length >= 3,
+                        enabled = !isSubmitting && !eventForm.isProcessingBanner,
                         onClick = {
+                            val validationError = eventForm.validate()
+                            if (validationError != null) {
+                                formError = validationError
+                                return@Button
+                            }
                             isSubmitting = true
                             formError = null
                             scope.launch {
                                 val res = discoveryRepository.createEvent(
-                                    title = eventTitle,
-                                    description = eventDesc,
-                                    category = eventCategory,
-                                    areaLabel = eventArea,
+                                    title = eventForm.title,
+                                    description = eventForm.description,
+                                    category = eventForm.category,
+                                    areaLabel = eventForm.areaLabel,
                                     coarseLat = centerLat.ifNaN(SaathSampleData.DEFAULT_CENTER_LAT),
                                     coarseLng = centerLng.ifNaN(SaathSampleData.DEFAULT_CENTER_LNG),
-                                    maxAttendees = 20L,
-                                    scheduledLabel = eventSchedule,
+                                    maxAttendees = eventForm.parsedMaxAttendees(),
+                                    scheduledLabel = eventForm.computedScheduledLabel(),
                                     hostName = displayName,
-                                    hostPhotoUrl = photoUrl
+                                    hostPhotoUrl = safePublicPhotoUrl,
+                                    requiresApproval = eventForm.requiresApproval,
+                                    visibility = eventForm.visibility,
+                                    startTimeMillis = eventForm.startTimeMillis,
+                                    endTimeMillis = eventForm.endTimeMillis,
+                                    venueLabel = eventForm.venueLabel,
+                                    contributionDetails = eventForm.contributionDetails,
+                                    rules = eventForm.rules,
+                                    bannerImage = eventForm.newEncodedBanner
                                 )
                                 isSubmitting = false
                                 if (res.isSuccess) {
-                                    onSuccessMessage("Event published to AirMate map!")
+                                    onSuccessMessage(
+                                        if (eventForm.visibility == "PRIVATE") {
+                                            "Private event created! Manage invitations in your Profile → Events."
+                                        } else {
+                                            "Event published to AirMate map!"
+                                        }
+                                    )
                                     onDismiss()
                                 } else {
                                     formError = res.exceptionOrNull()?.localizedMessage ?: "Failed to create event."
                                 }
                             }
                         },
-                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                        modifier = Modifier.fillMaxWidth().height(52.dp).testTag("publish_event_button")
                     ) {
                         if (isSubmitting) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        else Text("Publish Event")
+                        else Text(if (eventForm.visibility == "PRIVATE") "Create Private Event" else "Publish Event")
                     }
                 }
 
@@ -297,7 +279,7 @@ fun CreateWorkflowSheet(
                             formError = null
                             val cat = when {
                                 actType.contains("Movie", true) -> "MOVIES"
-                                actType.contains("Dinner", true) -> "FOOD"
+                                actType.contains("Dinner", true) -> "DINNER"
                                 actType.contains("Walk", true) -> "WALKING"
                                 actType.contains("Game", true) || actType.contains("Gaming", true) -> "GAMING"
                                 else -> "COFFEE"
@@ -314,7 +296,7 @@ fun CreateWorkflowSheet(
                                     neededCount = 1L,
                                     timeLabel = actTime,
                                     creatorName = displayName,
-                                    creatorPhotoUrl = photoUrl
+                                    creatorPhotoUrl = safePublicPhotoUrl
                                 )
                                 isSubmitting = false
                                 if (res.isSuccess) {
@@ -363,7 +345,7 @@ fun CreateWorkflowSheet(
                             scope.launch {
                                 val res = userRepository.updateAvailability(
                                     displayName = displayName,
-                                    photoUrl = photoUrl,
+                                    photoUrl = safePublicPhotoUrl,
                                     optedIn = availOptIn,
                                     areaLabel = "Approx. neighborhood",
                                     coarseLat = centerLat,
@@ -387,30 +369,29 @@ fun CreateWorkflowSheet(
                     }
                 }
 
-                CreateFlowStep.PHOTO_POST, CreateFlowStep.VIDEO_POST -> {
-                    val isVideo = step == CreateFlowStep.VIDEO_POST
-                    OutlinedButton(
-                        onClick = {
-                            mediaPicker.launch(
-                                PickVisualMediaRequest(
-                                    if (isVideo) ActivityResultContracts.PickVisualMedia.VideoOnly
-                                    else ActivityResultContracts.PickVisualMedia.ImageOnly
-                                )
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth().height(52.dp)
-                    ) {
-                        Icon(if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.AddPhotoAlternate, null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            if (pickedMediaUri != null) "Media selected (upload pipeline coming in Build 02)"
-                            else if (isVideo) "Pick Video (Preview Metadata)" else "Pick Photo (Preview Metadata)"
-                        )
-                    }
+                CreateFlowStep.TEXT_POST -> {
+                    Text(
+                        text = "Feed posts are text-only to keep AirMate fast and free of heavy media uploads.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     Spacer(modifier = Modifier.height(12.dp))
-                    OutlinedTextField(postCaption, { postCaption = it }, label = { Text("Write a caption...") }, minLines = 3, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = postCaption,
+                        onValueChange = { postCaption = it.take(1000) },
+                        label = { Text("Share a thought or city update...") },
+                        minLines = 4,
+                        supportingText = { Text("${postCaption.length}/1000") },
+                        modifier = Modifier.fillMaxWidth().testTag("text_post_caption_input")
+                    )
                     Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(postLocation, { postLocation = it }, label = { Text("Place tag (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = postLocation,
+                        onValueChange = { postLocation = it.take(100) },
+                        label = { Text("Neighborhood tag (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Spacer(modifier = Modifier.height(18.dp))
                     Button(
                         enabled = !isSubmitting && postCaption.trim().isNotEmpty(),
@@ -420,25 +401,25 @@ fun CreateWorkflowSheet(
                             scope.launch {
                                 val res = discoveryRepository.createPost(
                                     caption = postCaption,
-                                    mediaType = if (isVideo) MediaType.VIDEO else MediaType.PHOTO,
+                                    mediaType = MediaType.TEXT,
                                     locationLabel = postLocation,
                                     authorName = displayName,
                                     authorUsername = username,
-                                    authorPhotoUrl = photoUrl
+                                    authorPhotoUrl = safePublicPhotoUrl
                                 )
                                 isSubmitting = false
                                 if (res.isSuccess) {
-                                    onSuccessMessage("Post shared to Explore Public!")
+                                    onSuccessMessage("Text post shared to Explore Public!")
                                     onDismiss()
                                 } else {
                                     formError = res.exceptionOrNull()?.localizedMessage ?: "Failed to publish post."
                                 }
                             }
                         },
-                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                        modifier = Modifier.fillMaxWidth().height(52.dp).testTag("publish_text_post_button")
                     ) {
                         if (isSubmitting) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                        else Text("Share Post")
+                        else Text("Share Text Post")
                     }
                 }
             }

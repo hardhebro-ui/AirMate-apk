@@ -115,7 +115,7 @@ fun FeedScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            SampleDataBadge("DEMO POSTS")
+            if (state.usingSamplePosts) SampleDataBadge("SAMPLE DATA")
         }
 
         // Tabs: Friends | Explore Public
@@ -159,37 +159,54 @@ fun FeedScreen(
                 }
             }
             FeedTab.EXPLORE -> {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 12.dp, bottom = 104.dp, start = 14.dp, end = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    items(state.explorePosts, key = { it.id.ifBlank { it.authorUsername + it.caption.take(8) } }) { post ->
-                        val isLiked = post.id in state.likedPostIds
-                        val isSaved = post.id in state.savedPostIds
-                        PostCard(
-                            post = post,
-                            liked = isLiked,
-                            saved = isSaved,
-                            onLikeClick = { viewModel.toggleLike(post.id) },
-                            onCommentClick = { activeCommentPost = post },
-                            onShareClick = {
-                                val sendIntent = Intent().apply {
-                                    action = Intent.ACTION_SEND
-                                    putExtra(Intent.EXTRA_TEXT, "${post.authorName} on AirMate: ${post.caption}")
-                                    type = "text/plain"
-                                }
-                                context.startActivity(Intent.createChooser(sendIntent, "Share AirMate post"))
-                            },
-                            onSaveClick = {
-                                viewModel.toggleSave(post.id)
-                                scope.launch {
-                                    snackbarHostState.showSnackbar(
-                                        if (!isSaved) "Saved to bookmarks" else "Removed from bookmarks"
-                                    )
-                                }
-                            }
+                if (!state.isLoading && state.explorePosts.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        EmptyStateCard(
+                            icon = Icons.Rounded.PeopleOutline,
+                            title = "No public posts yet",
+                            description = "Share the first text update from your city using Create → Text Post.",
+                            actionLabel = "Explore Map",
+                            onActionClick = onExploreMapClick
                         )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(top = 12.dp, bottom = 104.dp, start = 14.dp, end = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        items(state.explorePosts, key = { it.id.ifBlank { it.authorUsername + it.caption.take(8) } }) { post ->
+                            val isLiked = post.id in state.likedPostIds
+                            val isSaved = post.id in state.savedPostIds
+                            PostCard(
+                                post = post,
+                                liked = isLiked,
+                                saved = isSaved,
+                                onLikeClick = { viewModel.toggleLike(post.id) },
+                                onCommentClick = { activeCommentPost = post },
+                                onShareClick = {
+                                    val sendIntent = Intent().apply {
+                                        action = Intent.ACTION_SEND
+                                        putExtra(Intent.EXTRA_TEXT, "${post.authorName} on AirMate: ${post.caption}")
+                                        type = "text/plain"
+                                    }
+                                    context.startActivity(Intent.createChooser(sendIntent, "Share AirMate post"))
+                                },
+                                onSaveClick = {
+                                    viewModel.toggleSave(post.id)
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(
+                                            if (!isSaved) "Saved to bookmarks" else "Removed from bookmarks"
+                                        )
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -283,69 +300,86 @@ private fun PostCard(
                 }
             }
 
-            // Media Surface (Photo or Video Placeholder)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(4f / 3f)
-                    .background(
-                        Brush.linearGradient(listOf(SaathNavy, SaathTeal.copy(alpha = 0.7f)))
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                if (post.sampleImageRes != null) {
-                    Image(
-                        painter = painterResource(id = post.sampleImageRes),
-                        contentDescription = post.caption,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.matchParentSize()
-                    )
-                } else {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = Icons.Rounded.Videocam,
-                            contentDescription = "Media post",
-                            tint = Color.White,
-                            modifier = Modifier.size(44.dp)
+            // Media Surface (only for legacy PHOTO/VIDEO or sample preview posts; TEXT posts are text-first)
+            if (post.mediaType != MediaType.TEXT.name || post.sampleImageRes != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(4f / 3f)
+                        .background(
+                            Brush.linearGradient(listOf(SaathNavy, SaathTeal.copy(alpha = 0.7f)))
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (post.sampleImageRes != null) {
+                        Image(
+                            painter = painterResource(id = post.sampleImageRes),
+                            contentDescription = post.caption,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.matchParentSize()
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = if (post.mediaType == MediaType.VIDEO.name) "Video post" else "Photo post",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White
-                        )
+                    } else {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Rounded.Videocam,
+                                contentDescription = "Media post",
+                                tint = Color.White,
+                                modifier = Modifier.size(44.dp)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = if (post.mediaType == MediaType.VIDEO.name) "Video post" else "Photo post",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White
+                            )
+                        }
+                    }
+
+                    if (post.mediaType == MediaType.VIDEO.name) {
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(CircleShape)
+                                .background(SaathNavy.copy(alpha = 0.68f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Video preview",
+                                tint = Color.White,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp),
+                            shape = RoundedCornerShape(999.dp),
+                            color = SaathNavy.copy(alpha = 0.78f)
+                        ) {
+                            Text(
+                                text = "VIDEO PREVIEW",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
-
-                if (post.mediaType == MediaType.VIDEO.name) {
-                    Box(
-                        modifier = Modifier
-                            .size(56.dp)
-                            .clip(CircleShape)
-                            .background(SaathNavy.copy(alpha = 0.68f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Video preview",
-                            tint = Color.White,
-                            modifier = Modifier.size(34.dp)
-                        )
-                    }
-                    Surface(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(10.dp),
-                        shape = RoundedCornerShape(999.dp),
-                        color = SaathNavy.copy(alpha = 0.78f)
-                    ) {
-                        Text(
-                            text = "VIDEO PREVIEW",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
+            } else {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                ) {
+                    Text(
+                        text = post.caption,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(16.dp)
+                    )
                 }
             }
 
@@ -394,18 +428,20 @@ private fun PostCard(
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = buildAnnotatedString {
-                        withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
-                            append(post.authorUsername)
-                            append(" ")
-                        }
-                        append(post.caption)
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                if (post.mediaType != MediaType.TEXT.name || post.sampleImageRes != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                                append(post.authorUsername)
+                                append(" ")
+                            }
+                            append(post.caption)
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
                 if (post.commentsCount > 0) {
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(

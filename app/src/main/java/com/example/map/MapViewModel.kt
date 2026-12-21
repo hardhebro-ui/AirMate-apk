@@ -1,30 +1,39 @@
 package com.example.map
 
+import android.graphics.Bitmap
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.common.friendlyFirestoreErrorMessage
 import com.example.data.SaathSampleData
+import com.example.events.EventFormState
 import com.example.location.CoarseLocation
+import com.example.location.LocationFetchResult
 import com.example.location.LocationHelper
 import com.example.models.CompanyActivity
 import com.example.models.DistanceFilter
+import com.example.models.EventAttendee
+import com.example.models.EventComment
+import com.example.models.EventInvitation
 import com.example.models.MapMarkerItem
 import com.example.models.SocialEvent
 import com.example.models.UserAvailability
 import com.example.repositories.DiscoveryRepository
 import com.example.repositories.InboxRepository
+import com.example.repositories.UserRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 data class MapUiState(
+    val currentUserId: String = "",
     val selectedFilter: MapFilterChip = MapFilterChip.ALL,
     val selectedCategory: MapCategorySubFilter = MapCategorySubFilter.ALL,
     val distanceFilter: DistanceFilter = DistanceFilter.KM_10,
@@ -43,7 +52,17 @@ data class MapUiState(
     val liveActivitiesCount: Int = 0,
     val livePeopleCount: Int = 0,
     val markers: List<MapMarkerItem> = emptyList(),
-    val selectedMarker: MapMarkerItem? = null
+    val selectedMarker: MapMarkerItem? = null,
+    val myAttendance: EventAttendee? = null,
+    val eventAttendees: List<EventAttendee> = emptyList(),
+    val eventInvitations: List<EventInvitation> = emptyList(),
+    val eventComments: List<EventComment> = emptyList(),
+    val commentsLoading: Boolean = false,
+    val commentsError: String? = null,
+    val selectedEventBanner: Bitmap? = null,
+    val selectedPersonAvatar: Bitmap? = null,
+    val editEventError: String? = null,
+    val isActionInProgress: Boolean = false
 ) {
     val hasActiveFilters: Boolean
         get() = selectedFilter != MapFilterChip.ALL ||
@@ -65,33 +84,102 @@ private data class MapControlsState(
     val locationLabel: String = "Preview city (approx. area)",
     val selectedMarker: MapMarkerItem? = null,
     val statusMessage: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val editEventError: String? = null,
+    val isActionInProgress: Boolean = false
+)
+
+private data class DiscoveryLoadFlags(
+    val eventsLoaded: Boolean = false,
+    val activitiesLoaded: Boolean = false,
+    val peopleLoaded: Boolean = false,
+    val eventsError: Boolean = false,
+    val activitiesError: Boolean = false,
+    val peopleError: Boolean = false
+) {
+    val isLoading: Boolean
+        get() = !((eventsLoaded || eventsError) && (activitiesLoaded || activitiesError) && (peopleLoaded || peopleError))
+}
+
+private data class EventDetailState(
+    val myAttendance: EventAttendee? = null,
+    val attendees: List<EventAttendee> = emptyList(),
+    val invitations: List<EventInvitation> = emptyList(),
+    val comments: List<EventComment> = emptyList(),
+    val commentsLoading: Boolean = false,
+    val commentsError: String? = null,
+    val bannerBitmap: Bitmap? = null,
+    val personAvatarBitmap: Bitmap? = null
 )
 
 class MapViewModel(
     private val discoveryRepository: DiscoveryRepository,
-    private val inboxRepository: InboxRepository
+    private val inboxRepository: InboxRepository,
+    private val userRepository: UserRepository,
+    private val currentUserId: String
 ) : ViewModel() {
 
     private val _controls = MutableStateFlow(MapControlsState())
     private val _liveEvents = MutableStateFlow<List<SocialEvent>>(emptyList())
     private val _liveActivities = MutableStateFlow<List<CompanyActivity>>(emptyList())
     private val _livePeople = MutableStateFlow<List<UserAvailability>>(emptyList())
-    private val _isLoading = MutableStateFlow(true)
+    private val _loadFlags = MutableStateFlow(DiscoveryLoadFlags())
+
+    private val _myAttendance = MutableStateFlow<EventAttendee?>(null)
+    private val _eventAttendees = MutableStateFlow<List<EventAttendee>>(emptyList())
+    private val _eventInvitations = MutableStateFlow<List<EventInvitation>>(emptyList())
+    private val _eventComments = MutableStateFlow<List<EventComment>>(emptyList())
+    private val _commentsLoading = MutableStateFlow(false)
+    private val _commentsError = MutableStateFlow<String?>(null)
+    private val _selectedEventBanner = MutableStateFlow<Bitmap?>(null)
+    private val _selectedPersonAvatar = MutableStateFlow<Bitmap?>(null)
+
+    private var myAttendanceJob: Job? = null
+    private var attendeesListJob: Job? = null
+    private var invitationsJob: Job? = null
+    private var commentsJob: Job? = null
+    private var mediaFetchJob: Job? = null
+
+    private val _detailTop = combine(
+        _myAttendance,
+        _eventAttendees,
+        _eventInvitations,
+        _eventComments
+    ) { mine, att, inv, com ->
+        EventDetailState(myAttendance = mine, attendees = att, invitations = inv, comments = com)
+    }
+
+    private val _detailState = combine(
+        _detailTop,
+        _commentsLoading,
+        _commentsError,
+        _selectedEventBanner,
+        _selectedPersonAvatar
+    ) { top, loading, err, banner, avatar ->
+        top.copy(
+            commentsLoading = loading,
+            commentsError = err,
+            bannerBitmap = banner,
+            personAvatarBitmap = avatar
+        )
+    }
+
+    private val _streamsData = combine(_liveEvents, _liveActivities, _livePeople) { ev, act, ppl ->
+        Triple(ev, act, ppl)
+    }
 
     val uiState: StateFlow<MapUiState> = combine(
         _controls,
-        _liveEvents,
-        _liveActivities,
-        _livePeople,
-        _isLoading
-    ) { ctrl, events, activities, people, loading ->
+        _streamsData,
+        _loadFlags,
+        _detailState
+    ) { ctrl, streams, flags, detail ->
+        val (events, activities, people) = streams
         val optedInLivePeople = people.filter { it.optedIn }
 
-        // Only fall back to clearly labeled sample records when backend data is empty/unavailable
-        val showSampleEvents = ctrl.allowSampleFallback && events.isEmpty()
-        val showSampleActivities = ctrl.allowSampleFallback && activities.isEmpty()
-        val showSamplePeople = ctrl.allowSampleFallback && optedInLivePeople.isEmpty()
+        val showSampleEvents = ctrl.allowSampleFallback && events.isEmpty() && (flags.eventsLoaded || flags.eventsError)
+        val showSampleActivities = ctrl.allowSampleFallback && activities.isEmpty() && (flags.activitiesLoaded || flags.activitiesError)
+        val showSamplePeople = ctrl.allowSampleFallback && optedInLivePeople.isEmpty() && (flags.peopleLoaded || flags.peopleError)
 
         val allEvents = if (showSampleEvents) SaathSampleData.sampleEvents else events
         val allActivities = if (showSampleActivities) SaathSampleData.sampleActivities else activities
@@ -158,6 +246,7 @@ class MapViewModel(
         } || (ctrl.allowSampleFallback && (showSampleEvents || showSampleActivities || showSamplePeople))
 
         MapUiState(
+            currentUserId = currentUserId,
             selectedFilter = ctrl.selectedFilter,
             selectedCategory = ctrl.selectedCategory,
             distanceFilter = ctrl.distanceFilter,
@@ -169,19 +258,29 @@ class MapViewModel(
             centerLng = ctrl.centerLng,
             locationPermissionGranted = ctrl.locationPermissionGranted,
             locationLabel = ctrl.locationLabel,
-            isLoading = loading,
+            isLoading = flags.isLoading,
             errorMessage = ctrl.errorMessage,
             statusMessage = ctrl.statusMessage,
             liveEventsCount = events.size,
             liveActivitiesCount = activities.size,
             livePeopleCount = optedInLivePeople.size,
             markers = combined,
-            selectedMarker = ctrl.selectedMarker
+            selectedMarker = ctrl.selectedMarker,
+            myAttendance = detail.myAttendance,
+            eventAttendees = detail.attendees,
+            eventInvitations = detail.invitations,
+            eventComments = detail.comments,
+            commentsLoading = detail.commentsLoading,
+            commentsError = detail.commentsError,
+            selectedEventBanner = detail.bannerBitmap,
+            selectedPersonAvatar = detail.personAvatarBitmap,
+            editEventError = ctrl.editEventError,
+            isActionInProgress = ctrl.isActionInProgress
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5000L),
-        initialValue = MapUiState()
+        initialValue = MapUiState(currentUserId = currentUserId)
     )
 
     init {
@@ -194,7 +293,7 @@ class MapViewModel(
                 .catch { error -> handleStreamError("events", error) }
                 .collect {
                     _liveEvents.value = it
-                    _isLoading.value = false
+                    _loadFlags.value = _loadFlags.value.copy(eventsLoaded = true, eventsError = false)
                 }
         }
         viewModelScope.launch {
@@ -202,7 +301,7 @@ class MapViewModel(
                 .catch { error -> handleStreamError("activities", error) }
                 .collect {
                     _liveActivities.value = it
-                    _isLoading.value = false
+                    _loadFlags.value = _loadFlags.value.copy(activitiesLoaded = true, activitiesError = false)
                 }
         }
         viewModelScope.launch {
@@ -210,40 +309,33 @@ class MapViewModel(
                 .catch { error -> handleStreamError("userAvailability", error) }
                 .collect {
                     _livePeople.value = it
-                    _isLoading.value = false
+                    _loadFlags.value = _loadFlags.value.copy(peopleLoaded = true, peopleError = false)
                 }
         }
     }
 
-    private suspend fun handleStreamError(collection: String, error: Throwable) {
+    private fun handleStreamError(collection: String, error: Throwable) {
         val firestoreError = generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
         if (firestoreError == null && error is CancellationException) throw error
         val root = firestoreError ?: error
         Log.w(TAG, "Stream error on $collection", root)
-        _isLoading.value = false
+        _loadFlags.value = when (collection) {
+            "events" -> _loadFlags.value.copy(eventsError = true)
+            "activities" -> _loadFlags.value.copy(activitiesError = true)
+            "userAvailability" -> _loadFlags.value.copy(peopleError = true)
+            else -> _loadFlags.value
+        }
         _controls.value = _controls.value.copy(
-            errorMessage = "Live data unavailable — showing labeled sample preview."
+            errorMessage = "Some live discovery data is unavailable — showing sample preview where empty."
         )
     }
 
-    fun selectFilter(filter: MapFilterChip) {
-        _controls.value = _controls.value.copy(selectedFilter = filter)
-    }
-
-    fun selectCategory(category: MapCategorySubFilter) {
-        _controls.value = _controls.value.copy(selectedCategory = category)
-    }
-
-    fun selectDistance(distance: DistanceFilter) {
-        _controls.value = _controls.value.copy(distanceFilter = distance)
-    }
-
-    fun updateSearchQuery(query: String) {
-        _controls.value = _controls.value.copy(searchQuery = query)
-    }
-
+    fun selectFilter(filter: MapFilterChip) { _controls.value = _controls.value.copy(selectedFilter = filter) }
+    fun selectCategory(category: MapCategorySubFilter) { _controls.value = _controls.value.copy(selectedCategory = category) }
+    fun selectDistance(distance: DistanceFilter) { _controls.value = _controls.value.copy(distanceFilter = distance) }
+    fun updateSearchQuery(query: String) { _controls.value = _controls.value.copy(searchQuery = query) }
     fun resetFilters() {
         _controls.value = _controls.value.copy(
             selectedFilter = MapFilterChip.ALL,
@@ -252,25 +344,127 @@ class MapViewModel(
             searchQuery = ""
         )
     }
+    fun expandRadiusToMax() { _controls.value = _controls.value.copy(distanceFilter = DistanceFilter.KM_25) }
+    fun toggleListMode() { _controls.value = _controls.value.copy(isListMode = !_controls.value.isListMode) }
+    fun toggleSampleData(enabled: Boolean) { _controls.value = _controls.value.copy(allowSampleFallback = enabled) }
 
-    fun expandRadiusToMax() {
-        _controls.value = _controls.value.copy(distanceFilter = DistanceFilter.KM_25)
-    }
-
-    fun toggleListMode() {
-        _controls.value = _controls.value.copy(isListMode = !_controls.value.isListMode)
-    }
-
-    fun setListMode(listMode: Boolean) {
-        _controls.value = _controls.value.copy(isListMode = listMode)
-    }
-
-    fun toggleSampleData(enabled: Boolean) {
-        _controls.value = _controls.value.copy(allowSampleFallback = enabled)
+    fun openEventById(eventId: String) {
+        viewModelScope.launch {
+            val res = discoveryRepository.getEventById(eventId)
+            res.fold(
+                onSuccess = { ev ->
+                    if (ev != null) {
+                        selectMarker(MapMarkerItem.EventMarker(ev))
+                    } else {
+                        _controls.value = _controls.value.copy(statusMessage = "Event not found or unavailable.")
+                    }
+                },
+                onFailure = { err ->
+                    _controls.value = _controls.value.copy(
+                        statusMessage = friendlyFirestoreErrorMessage(err, "You don't have access to this event.")
+                    )
+                }
+            )
+        }
     }
 
     fun selectMarker(marker: MapMarkerItem?) {
-        _controls.value = _controls.value.copy(selectedMarker = marker)
+        _controls.value = _controls.value.copy(selectedMarker = marker, editEventError = null)
+        myAttendanceJob?.cancel()
+        attendeesListJob?.cancel()
+        invitationsJob?.cancel()
+        commentsJob?.cancel()
+        mediaFetchJob?.cancel()
+
+        _myAttendance.value = null
+        _eventAttendees.value = emptyList()
+        _eventInvitations.value = emptyList()
+        _eventComments.value = emptyList()
+        _commentsLoading.value = false
+        _commentsError.value = null
+        _selectedEventBanner.value = null
+        _selectedPersonAvatar.value = null
+
+        when (marker) {
+            is MapMarkerItem.EventMarker -> {
+                val event = marker.event
+                if (!event.sampleData && event.id.isNotBlank()) {
+                    val isHost = event.hostId == currentUserId
+                    if (!isHost && currentUserId.isNotBlank()) {
+                        myAttendanceJob = viewModelScope.launch {
+                            discoveryRepository.observeMyEventAttendance(event.id, currentUserId)
+                                .catch { err -> Log.w(TAG, "Failed observing my RSVP", err) }
+                                .collect { _myAttendance.value = it }
+                        }
+                    }
+                    attendeesListJob = viewModelScope.launch {
+                        discoveryRepository.observeEventAttendees(event.id, hostView = isHost)
+                            .catch { err -> Log.w(TAG, "Failed observing event attendees", err) }
+                            .collect { _eventAttendees.value = it }
+                    }
+                    if (isHost && currentUserId.isNotBlank()) {
+                        invitationsJob = viewModelScope.launch {
+                            discoveryRepository.observeEventInvitations(event.id, currentUserId)
+                                .catch { err -> Log.w(TAG, "Failed observing event invitations", err) }
+                                .collect { _eventInvitations.value = it }
+                        }
+                    }
+                    _commentsLoading.value = true
+                    commentsJob = viewModelScope.launch {
+                        discoveryRepository.observeEventComments(event.id)
+                            .catch { err ->
+                                _commentsLoading.value = false
+                                _commentsError.value = friendlyFirestoreErrorMessage(
+                                    err,
+                                    "Could not load event comments."
+                                )
+                            }
+                            .collect { list ->
+                                _commentsLoading.value = false
+                                _commentsError.value = null
+                                _eventComments.value = list
+                            }
+                    }
+                    // Lazy-load Base64 event banner only when opening EventDetailSheet
+                    if (event.hasBanner || event.bannerUrl == null) {
+                        mediaFetchJob = viewModelScope.launch {
+                            discoveryRepository.getEventBannerBitmap(event.id)
+                                .onSuccess { bmp -> _selectedEventBanner.value = bmp }
+                        }
+                    }
+                }
+            }
+            is MapMarkerItem.PersonMarker -> {
+                val person = marker.availability
+                // Lazy-load Base64 profile avatar only when opening PersonPreviewSheet (never on map markers)
+                if (!person.sampleData && person.userId.isNotBlank()) {
+                    mediaFetchJob = viewModelScope.launch {
+                        userRepository.getProfileImageBitmap(person.userId)
+                            .onSuccess { bmp -> _selectedPersonAvatar.value = bmp }
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    fun onLocationResult(result: LocationFetchResult) {
+        when (result) {
+            is LocationFetchResult.Success -> onLocationUpdated(granted = true, coarse = result.location)
+            LocationFetchResult.PermissionDenied -> onLocationUpdated(granted = false, coarse = null)
+            LocationFetchResult.LocationDisabled -> {
+                _controls.value = _controls.value.copy(
+                    locationPermissionGranted = true,
+                    locationLabel = "Device location off • Preview area"
+                )
+            }
+            LocationFetchResult.Unavailable -> {
+                _controls.value = _controls.value.copy(
+                    locationPermissionGranted = true,
+                    locationLabel = "Approx. area pending GPS/network"
+                )
+            }
+        }
     }
 
     fun onLocationUpdated(granted: Boolean, coarse: CoarseLocation?) {
@@ -282,12 +476,301 @@ class MapViewModel(
         )
     }
 
-    fun sendInterestNotification(title: String, body: String) {
+    fun joinOrRequestEvent(event: SocialEvent, displayName: String, photoUrl: String?) {
+        if (event.sampleData || event.id.isBlank()) {
+            _controls.value = _controls.value.copy(statusMessage = "Sample preview only — create or select a live event to RSVP.")
+            return
+        }
+        if (event.hostId == currentUserId) {
+            _controls.value = _controls.value.copy(statusMessage = "You are hosting this event.")
+            return
+        }
+        if (event.status != "ACTIVE") {
+            _controls.value = _controls.value.copy(statusMessage = "This event is no longer accepting RSVPs.")
+            return
+        }
         viewModelScope.launch {
-            val result = inboxRepository.createSelfNotification(title = title, body = body, type = "MEETUP")
-            _controls.value = _controls.value.copy(
-                statusMessage = if (result.isSuccess) "Saved to your Inbox notifications." else "Could not save request right now."
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val result = discoveryRepository.joinOrRequestEvent(event, displayName, photoUrl)
+            val msg = if (result.isSuccess) {
+                if (result.getOrNull() == "REQUESTED") "Join request sent! Waiting for host approval."
+                else "You joined ${event.title}."
+            } else {
+                result.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not update event RSVP.")
+                } ?: "Could not update event RSVP."
+            }
+            _controls.value = _controls.value.copy(isActionInProgress = false, statusMessage = msg)
+        }
+    }
+
+    fun leaveEvent(event: SocialEvent) {
+        if (event.sampleData || event.id.isBlank()) return
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val result = discoveryRepository.leaveEvent(event.id)
+            val msg = if (result.isSuccess) "You left ${event.title}."
+            else result.exceptionOrNull()?.let {
+                friendlyFirestoreErrorMessage(it, "Could not leave this event.")
+            } ?: "Could not leave this event."
+            _controls.value = _controls.value.copy(isActionInProgress = false, statusMessage = msg)
+        }
+    }
+
+    fun respondToEventAttendee(eventId: String, attendeeUid: String, approve: Boolean) {
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val result = discoveryRepository.respondToEventAttendee(eventId, attendeeUid, approve)
+            val msg = if (result.isSuccess) {
+                if (approve) "Attendee approved." else "Attendee declined."
+            } else {
+                result.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not update attendee status.")
+                } ?: "Could not update attendee status."
+            }
+            _controls.value = _controls.value.copy(isActionInProgress = false, statusMessage = msg)
+        }
+    }
+
+    fun saveEditedEvent(event: SocialEvent, form: EventFormState, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true, editEventError = null)
+            val result = discoveryRepository.updateEvent(
+                eventId = event.id,
+                title = form.title,
+                description = form.description,
+                category = form.category,
+                areaLabel = form.areaLabel,
+                maxAttendees = form.parsedMaxAttendees(),
+                scheduledLabel = form.computedScheduledLabel(),
+                requiresApproval = form.requiresApproval,
+                visibility = form.visibility,
+                startTimeMillis = form.startTimeMillis,
+                endTimeMillis = form.endTimeMillis,
+                venueLabel = form.venueLabel,
+                contributionDetails = form.contributionDetails,
+                rules = form.rules,
+                newBanner = form.newEncodedBanner,
+                removeBanner = form.bannerRemoved,
+                currentHasBanner = event.hasBanner
             )
+            if (result.isSuccess) {
+                val updatedEvent = event.copy(
+                    title = form.title.trim(),
+                    description = form.description.trim(),
+                    category = form.category.name,
+                    areaLabel = form.areaLabel.trim(),
+                    maxAttendees = form.parsedMaxAttendees(),
+                    scheduledLabel = form.computedScheduledLabel(),
+                    requiresApproval = form.requiresApproval,
+                    visibility = form.visibility,
+                    startTimeMillis = form.startTimeMillis,
+                    endTimeMillis = form.endTimeMillis,
+                    venueLabel = form.venueLabel.trim().takeIf { it.isNotEmpty() },
+                    contributionDetails = form.contributionDetails.trim().takeIf { it.isNotEmpty() },
+                    rules = form.rules.trim().takeIf { it.isNotEmpty() },
+                    hasBanner = if (form.bannerRemoved) false else form.newEncodedBanner != null || event.hasBanner
+                )
+                if (form.bannerRemoved) {
+                    _selectedEventBanner.value = null
+                } else if (form.newEncodedBanner != null) {
+                    _selectedEventBanner.value = form.bannerPreviewBitmap
+                }
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    editEventError = null,
+                    selectedMarker = MapMarkerItem.EventMarker(updatedEvent),
+                    statusMessage = "Event updated."
+                )
+                onSuccess()
+            } else {
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    editEventError = result.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not update event.")
+                    } ?: "Could not update event."
+                )
+            }
+        }
+    }
+
+    fun cancelEvent(event: SocialEvent) {
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val result = discoveryRepository.cancelEvent(event.id)
+            if (result.isSuccess) {
+                val cancelled = event.copy(status = "CANCELLED")
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    selectedMarker = MapMarkerItem.EventMarker(cancelled),
+                    statusMessage = "Event cancelled. History and RSVPs have been preserved."
+                )
+            } else {
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    statusMessage = result.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not cancel event.")
+                    } ?: "Could not cancel event."
+                )
+            }
+        }
+    }
+
+    fun inviteUserByUsername(event: SocialEvent, hostName: String, rawUsername: String) {
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val clean = rawUsername.trim().removePrefix("@").lowercase()
+            val lookup = userRepository.lookupUserIdByUsername(clean)
+            val inviteeUid = lookup.getOrNull()
+            if (lookup.isFailure || inviteeUid.isNullOrBlank()) {
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    statusMessage = if (lookup.isFailure) {
+                        lookup.exceptionOrNull()?.let {
+                            friendlyFirestoreErrorMessage(it, "Could not look up @$clean.")
+                        } ?: "Could not look up @$clean."
+                    } else {
+                        "No AirMate user found with username @$clean."
+                    }
+                )
+                return@launch
+            }
+            if (inviteeUid == currentUserId) {
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    statusMessage = "You cannot invite yourself."
+                )
+                return@launch
+            }
+            val invRes = discoveryRepository.inviteUserToEvent(
+                event = event,
+                inviteeUid = inviteeUid,
+                hostName = hostName,
+                inviteeName = "@$clean"
+            )
+            _controls.value = _controls.value.copy(
+                isActionInProgress = false,
+                statusMessage = if (invRes.isSuccess) {
+                    "Invitation sent to @$clean."
+                } else {
+                    invRes.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not send invitation.")
+                    } ?: "Could not send invitation."
+                }
+            )
+        }
+    }
+
+    fun revokeEventInvitation(eventId: String, inviteeUid: String) {
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val res = discoveryRepository.revokeEventInvitation(eventId, inviteeUid)
+            _controls.value = _controls.value.copy(
+                isActionInProgress = false,
+                statusMessage = if (res.isSuccess) "Invitation revoked."
+                else res.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not revoke invitation.")
+                } ?: "Could not revoke invitation."
+            )
+        }
+    }
+
+    fun addEventComment(eventId: String, authorName: String, text: String) {
+        if (_controls.value.isActionInProgress) return
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val res = discoveryRepository.addEventComment(eventId, authorName, text)
+            _controls.value = _controls.value.copy(
+                isActionInProgress = false,
+                statusMessage = if (res.isSuccess) "Memory posted."
+                else res.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not post comment.")
+                } ?: "Could not post comment."
+            )
+        }
+    }
+
+    fun updateEventComment(eventId: String, commentId: String, text: String) {
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val res = discoveryRepository.updateEventComment(eventId, commentId, text)
+            _controls.value = _controls.value.copy(
+                isActionInProgress = false,
+                statusMessage = if (res.isSuccess) "Comment updated."
+                else res.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not update comment.")
+                } ?: "Could not update comment."
+            )
+        }
+    }
+
+    fun deleteEventComment(eventId: String, commentId: String) {
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val res = discoveryRepository.deleteEventComment(eventId, commentId)
+            _controls.value = _controls.value.copy(
+                isActionInProgress = false,
+                statusMessage = if (res.isSuccess) "Comment removed."
+                else res.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not delete comment.")
+                } ?: "Could not delete comment."
+            )
+        }
+    }
+
+    fun requestActivityMeetup(activity: CompanyActivity, requesterName: String) {
+        if (activity.sampleData || activity.id.isBlank()) {
+            _controls.value = _controls.value.copy(statusMessage = "Sample preview only — create or select a live item to send real requests.")
+            return
+        }
+        if (activity.creatorId == currentUserId) {
+            _controls.value = _controls.value.copy(statusMessage = "You posted this activity.")
+            return
+        }
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val result = inboxRepository.createMeetingRequest(
+                hostId = activity.creatorId,
+                targetType = "ACTIVITY",
+                targetId = activity.id,
+                title = activity.title,
+                message = "Hi ${activity.creatorName}, I'd love to join for ${activity.activityType} (${activity.timeLabel}).",
+                requesterName = requesterName,
+                hostName = activity.creatorName
+            )
+            val msg = if (result.isSuccess) "Meetup request sent to ${activity.creatorName}."
+            else result.exceptionOrNull()?.let {
+                friendlyFirestoreErrorMessage(it, "Could not send meetup request.")
+            } ?: "Could not send meetup request."
+            _controls.value = _controls.value.copy(isActionInProgress = false, statusMessage = msg, selectedMarker = null)
+        }
+    }
+
+    fun requestPersonMeetup(person: UserAvailability, requesterName: String) {
+        if (person.sampleData || person.userId.isBlank()) {
+            _controls.value = _controls.value.copy(statusMessage = "Sample preview only — create or select a live item to send real requests.")
+            return
+        }
+        if (person.userId == currentUserId) {
+            _controls.value = _controls.value.copy(statusMessage = "This is your own availability card.")
+            return
+        }
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val result = inboxRepository.createMeetingRequest(
+                hostId = person.userId,
+                targetType = "PERSON",
+                targetId = person.userId,
+                title = "Meet up for ${person.mood}",
+                message = "Hi ${person.displayName}, saw you're available for ${person.mood}. Want to meet up?",
+                requesterName = requesterName,
+                hostName = person.displayName
+            )
+            val msg = if (result.isSuccess) "Meetup request sent to ${person.displayName}."
+            else result.exceptionOrNull()?.let {
+                friendlyFirestoreErrorMessage(it, "Could not send meetup request.")
+            } ?: "Could not send meetup request."
+            _controls.value = _controls.value.copy(isActionInProgress = false, statusMessage = msg, selectedMarker = null)
         }
     }
 
@@ -300,13 +783,8 @@ class MapViewModel(
         }
     }
 
-    fun clearStatusMessage() {
-        _controls.value = _controls.value.copy(statusMessage = null)
-    }
-
-    fun clearErrorMessage() {
-        _controls.value = _controls.value.copy(errorMessage = null)
-    }
+    fun clearStatusMessage() { _controls.value = _controls.value.copy(statusMessage = null) }
+    fun clearErrorMessage() { _controls.value = _controls.value.copy(errorMessage = null) }
 
     private companion object {
         const val TAG = "MapVM"

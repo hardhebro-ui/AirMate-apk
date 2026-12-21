@@ -88,6 +88,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.common.Base64ImageHelper
 import com.example.common.ErrorBanner
 import com.example.common.SaathAvatar
 import com.example.common.SaathBrandMark
@@ -115,12 +116,12 @@ fun ProfileSetupScreen(
         if (uri != null) {
             viewModel.onPhotoSaveStarted()
             scope.launch {
-                val result = AvatarStorageHelper.savePickedAvatar(context, userId, uri)
+                val result = Base64ImageHelper.processProfileImage(context, uri)
                 result.fold(
-                    onSuccess = { fileUri -> viewModel.onLocalPhotoSaved(fileUri) },
+                    onSuccess = { encoded -> viewModel.onEncodedPhotoReady(encoded) },
                     onFailure = { err ->
                         viewModel.onPhotoSaveFailed(
-                            err.localizedMessage ?: "Could not load that image. Please try another."
+                            err.localizedMessage ?: "Could not process that image. Please try another JPEG, PNG, or WebP photo."
                         )
                     }
                 )
@@ -334,6 +335,7 @@ fun ProfileSetupScreen(
                                 )
                             },
                             onUseGooglePhoto = viewModel::onUseGooglePhoto,
+                            onRemovePhoto = viewModel::onRemoveCustomPhoto,
                             onFullNameChanged = viewModel::onFullNameChanged,
                             onUsernameChanged = viewModel::onUsernameChanged
                         )
@@ -408,6 +410,7 @@ private fun IdentityStepContent(
     hasGooglePhoto: Boolean,
     onPickPhoto: () -> Unit,
     onUseGooglePhoto: () -> Unit,
+    onRemovePhoto: () -> Unit,
     onFullNameChanged: (String) -> Unit,
     onUsernameChanged: (String) -> Unit
 ) {
@@ -431,6 +434,7 @@ private fun IdentityStepContent(
                     SaathAvatar(
                         initials = state.fullName.ifBlank { "AM" }.take(2),
                         photoUrl = state.photoUrl,
+                        bitmap = state.previewBitmap,
                         size = 96.dp,
                         accentColor = MaterialTheme.colorScheme.primary
                     )
@@ -471,29 +475,41 @@ private fun IdentityStepContent(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = if (state.isCustomLocalPhoto) {
-                        "Custom photo selected (saved on this device)"
+                    text = if (state.encodedPhotoSummary != null) {
+                        "Compressed photo ready (${state.encodedPhotoSummary})"
+                    } else if (state.isCustomLocalPhoto) {
+                        "Custom photo selected"
                     } else if (hasGooglePhoto) {
                         "Using your Google photo — tap the camera to change"
                     } else {
-                        "Upload a photo so friends recognize you"
+                        "Upload a photo (max 512×512 px, 150 KB compressed)"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (state.isCustomLocalPhoto && hasGooglePhoto) {
+                if (state.isCustomLocalPhoto || state.encodedPhotoSummary != null) {
                     Spacer(modifier = Modifier.height(6.dp))
-                    TextButton(
-                        onClick = onUseGooglePhoto,
-                        modifier = Modifier.testTag("onboarding_use_google_photo")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Use Google photo")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (hasGooglePhoto) {
+                            TextButton(
+                                onClick = onUseGooglePhoto,
+                                modifier = Modifier.testTag("onboarding_use_google_photo")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Use Google photo")
+                            }
+                        }
+                        TextButton(
+                            onClick = onRemovePhoto,
+                            modifier = Modifier.testTag("onboarding_remove_photo")
+                        ) {
+                            Text("Remove", color = MaterialTheme.colorScheme.error)
+                        }
                     }
                 }
                 state.photoError?.let { err ->

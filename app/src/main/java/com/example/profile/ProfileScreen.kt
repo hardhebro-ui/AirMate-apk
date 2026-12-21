@@ -1,7 +1,11 @@
 package com.example.profile
 
-import androidx.compose.foundation.Image
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,7 +15,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,14 +25,20 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Event
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.LocationOn
-import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.PhotoCamera
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,25 +47,35 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.activities.EventListCard
+import com.example.common.Base64ImageHelper
 import com.example.common.EmptyStateCard
+import com.example.common.ErrorBanner
 import com.example.common.SaathAvatar
 import com.example.common.SampleDataBadge
-import com.example.data.SaathSampleData
+import com.example.common.sanitizePublicPhotoUrl
+import com.example.models.SocialEvent
 import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathTealDark
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -67,10 +86,13 @@ fun ProfileScreen(
     isDarkTheme: Boolean,
     onToggleTheme: () -> Unit,
     onSignOutClick: () -> Unit,
+    onOpenEvent: (SocialEvent) -> Unit,
     centerLat: Double,
     centerLng: Double,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val extended = LocalSaathColors.current
     val account = state.account
@@ -79,6 +101,32 @@ fun ProfileScreen(
     val bio = account?.bio?.ifBlank { "Discovering places & meeting great people on AirMate." }
         ?: "Discovering places & meeting great people on AirMate."
     val optedIn = state.availability?.optedIn == true
+
+    var showDeletePhotoDialog by remember { mutableStateOf(false) }
+
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = Base64ImageHelper.processProfileImage(context, uri)
+                res.fold(
+                    onSuccess = { encoded -> viewModel.uploadProfileImage(encoded) },
+                    onFailure = { err ->
+                        viewModel.setPhotoError(
+                            err.localizedMessage ?: "Could not process selected photo."
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(state.photoStatusMessage) {
+        if (state.photoStatusMessage != null) {
+            // Leave visible inline badge until user interacts or triggers another action
+        }
+    }
 
     LazyColumn(
         modifier = modifier
@@ -115,23 +163,84 @@ fun ProfileScreen(
         }
 
         item {
-            // Profile Identity + Instagram-inspired Stat Counters
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 6.dp)
             ) {
+                state.photoError?.let { err ->
+                    ErrorBanner(
+                        message = err,
+                        onDismiss = { viewModel.clearPhotoMessages() },
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    )
+                }
+                state.photoStatusMessage?.let { msg ->
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = extended.availableGreen.copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = extended.availableGreen)
+                            TextButton(onClick = { viewModel.clearPhotoMessages() }) {
+                                Text("OK")
+                            }
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    SaathAvatar(
-                        initials = displayName.take(2),
-                        photoUrl = account?.photoUrl ?: fallbackPhotoUrl,
-                        size = 80.dp,
-                        accentColor = SaathTealDark,
-                        showOnlineDot = optedIn
-                    )
+                    Box(contentAlignment = Alignment.BottomEnd) {
+                        SaathAvatar(
+                            initials = displayName.take(2),
+                            photoUrl = sanitizePublicPhotoUrl(account?.photoUrl)
+                                ?: sanitizePublicPhotoUrl(fallbackPhotoUrl),
+                            bitmap = state.profileBitmap,
+                            size = 84.dp,
+                            accentColor = SaathTealDark,
+                            showOnlineDot = optedIn
+                        )
+                        Surface(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable(enabled = !state.isUpdatingPhoto) {
+                                    photoPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                                .testTag("profile_change_photo_button"),
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            border = BorderStroke(2.dp, MaterialTheme.colorScheme.background)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                if (state.isUpdatingPhoto) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PhotoCamera,
+                                        contentDescription = "Update profile photo",
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.width(16.dp))
                     Row(
                         modifier = Modifier.weight(1f),
@@ -140,10 +249,50 @@ fun ProfileScreen(
                         StatCounter((account?.postsCount ?: 0L).toString(), "Posts")
                         StatCounter((account?.friendsCount ?: 0L).toString(), "Friends")
                         StatCounter((account?.joinedEventsCount ?: 0L).toString(), "Joined")
-                        StatCounter((account?.hostedEventsCount ?: 0L).toString(), "Hosted")
+                        StatCounter(
+                            if (state.hostedEvents.isNotEmpty()) state.hostedEvents.size.toString()
+                            else (account?.hostedEventsCount ?: 0L).toString(),
+                            "Hosted"
+                        )
                     }
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+
+                // Compact photo management actions
+                Row(
+                    modifier = Modifier.padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        enabled = !state.isUpdatingPhoto,
+                        onClick = {
+                            photoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        modifier = Modifier.testTag("profile_upload_photo_button")
+                    ) {
+                        Text(if (state.profileBitmap != null) "Replace photo" else "Add photo")
+                    }
+                    if (state.profileBitmap != null) {
+                        TextButton(
+                            enabled = !state.isUpdatingPhoto,
+                            onClick = { showDeletePhotoDialog = true },
+                            modifier = Modifier.testTag("profile_delete_photo_button")
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Remove", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(bio, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -217,7 +366,8 @@ fun ProfileScreen(
                             onCheckedChange = {
                                 viewModel.toggleAvailability(
                                     displayName = displayName,
-                                    photoUrl = account?.photoUrl ?: fallbackPhotoUrl,
+                                    photoUrl = sanitizePublicPhotoUrl(account?.photoUrl)
+                                        ?: sanitizePublicPhotoUrl(fallbackPhotoUrl),
                                     optedIn = it,
                                     centerLat = centerLat,
                                     centerLng = centerLng
@@ -253,81 +403,75 @@ fun ProfileScreen(
                 item {
                     Column(modifier = Modifier.padding(horizontal = 16.dp)) {
                         EmptyStateCard(
-                            icon = Icons.Rounded.PhotoLibrary,
-                            title = "Your photo stories live here",
-                            description = "Tap the central Create button to publish your first AirMate photo post."
-                        )
-                    }
-                }
-            }
-            ProfileTab.VIDEOS -> {
-                item {
-                    Column(modifier = Modifier.padding(horizontal = 16.dp)) {
-                        EmptyStateCard(
-                            icon = Icons.Rounded.VideoLibrary,
-                            title = "No video reels yet",
-                            description = "Share short clips from events and hangouts using Create → Video Post."
+                            icon = Icons.Rounded.Edit,
+                            title = "Share text updates with your city",
+                            description = "Tap the central Create button → Text Post to publish a note to Explore Public. Feed posts are text-only to keep AirMate fast and lightweight."
                         )
                     }
                 }
             }
             ProfileTab.EVENTS -> {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Featured preview events", style = MaterialTheme.typography.titleSmall)
-                        SampleDataBadge("DEMO")
+                if (state.hostedEvents.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = "Your Hosted Events (${state.hostedEvents.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
                     }
-                }
-                items(state.sampleEvents, key = { it.id }) { event ->
-                    Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                        EventListCard(event = event, onClick = {})
+                    items(state.hostedEvents, key = { it.id }) { event ->
+                        Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                            EventListCard(event = event, onClick = { onOpenEvent(event) })
+                        }
+                    }
+                } else {
+                    item {
+                        Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                            EmptyStateCard(
+                                icon = Icons.Rounded.Event,
+                                title = "No hosted events yet",
+                                description = "Create a public or private event using the + button. Events you host (including private ones) appear here for easy editing, invitations, and cancellation."
+                            )
+                        }
                     }
                 }
             }
             ProfileTab.MEMORIES -> {
                 item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Sample event memories", style = MaterialTheme.typography.titleSmall)
-                        SampleDataBadge("DEMO")
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        state.sampleMemories.forEach { mem ->
-                            Column(modifier = Modifier.weight(1f)) {
-                                if (mem.sampleImageRes != null) {
-                                    Image(
-                                        painter = painterResource(id = mem.sampleImageRes),
-                                        contentDescription = mem.caption,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .aspectRatio(1f)
-                                            .clip(RoundedCornerShape(14.dp))
-                                    )
-                                }
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = mem.sampleEventTitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1
-                                )
-                            }
-                        }
+                    Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        EmptyStateCard(
+                            icon = Icons.Outlined.ChatBubbleOutline,
+                            title = "Text-based event memories",
+                            description = "AirMate stores event memories as comments inside each event. Open any event you joined or hosted to read and share memories."
+                        )
                     }
                 }
             }
         }
+    }
+
+    if (showDeletePhotoDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeletePhotoDialog = false },
+            title = { Text("Remove profile photo?") },
+            text = { Text("Your custom profile picture will be deleted from AirMate.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeletePhotoDialog = false
+                        viewModel.deleteProfileImage()
+                    }
+                ) {
+                    Text("Remove", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeletePhotoDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

@@ -341,3 +341,893 @@ test("Onboarding stores private PII only in users, blocks PII in publicProfiles,
     })
   );
 });
+
+const CHARLIE_UID = "charlie_uid_03";
+
+test("Unauthenticated users cannot create meetup requests or event RSVPs", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const now = new Date(Date.now() - 2000);
+  await assertFails(
+    unauthDb.collection("meetings").doc("m_unauth").set({
+      requesterId: ALICE_UID,
+      hostId: BOB_UID,
+      participantUids: [ALICE_UID, BOB_UID],
+      targetType: "ACTIVITY",
+      targetId: "act_1",
+      title: "Coffee?",
+      status: "PENDING",
+      message: "Hi!",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    unauthDb.collection("events").doc("evt_1").collection("attendees").doc(ALICE_UID).set({
+      eventId: "evt_1",
+      userId: ALICE_UID,
+      displayName: "Alice",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Meetup requests enforce strict host accept/decline and requester cancel rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 5000);
+
+  // Self-request denied
+  await assertFails(
+    aliceDb.collection("meetings").doc("m_self").set({
+      requesterId: ALICE_UID,
+      hostId: ALICE_UID,
+      participantUids: [ALICE_UID, ALICE_UID],
+      targetType: "PERSON",
+      targetId: ALICE_UID,
+      title: "Self meetup",
+      status: "PENDING",
+      message: "Nope",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Alice creates a valid PENDING request to Bob
+  await assertSucceeds(
+    aliceDb.collection("meetings").doc("m_ab_1").set({
+      requesterId: ALICE_UID,
+      hostId: BOB_UID,
+      participantUids: [ALICE_UID, BOB_UID],
+      targetType: "ACTIVITY",
+      targetId: "act_coffee",
+      title: "Coffee partner",
+      status: "PENDING",
+      message: "Free around 5pm?",
+      requesterName: "Alice",
+      hostName: "Bob",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Requester (Alice) cannot accept or decline her own request
+  await assertFails(
+    aliceDb.collection("meetings").doc("m_ab_1").update({
+      status: "ACCEPTED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("meetings").doc("m_ab_1").update({
+      status: "DECLINED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Non-host third party (Charlie) cannot accept or decline
+  await assertFails(
+    charlieDb.collection("meetings").doc("m_ab_1").update({
+      status: "ACCEPTED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    charlieDb.collection("meetings").doc("m_ab_1").update({
+      status: "DECLINED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Host (Bob) can accept valid PENDING request
+  await assertSucceeds(
+    bobDb.collection("meetings").doc("m_ab_1").update({
+      status: "ACCEPTED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Host cannot decline after ACCEPTED
+  await assertFails(
+    bobDb.collection("meetings").doc("m_ab_1").update({
+      status: "DECLINED",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Requester (Alice) can cancel her own active request
+  await assertSucceeds(
+    aliceDb.collection("meetings").doc("m_ab_1").update({
+      status: "CANCELLED",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Separate request for host decline test
+  await assertSucceeds(
+    aliceDb.collection("meetings").doc("m_ab_2").set({
+      requesterId: ALICE_UID,
+      hostId: BOB_UID,
+      participantUids: [ALICE_UID, BOB_UID],
+      targetType: "PERSON",
+      targetId: BOB_UID,
+      title: "Walk",
+      status: "PENDING",
+      message: "Evening walk?",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("meetings").doc("m_ab_2").update({
+      status: "DECLINED",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+});
+
+test("Event RSVP enforces approval-required status, open active events, and host-only management", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 5000);
+
+  // Open public event with requiresApproval = true
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_approval").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Rooftop Dinner",
+      description: "Curated group dinner.",
+      category: "FOOD",
+      areaLabel: "SoMa",
+      coarseLat: 37.78,
+      coarseLng: -122.4,
+      visibility: "PUBLIC",
+      attendeeCount: 1,
+      maxAttendees: 10,
+      scheduledLabel: "Fri 7 PM",
+      requiresApproval: true,
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Cancelled event
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_cancelled").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Cancelled Picnic",
+      description: "Rained out.",
+      category: "COFFEE",
+      areaLabel: "Park",
+      coarseLat: 37.77,
+      coarseLng: -122.42,
+      visibility: "PUBLIC",
+      attendeeCount: 1,
+      maxAttendees: 10,
+      scheduledLabel: "Sun 1 PM",
+      requiresApproval: false,
+      status: "CANCELLED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob cannot self-approve on requiresApproval event
+  await assertFails(
+    bobDb.collection("events").doc("evt_approval").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_approval",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob cannot join cancelled event
+  await assertFails(
+    bobDb.collection("events").doc("evt_cancelled").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_cancelled",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob submits valid REQUESTED RSVP
+  await assertSucceeds(
+    bobDb.collection("events").doc("evt_approval").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_approval",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "REQUESTED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob cannot approve his own REQUESTED RSVP
+  await assertFails(
+    bobDb.collection("events").doc("evt_approval").collection("attendees").doc(BOB_UID).update({
+      status: "APPROVED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Charlie cannot modify Bob's attendee record
+  await assertFails(
+    charlieDb.collection("events").doc("evt_approval").collection("attendees").doc(BOB_UID).update({
+      status: "APPROVED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    charlieDb.collection("events").doc("evt_approval").collection("attendees").doc(BOB_UID).delete()
+  );
+
+  // Host (Alice) approves Bob
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_approval").collection("attendees").doc(BOB_UID).update({
+      status: "APPROVED",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Bob cannot mutate authoritative attendeeCount on event
+  await assertFails(
+    bobDb.collection("events").doc("evt_approval").update({
+      attendeeCount: 2,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Non-host can query approved attendees only
+  await assertSucceeds(
+    charlieDb.collection("events").doc("evt_approval").collection("attendees").where("status", "==", "APPROVED").get()
+  );
+  await assertFails(
+    charlieDb.collection("events").doc("evt_approval").collection("attendees").get()
+  );
+});
+
+test("Verified friendship gate blocks direct client friendship creation and updates", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+  await assertFails(
+    aliceDb.collection("friendships").doc("fr_1").set({
+      requesterId: ALICE_UID,
+      recipientId: BOB_UID,
+      participantUids: [ALICE_UID, BOB_UID],
+      status: "PENDING",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+// --- Build 03B Security Rules Tests ---
+
+function makeValidBase64(byteLen) {
+  return Buffer.alloc(byteLen, 0x42).toString("base64");
+}
+
+test("Profile images enforce owner-only writes, discoverable reads, JPEG MIME, and 150KB/512px limits", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+
+  const sampleB64 = makeValidBase64(120);
+
+  // Seed non-discoverable publicProfile for Alice
+  await assertSucceeds(
+    aliceDb.collection("publicProfiles").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      username: "alice_img",
+      bio: "Hello",
+      areaLabel: "SF",
+      discoverable: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Owner can upload valid compressed JPEG profile image
+  await assertSucceeds(
+    aliceDb.collection("profileImages").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      imageBase64: sampleB64,
+      mimeType: "image/jpeg",
+      byteSize: 120,
+      width: 512,
+      height: 512,
+      updatedAt: now,
+    })
+  );
+
+  // Bulk list scraping denied
+  await assertFails(bobDb.collection("profileImages").get());
+
+  // Non-discoverable profile image cannot be read by Bob
+  await assertFails(bobDb.collection("profileImages").doc(ALICE_UID).get());
+
+  // Flip discoverable=true -> Bob can read
+  await assertSucceeds(
+    aliceDb.collection("publicProfiles").doc(ALICE_UID).update({
+      discoverable: true,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertSucceeds(bobDb.collection("profileImages").doc(ALICE_UID).get());
+
+  // Non-owner cannot overwrite or delete Alice's profile image
+  await assertFails(
+    bobDb.collection("profileImages").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      imageBase64: sampleB64,
+      mimeType: "image/jpeg",
+      byteSize: 120,
+      width: 256,
+      height: 256,
+      updatedAt: now,
+    })
+  );
+  await assertFails(bobDb.collection("profileImages").doc(ALICE_UID).delete());
+
+  // Oversized byteSize (> 150 KB) rejected
+  const overBytes = 153601;
+  await assertFails(
+    aliceDb.collection("profileImages").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      imageBase64: makeValidBase64(overBytes),
+      mimeType: "image/jpeg",
+      byteSize: overBytes,
+      width: 512,
+      height: 512,
+      updatedAt: now,
+    })
+  );
+
+  // Oversized dimensions (> 512 px) and wrong MIME rejected
+  await assertFails(
+    aliceDb.collection("profileImages").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      imageBase64: sampleB64,
+      mimeType: "image/jpeg",
+      byteSize: 120,
+      width: 513,
+      height: 512,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("profileImages").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      imageBase64: sampleB64,
+      mimeType: "image/png",
+      byteSize: 120,
+      width: 512,
+      height: 512,
+      updatedAt: now,
+    })
+  );
+
+  // Spoofed byteSize vs actual base64 length rejected
+  await assertFails(
+    aliceDb.collection("profileImages").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      imageBase64: makeValidBase64(600),
+      mimeType: "image/jpeg",
+      byteSize: 120,
+      width: 512,
+      height: 512,
+      updatedAt: now,
+    })
+  );
+
+  // Owner can delete own profile image
+  await assertSucceeds(aliceDb.collection("profileImages").doc(ALICE_UID).delete());
+});
+
+test("Event banners enforce host-only writes, access gating, JPEG MIME, and 300KB/1200x600 limits", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 5000);
+  const bannerB64 = makeValidBase64(240);
+
+  // Public event with extended Build 03B fields
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_pub_banner").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Sunset Rooftop Jam",
+      description: "Live acoustic session.",
+      category: "MUSIC",
+      areaLabel: "Mission",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      visibility: "PUBLIC",
+      attendeeCount: 1,
+      maxAttendees: 25,
+      scheduledLabel: "Sat, 6:00 PM",
+      startTimeMillis: Date.now() + 86400000,
+      endTimeMillis: Date.now() + 93600000,
+      venueLabel: "Skyline Terrace",
+      contributionDetails: "BYOB or snacks",
+      rules: "Respect neighbors",
+      hasBanner: true,
+      requiresApproval: false,
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Non-host cannot write banner
+  await assertFails(
+    bobDb.collection("eventBanners").doc("evt_pub_banner").set({
+      eventId: "evt_pub_banner",
+      hostId: BOB_UID,
+      imageBase64: bannerB64,
+      mimeType: "image/jpeg",
+      byteSize: 240,
+      width: 1200,
+      height: 600,
+      updatedAt: now,
+    })
+  );
+
+  // Host uploads valid banner
+  await assertSucceeds(
+    aliceDb.collection("eventBanners").doc("evt_pub_banner").set({
+      eventId: "evt_pub_banner",
+      hostId: ALICE_UID,
+      imageBase64: bannerB64,
+      mimeType: "image/jpeg",
+      byteSize: 240,
+      width: 1200,
+      height: 600,
+      updatedAt: now,
+    })
+  );
+
+  // Public event banner readable by signed-in user; list denied
+  await assertSucceeds(bobDb.collection("eventBanners").doc("evt_pub_banner").get());
+  await assertFails(bobDb.collection("eventBanners").get());
+
+  // Oversized banner (> 300 KB) and invalid dimensions rejected
+  const overBanner = 307201;
+  await assertFails(
+    aliceDb.collection("eventBanners").doc("evt_pub_banner").set({
+      eventId: "evt_pub_banner",
+      hostId: ALICE_UID,
+      imageBase64: makeValidBase64(overBanner),
+      mimeType: "image/jpeg",
+      byteSize: overBanner,
+      width: 1200,
+      height: 600,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("eventBanners").doc("evt_pub_banner").set({
+      eventId: "evt_pub_banner",
+      hostId: ALICE_UID,
+      imageBase64: bannerB64,
+      mimeType: "image/jpeg",
+      byteSize: 240,
+      width: 1201,
+      height: 600,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("eventBanners").doc("evt_pub_banner").set({
+      eventId: "evt_pub_banner",
+      hostId: ALICE_UID,
+      imageBase64: bannerB64,
+      mimeType: "image/jpeg",
+      byteSize: 240,
+      width: 800,
+      height: 601,
+      updatedAt: now,
+    })
+  );
+
+  // Non-host cannot delete banner; host can
+  await assertFails(bobDb.collection("eventBanners").doc("evt_pub_banner").delete());
+  await assertSucceeds(aliceDb.collection("eventBanners").doc("evt_pub_banner").delete());
+});
+
+test("Private events, invitations, banners, and RSVP access are strictly enforced", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 5000);
+  const bannerB64 = makeValidBase64(180);
+
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_priv").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Private Birthday Dinner",
+      description: "Invite-only dinner.",
+      category: "BIRTHDAY",
+      areaLabel: "SoMa",
+      coarseLat: 37.78,
+      coarseLng: -122.4,
+      visibility: "PRIVATE",
+      attendeeCount: 1,
+      maxAttendees: 12,
+      scheduledLabel: "Fri 8 PM",
+      hasBanner: true,
+      requiresApproval: false,
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("eventBanners").doc("evt_priv").set({
+      eventId: "evt_priv",
+      hostId: ALICE_UID,
+      imageBase64: bannerB64,
+      mimeType: "image/jpeg",
+      byteSize: 180,
+      width: 800,
+      height: 400,
+      updatedAt: now,
+    })
+  );
+
+  // Private event & banner hidden from uninvited Bob & Charlie
+  await assertFails(bobDb.collection("events").doc("evt_priv").get());
+  await assertFails(bobDb.collection("eventBanners").doc("evt_priv").get());
+  await assertFails(charlieDb.collection("events").doc("evt_priv").get());
+
+  // Uninvited Bob cannot RSVP to private event
+  await assertFails(
+    bobDb.collection("events").doc("evt_priv").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_priv",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Host cannot self-invite
+  await assertFails(
+    aliceDb.collection("eventInvitations").doc(`evt_priv_${ALICE_UID}`).set({
+      eventId: "evt_priv",
+      eventTitle: "Private Birthday Dinner",
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      inviteeId: ALICE_UID,
+      status: "PENDING",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Non-host (Bob) cannot send invitation
+  await assertFails(
+    bobDb.collection("eventInvitations").doc(`evt_priv_${CHARLIE_UID}`).set({
+      eventId: "evt_priv",
+      eventTitle: "Private Birthday Dinner",
+      hostId: BOB_UID,
+      hostName: "Bob",
+      inviteeId: CHARLIE_UID,
+      status: "PENDING",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Host (Alice) invites Bob
+  const invId = `evt_priv_${BOB_UID}`;
+  await assertSucceeds(
+    aliceDb.collection("eventInvitations").doc(invId).set({
+      eventId: "evt_priv",
+      eventTitle: "Private Birthday Dinner",
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      inviteeId: BOB_UID,
+      status: "PENDING",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Invited Bob can read private event & banner and list his own invitations
+  await assertSucceeds(bobDb.collection("events").doc("evt_priv").get());
+  await assertSucceeds(bobDb.collection("eventBanners").doc("evt_priv").get());
+  await assertSucceeds(bobDb.collection("eventInvitations").where("inviteeId", "==", BOB_UID).get());
+
+  // Third party Charlie cannot read Bob's invitation or accept it
+  await assertFails(charlieDb.collection("eventInvitations").doc(invId).get());
+  await assertFails(
+    charlieDb.collection("eventInvitations").doc(invId).update({
+      status: "ACCEPTED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Host cannot accept on Bob's behalf
+  await assertFails(
+    aliceDb.collection("eventInvitations").doc(invId).update({
+      status: "ACCEPTED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Before accepting invitation, Bob cannot RSVP yet
+  await assertFails(
+    bobDb.collection("events").doc("evt_priv").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_priv",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob accepts invitation -> now RSVP succeeds
+  await assertSucceeds(
+    bobDb.collection("eventInvitations").doc(invId).update({
+      status: "ACCEPTED",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("events").doc("evt_priv").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_priv",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Host can edit event details and cancel; cancelling blocks new RSVPs while preserving doc
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_priv").update({
+      title: "Updated Birthday Dinner",
+      status: "CANCELLED",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(aliceDb.collection("events").doc("evt_priv").get());
+
+  // Host invites Charlie -> rejected because event is CANCELLED
+  await assertFails(
+    aliceDb.collection("eventInvitations").doc(`evt_priv_${CHARLIE_UID}`).set({
+      eventId: "evt_priv",
+      eventTitle: "Updated Birthday Dinner",
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      inviteeId: CHARLIE_UID,
+      status: "PENDING",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Non-host cannot revoke invitation; host can
+  await assertFails(bobDb.collection("eventInvitations").doc(invId).delete());
+  await assertSucceeds(aliceDb.collection("eventInvitations").doc(invId).delete());
+});
+
+test("Event comments are text-only, role-gated to host and approved attendees, and support host moderation", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 5000);
+
+  // Private event + invite Bob + approve Bob
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_mem").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Coffee Walk Memories",
+      description: "Share text memories here.",
+      category: "COFFEE",
+      areaLabel: "Park",
+      coarseLat: 37.77,
+      coarseLng: -122.43,
+      visibility: "PRIVATE",
+      attendeeCount: 1,
+      maxAttendees: 10,
+      scheduledLabel: "Sun 10 AM",
+      requiresApproval: false,
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("eventInvitations").doc(`evt_mem_${BOB_UID}`).set({
+      eventId: "evt_mem",
+      eventTitle: "Coffee Walk Memories",
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      inviteeId: BOB_UID,
+      status: "PENDING",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("eventInvitations").doc(`evt_mem_${BOB_UID}`).update({
+      status: "ACCEPTED",
+      updatedAt: new Date(Date.now() - 3000),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("events").doc("evt_mem").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_mem",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Host posts comment
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_mem").collection("comments").doc("c_alice").set({
+      eventId: "evt_mem",
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      text: "Great morning walk, everyone!",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Approved attendee Bob posts comment
+  await assertSucceeds(
+    bobDb.collection("events").doc("evt_mem").collection("comments").doc("c_bob").set({
+      eventId: "evt_mem",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      text: "Best espresso spot in the city.",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Smuggled image/Base64 field rejected
+  await assertFails(
+    bobDb.collection("events").doc("evt_mem").collection("comments").doc("c_bad").set({
+      eventId: "evt_mem",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      text: "Trying to upload photo",
+      imageBase64: makeValidBase64(30),
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Uninvited Charlie cannot read or write comments on private event
+  await assertFails(charlieDb.collection("events").doc("evt_mem").collection("comments").get());
+  await assertFails(
+    charlieDb.collection("events").doc("evt_mem").collection("comments").doc("c_charlie").set({
+      eventId: "evt_mem",
+      authorId: CHARLIE_UID,
+      authorName: "Charlie",
+      text: "Sneaking in",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob can edit own comment, cannot edit Alice's comment
+  await assertSucceeds(
+    bobDb.collection("events").doc("evt_mem").collection("comments").doc("c_bob").update({
+      text: "Best espresso spot ever!",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    bobDb.collection("events").doc("evt_mem").collection("comments").doc("c_alice").update({
+      text: "Tampered",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Host (Alice) can moderate/delete Bob's comment; Bob cannot delete Alice's comment
+  await assertFails(
+    bobDb.collection("events").doc("evt_mem").collection("comments").doc("c_alice").delete()
+  );
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_mem").collection("comments").doc("c_bob").delete()
+  );
+});
+
+test("Feed posts allow TEXT creation only and block new PHOTO/VIDEO media posts", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_text_1").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorUsername: "alice_air",
+      caption: "Anyone up for board games tonight?",
+      mediaType: "TEXT",
+      locationLabel: "Mission",
+      visibility: "PUBLIC",
+      likesCount: 0,
+      commentsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertFails(
+    aliceDb.collection("posts").doc("post_photo_1").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorUsername: "alice_air",
+      caption: "Photo blocked",
+      mediaType: "PHOTO",
+      mediaUrl: "https://example.com/pic.jpg",
+      visibility: "PUBLIC",
+      likesCount: 0,
+      commentsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertFails(
+    aliceDb.collection("posts").doc("post_video_1").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorUsername: "alice_air",
+      caption: "Video blocked",
+      mediaType: "VIDEO",
+      visibility: "PUBLIC",
+      likesCount: 0,
+      commentsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+

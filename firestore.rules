@@ -40,6 +40,14 @@ service cloud.firestore {
       return !(key in data) || (data[key] is list && data[key].size() <= maxItems);
     }
 
+    function isOptionalInt(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is int && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isOptionalTimestamp(data, key) {
+      return !(key in data) || (data[key] is timestamp);
+    }
+
     function isValidDateString(val) {
       return val is string && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
     }
@@ -51,6 +59,42 @@ service cloud.firestore {
     function isValidLatLng(lat, lng) {
       return (lat is float || lat is int) && lat >= -90 && lat <= 90 &&
              (lng is float || lng is int) && lng >= -180 && lng <= 180;
+    }
+
+    function isValidBase64(val) {
+      return val is string && val.matches('^[A-Za-z0-9+/]+={0,2}$');
+    }
+
+    function isValidBase64Ratio(byteSize, encodedLen) {
+      return byteSize * 4 <= encodedLen * 3 + 12 &&
+             encodedLen * 3 <= byteSize * 4 + 12;
+    }
+
+    function isEventHost(eventId) {
+      return exists(/databases/$(database)/documents/events/$(eventId)) &&
+             get(/databases/$(database)/documents/events/$(eventId)).data.hostId == request.auth.uid;
+    }
+
+    function isEventInvited(eventId) {
+      return exists(/databases/$(database)/documents/eventInvitations/$(eventId + '_' + request.auth.uid));
+    }
+
+    function isEventInvitationAccepted(eventId) {
+      return exists(/databases/$(database)/documents/eventInvitations/$(eventId + '_' + request.auth.uid)) &&
+             get(/databases/$(database)/documents/eventInvitations/$(eventId + '_' + request.auth.uid)).data.status == 'ACCEPTED';
+    }
+
+    function isApprovedAttendee(eventId) {
+      return exists(/databases/$(database)/documents/events/$(eventId)/attendees/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/events/$(eventId)/attendees/$(request.auth.uid)).data.status == 'APPROVED';
+    }
+
+    function canAccessEvent(eventId) {
+      return exists(/databases/$(database)/documents/events/$(eventId)) &&
+             (get(/databases/$(database)/documents/events/$(eventId)).data.visibility == 'PUBLIC' ||
+              get(/databases/$(database)/documents/events/$(eventId)).data.hostId == request.auth.uid ||
+              isEventInvited(eventId) ||
+              isApprovedAttendee(eventId));
     }
 
     // --- Entity Validation Blueprints ---
@@ -105,7 +149,75 @@ service cloud.firestore {
              data.attendeeCount is int && data.attendeeCount >= 0 && data.attendeeCount <= 5000 &&
              data.maxAttendees is int && data.maxAttendees >= 1 && data.maxAttendees <= 5000 &&
              data.scheduledLabel is string && data.scheduledLabel.size() >= 1 && data.scheduledLabel.size() <= 80 &&
+             isOptionalInt(data, 'startTimeMillis', 0, 4102444800000) &&
+             isOptionalInt(data, 'endTimeMillis', 0, 4102444800000) &&
+             (!('startTimeMillis' in data) || !('endTimeMillis' in data) || data.endTimeMillis > data.startTimeMillis) &&
+             isOptionalTimestamp(data, 'startTimestamp') &&
+             isOptionalTimestamp(data, 'endTimestamp') &&
+             isOptionalString(data, 'venueLabel', 120) &&
+             isOptionalString(data, 'contributionDetails', 300) &&
+             isOptionalString(data, 'rules', 500) &&
+             isOptionalBool(data, 'hasBanner') &&
              isOptionalString(data, 'bannerUrl', 500) &&
+             isOptionalBool(data, 'requiresApproval') &&
+             (!('status' in data) || data.status in ['ACTIVE', 'CANCELLED', 'CLOSED']) &&
+             isPastOrNow(data.createdAt) &&
+             isPastOrNow(data.updatedAt);
+    }
+
+    function isValidProfileImage(data, userId) {
+      return data.uid == userId &&
+             data.mimeType == 'image/jpeg' &&
+             data.byteSize is int && data.byteSize > 0 && data.byteSize <= 153600 &&
+             data.width is int && data.width > 0 && data.width <= 512 &&
+             data.height is int && data.height > 0 && data.height <= 512 &&
+             data.imageBase64 is string && data.imageBase64.size() >= 16 && data.imageBase64.size() <= 204800 &&
+             isValidBase64(data.imageBase64) &&
+             isValidBase64Ratio(data.byteSize, data.imageBase64.size()) &&
+             isPastOrNow(data.updatedAt);
+    }
+
+    function isValidEventBanner(data, eventId) {
+      return data.eventId == eventId &&
+             data.hostId is string && data.hostId.size() <= 128 &&
+             data.mimeType == 'image/jpeg' &&
+             data.byteSize is int && data.byteSize > 0 && data.byteSize <= 307200 &&
+             data.width is int && data.width > 0 && data.width <= 1200 &&
+             data.height is int && data.height > 0 && data.height <= 600 &&
+             data.imageBase64 is string && data.imageBase64.size() >= 16 && data.imageBase64.size() <= 409600 &&
+             isValidBase64(data.imageBase64) &&
+             isValidBase64Ratio(data.byteSize, data.imageBase64.size()) &&
+             isPastOrNow(data.updatedAt);
+    }
+
+    function isValidEventInvitation(data) {
+      return data.eventId is string && isValidId(data.eventId) &&
+             data.eventTitle is string && data.eventTitle.size() >= 1 && data.eventTitle.size() <= 100 &&
+             data.hostId is string && data.hostId.size() <= 128 &&
+             data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 80 &&
+             data.inviteeId is string && data.inviteeId.size() <= 128 &&
+             data.inviteeId != data.hostId &&
+             isOptionalString(data, 'inviteeName', 80) &&
+             data.status in ['PENDING', 'ACCEPTED', 'DECLINED'] &&
+             isPastOrNow(data.createdAt) &&
+             isPastOrNow(data.updatedAt);
+    }
+
+    function isValidEventComment(data, eventId) {
+      return data.eventId == eventId &&
+             data.authorId is string && data.authorId.size() <= 128 &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 500 &&
+             isPastOrNow(data.createdAt) &&
+             isPastOrNow(data.updatedAt);
+    }
+
+    function isValidEventAttendee(data) {
+      return data.eventId is string && isValidId(data.eventId) &&
+             data.userId is string && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             isOptionalString(data, 'photoUrl', 500) &&
+             data.status in ['REQUESTED', 'APPROVED', 'DECLINED'] &&
              isPastOrNow(data.createdAt) &&
              isPastOrNow(data.updatedAt);
     }
@@ -145,7 +257,7 @@ service cloud.firestore {
              data.authorUsername is string && data.authorUsername.size() >= 3 && data.authorUsername.size() <= 32 &&
              isOptionalString(data, 'authorPhotoUrl', 500) &&
              data.caption is string && data.caption.size() <= 1000 &&
-             data.mediaType in ['PHOTO', 'VIDEO'] &&
+             data.mediaType in ['TEXT', 'PHOTO', 'VIDEO'] &&
              isOptionalString(data, 'mediaUrl', 500) &&
              isOptionalString(data, 'locationLabel', 100) &&
              data.visibility in ['PUBLIC', 'FRIENDS'] &&
@@ -175,6 +287,8 @@ service cloud.firestore {
              data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
              data.status in ['PENDING', 'ACCEPTED', 'DECLINED', 'CANCELLED'] &&
              data.message is string && data.message.size() <= 400 &&
+             isOptionalString(data, 'requesterName', 80) &&
+             isOptionalString(data, 'hostName', 80) &&
              isPastOrNow(data.createdAt) &&
              isPastOrNow(data.updatedAt);
     }
@@ -281,24 +395,162 @@ service cloud.firestore {
                        existing().userId == request.auth.uid;
     }
 
+    // Compressed Base64 Profile Images (separate collection; max 512x512 px / 150 KB JPEG)
+    match /profileImages/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) &&
+                    (request.auth.uid == userId ||
+                     (exists(/databases/$(database)/documents/publicProfiles/$(userId)) &&
+                      get(/databases/$(database)/documents/publicProfiles/$(userId)).data.discoverable == true));
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().keys().hasAll(['uid', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
+                       isValidProfileImage(incoming(), userId);
+      allow update: if isSignedIn() && isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().keys().hasAll(['uid', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['uid', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
+                       isValidProfileImage(incoming(), userId);
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // Compressed Base64 Event Banners (separate collection; max 1200x600 px / 300 KB JPEG; host-only write)
+    match /eventBanners/{eventId} {
+      allow get: if isSignedIn() && isValidId(eventId) && canAccessEvent(eventId);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(eventId) &&
+                       isEventHost(eventId) &&
+                       incoming().hostId == request.auth.uid &&
+                       incoming().keys().hasAll(['eventId', 'hostId', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['eventId', 'hostId', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
+                       isValidEventBanner(incoming(), eventId);
+      allow update: if isSignedIn() && isValidId(eventId) &&
+                       isEventHost(eventId) &&
+                       incoming().hostId == request.auth.uid &&
+                       incoming().keys().hasAll(['eventId', 'hostId', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['eventId', 'hostId', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
+                       isValidEventBanner(incoming(), eventId);
+      allow delete: if isSignedIn() && isValidId(eventId) && isEventHost(eventId);
+    }
+
+    // Private Event Invitations (deterministic ID: ${eventId}_${inviteeId})
+    match /eventInvitations/{invitationId} {
+      allow get: if isSignedIn() && isValidId(invitationId) &&
+                    resource != null &&
+                    (existing().hostId == request.auth.uid || existing().inviteeId == request.auth.uid);
+      allow list: if isSignedIn() &&
+                     (existing().hostId == request.auth.uid || existing().inviteeId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(invitationId) &&
+                       invitationId == incoming().eventId + '_' + incoming().inviteeId &&
+                       incoming().hostId == request.auth.uid &&
+                       incoming().status == 'PENDING' &&
+                       isEventHost(incoming().eventId) &&
+                       (!('status' in get(/databases/$(database)/documents/events/$(incoming().eventId)).data) ||
+                        get(/databases/$(database)/documents/events/$(incoming().eventId)).data.status == 'ACTIVE') &&
+                       incoming().keys().hasAll(['eventId', 'eventTitle', 'hostId', 'hostName', 'inviteeId', 'status', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['eventId', 'eventTitle', 'hostId', 'hostName', 'inviteeId', 'inviteeName', 'status', 'createdAt', 'updatedAt']) &&
+                       isValidEventInvitation(incoming());
+      allow update: if isSignedIn() && isValidId(invitationId) &&
+                       isValidEventInvitation(incoming()) &&
+                       existing().inviteeId == request.auth.uid &&
+                       existing().status == 'PENDING' &&
+                       incoming().status in ['ACCEPTED', 'DECLINED'] &&
+                       incoming().eventId == existing().eventId &&
+                       incoming().hostId == existing().hostId &&
+                       incoming().inviteeId == existing().inviteeId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(invitationId) && existing().hostId == request.auth.uid;
+    }
+
     // Events
     match /events/{eventId} {
       allow get: if isSignedIn() && isValidId(eventId) &&
-                    (existing().visibility == 'PUBLIC' || existing().hostId == request.auth.uid);
+                    (existing().visibility == 'PUBLIC' ||
+                     existing().hostId == request.auth.uid ||
+                     isEventInvited(eventId) ||
+                     isApprovedAttendee(eventId));
       allow list: if isSignedIn() &&
                      (existing().visibility == 'PUBLIC' || existing().hostId == request.auth.uid);
       allow create: if isSignedIn() && isValidId(eventId) &&
                        incoming().hostId == request.auth.uid &&
                        incoming().keys().hasAll(['hostId', 'hostName', 'title', 'description', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'visibility', 'attendeeCount', 'maxAttendees', 'scheduledLabel', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['hostId', 'hostName', 'hostPhotoUrl', 'title', 'description', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'visibility', 'attendeeCount', 'maxAttendees', 'scheduledLabel', 'bannerUrl', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['hostId', 'hostName', 'hostPhotoUrl', 'title', 'description', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'visibility', 'attendeeCount', 'maxAttendees', 'scheduledLabel', 'startTimeMillis', 'endTimeMillis', 'startTimestamp', 'endTimestamp', 'venueLabel', 'contributionDetails', 'rules', 'hasBanner', 'bannerUrl', 'requiresApproval', 'status', 'createdAt', 'updatedAt']) &&
                        isValidEvent(incoming());
       allow update: if isSignedIn() && isValidId(eventId) &&
                        isValidEvent(incoming()) &&
                        existing().hostId == request.auth.uid &&
                        incoming().hostId == existing().hostId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['hostName', 'hostPhotoUrl', 'title', 'description', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'visibility', 'attendeeCount', 'maxAttendees', 'scheduledLabel', 'bannerUrl', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['hostName', 'hostPhotoUrl', 'title', 'description', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'visibility', 'attendeeCount', 'maxAttendees', 'scheduledLabel', 'startTimeMillis', 'endTimeMillis', 'startTimestamp', 'endTimestamp', 'venueLabel', 'contributionDetails', 'rules', 'hasBanner', 'bannerUrl', 'requiresApproval', 'status', 'updatedAt']);
       allow delete: if isSignedIn() && isValidId(eventId) && existing().hostId == request.auth.uid;
+
+      // Event RSVP Attendees subcollection (clients cannot mutate events.attendeeCount directly)
+      match /attendees/{userId} {
+        allow get: if isSignedIn() && isValidId(eventId) && isValidId(userId) &&
+                      (request.auth.uid == userId ||
+                       isEventHost(eventId) ||
+                       (resource != null &&
+                        canAccessEvent(eventId) &&
+                        existing().status == 'APPROVED'));
+        allow list: if isSignedIn() && isValidId(eventId) &&
+                       exists(/databases/$(database)/documents/events/$(eventId)) &&
+                       (isEventHost(eventId) ||
+                        (canAccessEvent(eventId) &&
+                         existing().status == 'APPROVED'));
+        allow create: if isSignedIn() && isValidId(eventId) && isValidId(userId) &&
+                         request.auth.uid == userId &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().eventId == eventId &&
+                         incoming().keys().hasAll(['eventId', 'userId', 'displayName', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['eventId', 'userId', 'displayName', 'photoUrl', 'status', 'createdAt', 'updatedAt']) &&
+                         isValidEventAttendee(incoming()) &&
+                         exists(/databases/$(database)/documents/events/$(eventId)) &&
+                         get(/databases/$(database)/documents/events/$(eventId)).data.hostId != request.auth.uid &&
+                         (get(/databases/$(database)/documents/events/$(eventId)).data.visibility == 'PUBLIC' ||
+                          isEventInvitationAccepted(eventId)) &&
+                         (!('status' in get(/databases/$(database)/documents/events/$(eventId)).data) ||
+                          get(/databases/$(database)/documents/events/$(eventId)).data.status == 'ACTIVE') &&
+                         incoming().status == (
+                           (('requiresApproval' in get(/databases/$(database)/documents/events/$(eventId)).data) &&
+                            get(/databases/$(database)/documents/events/$(eventId)).data.requiresApproval == true)
+                             ? 'REQUESTED'
+                             : 'APPROVED'
+                         );
+        allow update: if isSignedIn() && isValidId(eventId) && isValidId(userId) &&
+                         isValidEventAttendee(incoming()) &&
+                         isEventHost(eventId) &&
+                         existing().status in ['REQUESTED', 'APPROVED'] &&
+                         incoming().status in ['APPROVED', 'DECLINED'] &&
+                         incoming().eventId == existing().eventId &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(eventId) && isValidId(userId) &&
+                         (request.auth.uid == userId || isEventHost(eventId));
+      }
+
+      // Text-Based Event Memories via Comments (strictly text-only; zero image/Base64 fields)
+      match /comments/{commentId} {
+        allow get: if isSignedIn() && isValidId(eventId) && isValidId(commentId) && canAccessEvent(eventId);
+        allow list: if isSignedIn() && isValidId(eventId) && canAccessEvent(eventId);
+        allow create: if isSignedIn() && isValidId(eventId) && isValidId(commentId) &&
+                         incoming().authorId == request.auth.uid &&
+                         incoming().keys().hasAll(['eventId', 'authorId', 'authorName', 'text', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['eventId', 'authorId', 'authorName', 'text', 'createdAt', 'updatedAt']) &&
+                         isValidEventComment(incoming(), eventId) &&
+                         (isEventHost(eventId) || isApprovedAttendee(eventId));
+        allow update: if isSignedIn() && isValidId(eventId) && isValidId(commentId) &&
+                         existing().authorId == request.auth.uid &&
+                         incoming().eventId == existing().eventId &&
+                         incoming().authorId == existing().authorId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt']) &&
+                         isValidEventComment(incoming(), eventId);
+        allow delete: if isSignedIn() && isValidId(eventId) && isValidId(commentId) &&
+                         (existing().authorId == request.auth.uid || isEventHost(eventId));
+      }
     }
 
     // Find Company Activities
@@ -350,8 +602,10 @@ service cloud.firestore {
                      (existing().visibility == 'PUBLIC' || existing().authorId == request.auth.uid);
       allow create: if isSignedIn() && isValidId(postId) &&
                        incoming().authorId == request.auth.uid &&
+                       incoming().mediaType == 'TEXT' &&
+                       !('mediaUrl' in incoming()) &&
                        incoming().keys().hasAll(['authorId', 'authorName', 'authorUsername', 'caption', 'mediaType', 'visibility', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['authorId', 'authorName', 'authorUsername', 'authorPhotoUrl', 'caption', 'mediaType', 'mediaUrl', 'locationLabel', 'visibility', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['authorId', 'authorName', 'authorUsername', 'authorPhotoUrl', 'caption', 'mediaType', 'locationLabel', 'visibility', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt']) &&
                        isValidPost(incoming());
       allow update: if isSignedIn() && isValidId(postId) &&
                        isValidPost(incoming()) &&
@@ -376,50 +630,41 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(memoryId) && existing().authorId == request.auth.uid;
     }
 
-    // Meeting Requests (participant-only with terminal state locking)
+    // Meeting Requests (participant-only with strict host/requester role transitions)
     match /meetings/{meetingId} {
       allow get: if isSignedIn() && isValidId(meetingId) && (request.auth.uid in existing().participantUids);
       allow list: if isSignedIn() && (request.auth.uid in existing().participantUids);
       allow create: if isSignedIn() && isValidId(meetingId) &&
                        incoming().requesterId == request.auth.uid &&
+                       incoming().requesterId != incoming().hostId &&
                        incoming().status == 'PENDING' &&
                        (request.auth.uid in incoming().participantUids) &&
                        incoming().keys().hasAll(['requesterId', 'hostId', 'participantUids', 'targetType', 'targetId', 'title', 'status', 'message', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['requesterId', 'hostId', 'participantUids', 'targetType', 'targetId', 'title', 'status', 'message', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['requesterId', 'hostId', 'participantUids', 'targetType', 'targetId', 'title', 'status', 'message', 'requesterName', 'hostName', 'createdAt', 'updatedAt']) &&
                        isValidMeeting(incoming());
       allow update: if isSignedIn() && isValidId(meetingId) &&
                        isValidMeeting(incoming()) &&
                        (request.auth.uid in existing().participantUids) &&
-                       existing().status != 'CANCELLED' &&
-                       existing().status != 'DECLINED' &&
                        incoming().requesterId == existing().requesterId &&
                        incoming().hostId == existing().hostId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                       ((request.auth.uid == existing().hostId &&
+                         existing().status == 'PENDING' &&
+                         incoming().status in ['ACCEPTED', 'DECLINED']) ||
+                        (request.auth.uid == existing().requesterId &&
+                         existing().status in ['PENDING', 'ACCEPTED'] &&
+                         incoming().status == 'CANCELLED'));
       allow delete: if isSignedIn() && isValidId(meetingId) && existing().requesterId == request.auth.uid;
     }
 
-    // Friendships (participant-only)
+    // Friendships (participant-only reads; writes locked until backend verified-meeting issuance)
     match /friendships/{friendshipId} {
       allow get: if isSignedIn() && isValidId(friendshipId) && (request.auth.uid in existing().participantUids);
       allow list: if isSignedIn() && (request.auth.uid in existing().participantUids);
-      allow create: if isSignedIn() && isValidId(friendshipId) &&
-                       incoming().requesterId == request.auth.uid &&
-                       incoming().status == 'PENDING' &&
-                       (request.auth.uid in incoming().participantUids) &&
-                       incoming().keys().hasAll(['requesterId', 'recipientId', 'participantUids', 'status', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['requesterId', 'recipientId', 'participantUids', 'status', 'createdAt', 'updatedAt']) &&
-                       isValidFriendship(incoming());
-      allow update: if isSignedIn() && isValidId(friendshipId) &&
-                       isValidFriendship(incoming()) &&
-                       (request.auth.uid in existing().participantUids) &&
-                       existing().status == 'PENDING' &&
-                       request.auth.uid == existing().recipientId &&
-                       incoming().requesterId == existing().requesterId &&
-                       incoming().recipientId == existing().recipientId &&
-                       incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
-      allow delete: if isSignedIn() && isValidId(friendshipId) && (request.auth.uid in existing().participantUids);
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
     }
 
     // Conversations (participant-only)

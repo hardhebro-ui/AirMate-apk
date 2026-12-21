@@ -1,7 +1,13 @@
 package com.example.repositories
 
+import android.graphics.Bitmap
+import com.example.common.Base64ImageHelper
+import com.example.common.EncodedImage
 import com.example.common.OperationType
 import com.example.common.handleFirestoreError
+import com.example.common.sanitizePublicPhotoUrl
+import com.example.location.LocationHelper
+import com.example.models.ProfileImageDoc
 import com.example.models.UserAccount
 import com.example.models.UserAvailability
 import com.google.firebase.auth.FirebaseAuth
@@ -91,9 +97,10 @@ class UserRepository(
         val safeBio = bio.trim().take(240)
         val safeGender = gender?.trim()?.takeIf { it.isNotEmpty() }?.take(40)
         val safeInterests = interests.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
-        val safePhotoUrl = photoUrl?.trim()?.takeIf { it.isNotEmpty() }?.take(500)
-        // Store only non-local URLs in publicProfiles so other devices never receive dead file:// URIs
-        val publicPhotoUrl = safePhotoUrl?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        // Private owner-only users/{uid} may keep local file:// avatars for on-device rendering
+        val safeLocalOrRemotePhotoUrl = photoUrl?.trim()?.takeIf { it.isNotEmpty() }?.take(500)
+        // Public documents strictly accept validated HTTPS URLs only
+        val publicPhotoUrl = sanitizePublicPhotoUrl(safeLocalOrRemotePhotoUrl)
         val userPath = "users/$uid"
 
         return try {
@@ -125,7 +132,7 @@ class UserRepository(
                     "username" to normalizedUsername,
                     "bio" to safeBio,
                     "email" to user.email?.take(254),
-                    "photoUrl" to safePhotoUrl,
+                    "photoUrl" to safeLocalOrRemotePhotoUrl,
                     "dateOfBirth" to dateOfBirth.trim(),
                     "city" to safeCity,
                     "gender" to safeGender,
@@ -196,7 +203,7 @@ class UserRepository(
                     username = normalizedUsername,
                     bio = safeBio,
                     email = user.email,
-                    photoUrl = safePhotoUrl,
+                    photoUrl = safeLocalOrRemotePhotoUrl,
                     dateOfBirth = dateOfBirth.trim(),
                     city = safeCity,
                     gender = safeGender,
@@ -210,6 +217,115 @@ class UserRepository(
             Result.failure(e)
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, userPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun lookupUserIdByUsername(username: String): Result<String?> {
+        val normalized = username.trim().removePrefix("@").lowercase()
+        val path = "usernames/$normalized"
+        return try {
+            requireUserId()
+            require(normalized.length in 3..20 && normalized.all { it.isLetterOrDigit() || it == '_' }) {
+                "Enter a valid username (3–20 letters, numbers, or underscores)."
+            }
+            val snap = db.collection("usernames").document(normalized).get().await()
+            val uid = if (snap.exists()) snap.getString("userId") else null
+            Result.success(uid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveProfileImage(uid: String, encoded: EncodedImage): Result<Bitmap?> {
+        val path = "profileImages/$uid"
+        return try {
+            val activeUid = requireUserId()
+            check(activeUid == uid) { "Signed-in user changed." }
+            require(encoded.mimeType == Base64ImageHelper.MIME_JPEG) { "Profile photo must be JPEG." }
+            require(encoded.byteSize in 1..Base64ImageHelper.PROFILE_MAX_BYTES) {
+                "Profile photo must be 150 KB or smaller."
+            }
+            require(encoded.imageBase64.length <= Base64ImageHelper.PROFILE_MAX_BASE64_CHARS) {
+                "Encoded profile photo exceeds size limit."
+            }
+            require(encoded.width in 1..Base64ImageHelper.PROFILE_MAX_WIDTH &&
+                encoded.height in 1..Base64ImageHelper.PROFILE_MAX_HEIGHT) {
+                "Profile photo dimensions must be at most 512x512 px."
+            }
+            val payload = mapOf(
+                "uid" to uid,
+                "imageBase64" to encoded.imageBase64,
+                "mimeType" to encoded.mimeType,
+                "byteSize" to encoded.byteSize.toLong(),
+                "width" to encoded.width.toLong(),
+                "height" to encoded.height.toLong(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("profileImages").document(uid).set(payload).await()
+            val bitmap = Base64ImageHelper.decodeBase64ToBitmap(
+                encoded.imageBase64,
+                Base64ImageHelper.PROFILE_MAX_BYTES
+            )
+            if (bitmap != null) {
+                Base64ImageHelper.putCachedProfileBitmap(uid, bitmap)
+            }
+            Result.success(bitmap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getProfileImageBitmap(uid: String, forceRefresh: Boolean = false): Result<Bitmap?> {
+        val path = "profileImages/$uid"
+        return try {
+            requireUserId()
+            if (uid.isBlank()) return Result.success(null)
+            if (!forceRefresh) {
+                Base64ImageHelper.getCachedProfileBitmap(uid)?.let { cached ->
+                    return Result.success(cached)
+                }
+            }
+            val snap = db.collection("profileImages").document(uid).get().await()
+            if (!snap.exists()) {
+                Base64ImageHelper.removeCachedProfileBitmap(uid)
+                return Result.success(null)
+            }
+            val doc = snap.toObject(ProfileImageDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val bitmap = Base64ImageHelper.decodeBase64ToBitmap(
+                doc?.imageBase64,
+                Base64ImageHelper.PROFILE_MAX_BYTES
+            )
+            if (bitmap != null) {
+                Base64ImageHelper.putCachedProfileBitmap(uid, bitmap)
+            }
+            Result.success(bitmap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteProfileImage(uid: String): Result<Unit> {
+        val path = "profileImages/$uid"
+        return try {
+            val activeUid = requireUserId()
+            check(activeUid == uid) { "Signed-in user changed." }
+            db.collection("profileImages").document(uid).delete().await()
+            Base64ImageHelper.removeCachedProfileBitmap(uid)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
             Result.failure(e)
         }
     }
@@ -228,15 +344,21 @@ class UserRepository(
         return try {
             val uid = requireUserId()
             path = "userAvailability/$uid"
+            require(coarseLat.isFinite() && coarseLng.isFinite()) { "Invalid coordinates." }
+            val (safeLat, safeLng) = LocationHelper.coarsen(
+                coarseLat.coerceIn(-90.0, 90.0),
+                coarseLng.coerceIn(-180.0, 180.0)
+            )
+            val safePublicPhotoUrl = sanitizePublicPhotoUrl(photoUrl)
             val docRef = db.collection("userAvailability").document(uid)
             val rawMap = mutableMapOf<String, Any?>(
                 "userId" to uid,
                 "displayName" to displayName.ifBlank { "AirMate Member" }.take(80),
-                "photoUrl" to photoUrl?.takeIf { it.isNotBlank() }?.take(500),
+                "photoUrl" to safePublicPhotoUrl,
                 "optedIn" to optedIn,
                 "areaLabel" to areaLabel.ifBlank { "Nearby Area" }.take(100),
-                "coarseLat" to coarseLat.coerceIn(-90.0, 90.0),
-                "coarseLng" to coarseLng.coerceIn(-180.0, 180.0),
+                "coarseLat" to safeLat,
+                "coarseLng" to safeLng,
                 "mood" to mood.take(40),
                 "note" to note.take(160),
                 "updatedAt" to FieldValue.serverTimestamp()

@@ -1,7 +1,10 @@
 package com.example.onboarding
 
+import android.graphics.Bitmap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.common.Base64ImageHelper
+import com.example.common.EncodedImage
 import com.example.common.friendlyFirestoreErrorMessage
 import com.example.models.UserAccount
 import com.example.repositories.UserRepository
@@ -31,6 +34,9 @@ data class ProfileSetupUiState(
     val dateOfBirthIso: String = "",
     val city: String = "",
     val photoUrl: String? = null,
+    val previewBitmap: Bitmap? = null,
+    val pendingEncodedImage: EncodedImage? = null,
+    val encodedPhotoSummary: String? = null,
     val isCustomLocalPhoto: Boolean = false,
     val bio: String = "",
     val selectedGender: String? = null,
@@ -175,12 +181,32 @@ class ProfileSetupViewModel(
         _uiState.update { it.copy(isSavingPhoto = true, photoError = null) }
     }
 
-    fun onLocalPhotoSaved(fileUri: String) {
+    fun onEncodedPhotoReady(encoded: EncodedImage, localPreviewUri: String? = null) {
+        val decoded = Base64ImageHelper.decodeBase64ToBitmap(
+            encoded.imageBase64,
+            Base64ImageHelper.PROFILE_MAX_BYTES
+        )
         _uiState.update {
             it.copy(
-                photoUrl = fileUri,
+                photoUrl = localPreviewUri ?: it.photoUrl,
+                previewBitmap = decoded,
+                pendingEncodedImage = encoded,
+                encodedPhotoSummary = "${encoded.width}×${encoded.height} • ${Base64ImageHelper.formatKb(encoded.byteSize)}",
                 isCustomLocalPhoto = true,
                 isSavingPhoto = false,
+                photoError = null
+            )
+        }
+    }
+
+    fun onRemoveCustomPhoto() {
+        _uiState.update {
+            it.copy(
+                photoUrl = null,
+                previewBitmap = null,
+                pendingEncodedImage = null,
+                encodedPhotoSummary = null,
+                isCustomLocalPhoto = false,
                 photoError = null
             )
         }
@@ -199,6 +225,9 @@ class ProfileSetupViewModel(
         _uiState.update {
             it.copy(
                 photoUrl = googlePhotoUrl,
+                previewBitmap = null,
+                pendingEncodedImage = null,
+                encodedPhotoSummary = null,
                 isCustomLocalPhoto = false,
                 photoError = null
             )
@@ -380,13 +409,34 @@ class ProfileSetupViewModel(
                     username = OnboardingValidator.normalizeUsername(state.username),
                     dateOfBirth = state.dateOfBirthIso,
                     city = state.city,
-                    photoUrl = state.photoUrl,
+                    // Never leak file:// paths into publicProfiles; keep only remote HTTPS URLs here
+                    photoUrl = state.photoUrl?.takeIf { it.startsWith("https://") },
                     bio = state.bio,
                     gender = state.selectedGender,
                     interests = state.selectedInterests.toList()
                 )
                 result.fold(
                     onSuccess = { saved ->
+                        // Upload compressed Base64 profile photo separately to profileImages/{uid}
+                        val encoded = state.pendingEncodedImage
+                        if (encoded != null) {
+                            val imgResult = userRepository.saveProfileImage(user.uid, encoded)
+                            if (imgResult.isFailure) {
+                                _uiState.update {
+                                    it.copy(
+                                        isSubmitting = false,
+                                        generalError = imgResult.exceptionOrNull()?.let { err ->
+                                            friendlyFirestoreErrorMessage(
+                                                err,
+                                                "Profile saved, but your photo couldn't be uploaded. You can retry on your Profile tab."
+                                            )
+                                        } ?: "Profile saved, but your photo couldn't be uploaded."
+                                    )
+                                }
+                                onCompleted(saved)
+                                return@fold
+                            }
+                        }
                         _uiState.update { it.copy(isSubmitting = false) }
                         onCompleted(saved)
                     },

@@ -14,7 +14,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,9 +70,15 @@ fun GoogleMapSurface(
         position = CameraPosition.fromLatLngZoom(center, 12.6f)
     }
 
-    LaunchedEffect(recenterTrigger, center) {
+    var hasAutoCentered by remember { mutableStateOf(false) }
+
+    LaunchedEffect(recenterTrigger, hasLocationPermission, center) {
         if (recenterTrigger > 0) {
             cameraPositionState.animate(CameraUpdateFactory.newLatLngZoom(center, 13.0f))
+            hasAutoCentered = true
+        } else if (hasLocationPermission && !hasAutoCentered) {
+            cameraPositionState.animate(CameraUpdateFactory.newLatLngZoom(center, 12.8f))
+            hasAutoCentered = true
         }
     }
 
@@ -177,8 +186,11 @@ fun GoogleMapSurface(
                                 .padding(1.dp)
                         ) {
                             SaathAvatar(
-                                initials = marker.availability.sampleAvatarInitials,
-                                photoUrl = marker.availability.photoUrl,
+                                initials = marker.availability.sampleAvatarInitials.ifBlank {
+                                    marker.availability.displayName.take(2).ifBlank { "AM" }
+                                },
+                                photoUrl = null,
+                                bitmap = null,
                                 size = 36.dp,
                                 accentColor = Color(marker.availability.sampleAvatarColorHex),
                                 showOnlineDot = true

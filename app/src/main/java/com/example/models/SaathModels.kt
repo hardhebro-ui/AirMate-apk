@@ -42,11 +42,11 @@ enum class ActivityCategory(val displayName: String) {
 }
 
 enum class MediaType {
-    PHOTO, VIDEO;
+    TEXT, PHOTO, VIDEO;
 
     companion object {
         fun fromRaw(raw: String): MediaType =
-            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: PHOTO
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: TEXT
     }
 }
 
@@ -121,13 +121,90 @@ data class SocialEvent(
     val attendeeCount: Long = 1L,
     val maxAttendees: Long = 20L,
     val scheduledLabel: String = "Soon",
+    val startTimeMillis: Long? = null,
+    val endTimeMillis: Long? = null,
+    val startTimestamp: Timestamp? = null,
+    val endTimestamp: Timestamp? = null,
+    val venueLabel: String? = null,
+    val contributionDetails: String? = null,
+    val rules: String? = null,
+    val hasBanner: Boolean = false,
     val bannerUrl: String? = null,
+    val requiresApproval: Boolean = false,
+    val status: String = "ACTIVE",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     // Client-only metadata for separating demo preview data from live Firestore records
     val sampleData: Boolean = false,
     @DrawableRes val sampleBannerRes: Int? = null,
     val distanceKm: Double = 1.2
+)
+
+@Keep
+@IgnoreExtraProperties
+data class ProfileImageDoc(
+    @DocumentId val id: String = "",
+    val uid: String = "",
+    val imageBase64: String = "",
+    val mimeType: String = "image/jpeg",
+    val byteSize: Long = 0L,
+    val width: Long = 0L,
+    val height: Long = 0L,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class EventBannerDoc(
+    @DocumentId val id: String = "",
+    val eventId: String = "",
+    val hostId: String = "",
+    val imageBase64: String = "",
+    val mimeType: String = "image/jpeg",
+    val byteSize: Long = 0L,
+    val width: Long = 0L,
+    val height: Long = 0L,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class EventInvitation(
+    @DocumentId val id: String = "",
+    val eventId: String = "",
+    val eventTitle: String = "",
+    val hostId: String = "",
+    val hostName: String = "",
+    val inviteeId: String = "",
+    val inviteeName: String? = null,
+    val status: String = "PENDING",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class EventComment(
+    @DocumentId val id: String = "",
+    val eventId: String = "",
+    val authorId: String = "",
+    val authorName: String = "",
+    val text: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class EventAttendee(
+    @DocumentId val id: String = "",
+    val eventId: String = "",
+    val userId: String = "",
+    val displayName: String = "",
+    val photoUrl: String? = null,
+    val status: String = "APPROVED",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
 @Keep

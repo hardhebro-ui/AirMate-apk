@@ -23,7 +23,9 @@ enum class FeedTab(val label: String) {
 
 data class FeedUiState(
     val selectedTab: FeedTab = FeedTab.EXPLORE,
-    val explorePosts: List<SocialPost> = SaathSampleData.samplePublicPosts,
+    val explorePosts: List<SocialPost> = emptyList(),
+    val isLoading: Boolean = true,
+    val usingSamplePosts: Boolean = false,
     val likedPostIds: Set<String> = emptySet(),
     val savedPostIds: Set<String> = emptySet(),
     val errorMessage: String? = null
@@ -35,20 +37,45 @@ class FeedViewModel(
 
     private val _selectedTab = MutableStateFlow(FeedTab.EXPLORE)
     private val _livePosts = MutableStateFlow<List<SocialPost>>(emptyList())
+    private val _livePostsLoaded = MutableStateFlow(false)
+    private val _livePostsFailed = MutableStateFlow(false)
     private val _likedIds = MutableStateFlow<Set<String>>(emptySet())
     private val _savedIds = MutableStateFlow<Set<String>>(emptySet())
     private val _error = MutableStateFlow<String?>(null)
 
+    private data class FeedStreamState(
+        val posts: List<SocialPost>,
+        val loaded: Boolean,
+        val failed: Boolean
+    )
+
+    private val _streamState = combine(
+        _livePosts,
+        _livePostsLoaded,
+        _livePostsFailed
+    ) { posts, loaded, failed ->
+        FeedStreamState(posts, loaded, failed)
+    }
+
     val uiState: StateFlow<FeedUiState> = combine(
         _selectedTab,
-        _livePosts,
+        _streamState,
         _likedIds,
         _savedIds,
         _error
-    ) { tab, live, liked, saved, err ->
+    ) { tab, stream, liked, saved, err ->
+        val hasLive = stream.posts.isNotEmpty()
+        val useSamples = !hasLive && (stream.failed || stream.loaded)
+        val displayedPosts = when {
+            hasLive -> stream.posts
+            useSamples -> SaathSampleData.samplePublicPosts
+            else -> emptyList()
+        }
         FeedUiState(
             selectedTab = tab,
-            explorePosts = live + SaathSampleData.samplePublicPosts,
+            explorePosts = displayedPosts,
+            isLoading = !stream.loaded && !stream.failed,
+            usingSamplePosts = useSamples && displayedPosts.isNotEmpty(),
             likedPostIds = liked,
             savedPostIds = saved,
             errorMessage = err
@@ -68,9 +95,14 @@ class FeedViewModel(
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     Log.w("FeedVM", "Failed observing public posts", firestoreError ?: error)
+                    _livePostsFailed.value = true
                     _error.value = "Showing sample posts while feed sync reconnects."
                 }
-                .collect { _livePosts.value = it }
+                .collect {
+                    _livePosts.value = it
+                    _livePostsLoaded.value = true
+                    _livePostsFailed.value = false
+                }
         }
     }
 

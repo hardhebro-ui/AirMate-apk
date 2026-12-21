@@ -24,15 +24,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.EventAvailable
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PersonAddAlt
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,16 +52,27 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.common.EmptyStateCard
 import com.example.common.SaathAvatar
 import com.example.common.SampleDataBadge
+import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SaathTealDark
 
 @Composable
 fun InboxScreen(
     viewModel: InboxViewModel,
+    snackbarHostState: SnackbarHostState,
     onExploreClick: () -> Unit,
+    onOpenEventId: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val extended = LocalSaathColors.current
+
+    LaunchedEffect(state.statusMessage) {
+        state.statusMessage?.let {
+            snackbarHostState.showSnackbar(it)
+            viewModel.clearStatusMessage()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -73,7 +91,7 @@ fun InboxScreen(
                 Text("Inbox", style = MaterialTheme.typography.headlineLarge, color = MaterialTheme.colorScheme.onBackground)
                 Text("Chats, meetups, friends & alerts", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (state.showSamplePreviews) SampleDataBadge("INCLUDES SAMPLE")
+            if (state.activeSectionIsSample) SampleDataBadge("SAMPLE DATA")
         }
 
         PrimaryTabRow(
@@ -156,42 +174,248 @@ fun InboxScreen(
                 }
 
                 InboxSection.MEETUPS -> {
-                    if (state.meetingRequests.isEmpty()) {
+                    if (state.eventInvitations.isNotEmpty()) {
+                        item(key = "header_event_invitations") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lock,
+                                    contentDescription = "Private event invitations",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = if (state.pendingInvitationsCount > 0) {
+                                        "Event Invitations (${state.pendingInvitationsCount} pending)"
+                                    } else {
+                                        "Event Invitations"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                            }
+                        }
+                        items(state.eventInvitations, key = { "inv_${it.id.ifBlank { it.eventId }}" }) { inv ->
+                            val isBusy = state.busyInvitationId == inv.id.ifBlank { inv.eventId }
+                            val invStatusColor = when (inv.status) {
+                                "ACCEPTED" -> extended.availableGreen
+                                "DECLINED" -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> SaathCoral
+                            }
+                            Surface(
+                                shape = MaterialTheme.shapes.large,
+                                color = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 1.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("event_invitation_card_${inv.eventId}")
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = inv.eventTitle.ifBlank { "Private Event" },
+                                            style = MaterialTheme.typography.titleMedium,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer
+                                        ) {
+                                            Text(
+                                                text = "INVITED",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = "From ${inv.hostName.ifBlank { "Event Host" }}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = invStatusColor.copy(alpha = 0.14f)
+                                        ) {
+                                            Text(
+                                                text = "Status: ${inv.status}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = invStatusColor,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                        if (inv.status in setOf("PENDING", "ACCEPTED")) {
+                                            TextButton(
+                                                onClick = { onOpenEventId(inv.eventId) },
+                                                modifier = Modifier.testTag("invitation_open_${inv.eventId}")
+                                            ) {
+                                                Text("View Event")
+                                            }
+                                        }
+                                    }
+                                    if (inv.status == "PENDING") {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End
+                                        ) {
+                                            OutlinedButton(
+                                                enabled = !isBusy,
+                                                onClick = { viewModel.respondToEventInvitation(inv, accept = false) },
+                                                modifier = Modifier.testTag("invitation_decline_${inv.eventId}")
+                                            ) {
+                                                Text("Decline")
+                                            }
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Button(
+                                                enabled = !isBusy,
+                                                onClick = { viewModel.respondToEventInvitation(inv, accept = true) },
+                                                modifier = Modifier.testTag("invitation_accept_${inv.eventId}")
+                                            ) {
+                                                Text("Accept")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (state.meetingRequests.isEmpty() && state.eventInvitations.isEmpty()) {
                         item {
                             EmptyStateCard(
                                 icon = Icons.Rounded.EventAvailable,
                                 title = "No meetup requests",
-                                description = "Requests to join your Find Company plans will show up here.",
+                                description = "Requests to join your Find Company plans and private event invitations will show up here.",
                                 actionLabel = "Browse Activities",
                                 onActionClick = onExploreClick
                             )
                         }
-                    } else {
+                    } else if (state.meetingRequests.isNotEmpty()) {
+                        if (state.eventInvitations.isNotEmpty()) {
+                            item(key = "header_meetup_requests") {
+                                Text(
+                                    text = "Meetup Requests",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                         items(state.meetingRequests, key = { it.id }) { req ->
+                            val isIncoming = !req.sampleData && req.hostId == state.currentUserId
+                            val isOutgoing = !req.sampleData && req.requesterId == state.currentUserId
+                            val isBusy = state.busyMeetingId == req.id
+                            val counterpartLabel = when {
+                                req.sampleData && req.sampleCounterpartName.isNotBlank() ->
+                                    "Preview from ${req.sampleCounterpartName}"
+                                isIncoming -> "Incoming from ${req.requesterName?.takeIf { it.isNotBlank() } ?: "AirMate member"}"
+                                isOutgoing -> "Outgoing to ${req.hostName?.takeIf { it.isNotBlank() } ?: "Host"}"
+                                else -> ""
+                            }
+                            val statusColor = when (req.status) {
+                                "ACCEPTED" -> extended.availableGreen
+                                "DECLINED", "CANCELLED" -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> SaathCoral
+                            }
                             Surface(
                                 shape = MaterialTheme.shapes.large,
                                 color = MaterialTheme.colorScheme.surface,
                                 tonalElevation = 1.dp
                             ) {
                                 Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                                        Text(req.title, style = MaterialTheme.typography.titleMedium)
-                                        if (req.sampleData) SampleDataBadge("DEMO")
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(req.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        if (req.sampleData) {
+                                            SampleDataBadge("DEMO")
+                                        } else {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = MaterialTheme.colorScheme.secondaryContainer
+                                            ) {
+                                                Text(
+                                                    text = if (isIncoming) "INCOMING" else "OUTGOING",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
                                     }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    if (req.sampleCounterpartName.isNotBlank()) {
-                                        Text("From ${req.sampleCounterpartName}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                    if (counterpartLabel.isNotBlank()) {
                                         Spacer(modifier = Modifier.height(4.dp))
-                                    }
-                                    Text(req.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Spacer(modifier = Modifier.height(8.dp))
-                                    Surface(shape = RoundedCornerShape(999.dp), color = SaathCoral.copy(alpha = 0.14f)) {
                                         Text(
-                                            text = "Status: ${req.status}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = SaathCoral,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            text = counterpartLabel,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary
                                         )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(req.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Surface(shape = RoundedCornerShape(999.dp), color = statusColor.copy(alpha = 0.14f)) {
+                                            Text(
+                                                text = "Status: ${req.status}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = statusColor,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                        if (!req.sampleData) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                if (isIncoming && req.status == "PENDING") {
+                                                    OutlinedButton(
+                                                        enabled = !isBusy,
+                                                        onClick = { viewModel.respondToMeeting(req, accept = false) },
+                                                        modifier = Modifier.testTag("meeting_decline_${req.id}")
+                                                    ) {
+                                                        Text("Decline")
+                                                    }
+                                                    Button(
+                                                        enabled = !isBusy,
+                                                        onClick = { viewModel.respondToMeeting(req, accept = true) },
+                                                        modifier = Modifier.testTag("meeting_accept_${req.id}")
+                                                    ) {
+                                                        Text("Accept")
+                                                    }
+                                                } else if (isOutgoing && req.status in setOf("PENDING", "ACCEPTED")) {
+                                                    OutlinedButton(
+                                                        enabled = !isBusy,
+                                                        onClick = { viewModel.cancelMeeting(req) },
+                                                        modifier = Modifier.testTag("meeting_cancel_${req.id}")
+                                                    ) {
+                                                        Text("Cancel")
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -200,12 +424,37 @@ fun InboxScreen(
                 }
 
                 InboxSection.FRIENDS -> {
+                    item {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.VerifiedUser,
+                                    contentDescription = "Verified friendship protection",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Text(
+                                    text = "Verified friendships require a backend-confirmed meetup. Sending new friend requests is disabled until server verification is deployed.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                     if (state.friendRequests.isEmpty()) {
                         item {
                             EmptyStateCard(
                                 icon = Icons.Rounded.PersonAddAlt,
-                                title = "No friend requests yet",
-                                description = "Meet people at local events first — AirMate keeps connections authentic."
+                                title = "No verified friendships yet",
+                                description = "Meet people at local events first — AirMate unlocks friendships only after verified meetings."
                             )
                         }
                     } else {

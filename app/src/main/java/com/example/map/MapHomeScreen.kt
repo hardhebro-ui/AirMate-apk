@@ -51,6 +51,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -66,6 +67,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.activities.CompanyActivityCard
 import com.example.activities.EventListCard
@@ -74,6 +78,8 @@ import com.example.common.ErrorBanner
 import com.example.common.SaathAvatar
 import com.example.common.SaathBrandMark
 import com.example.common.SampleDataBadge
+import com.example.events.EditEventSheet
+import com.example.location.LocationFetchResult
 import com.example.location.LocationHelper
 import com.example.models.MapMarkerItem
 import com.example.ui.theme.LocalSaathColors
@@ -83,12 +89,15 @@ import kotlinx.coroutines.launch
 @Composable
 fun MapHomeScreen(
     viewModel: MapViewModel,
+    currentUserDisplayName: String,
+    currentUserPhotoUrl: String?,
     unreadNotificationsCount: Int,
     onNotificationsClick: () -> Unit,
     snackbarHostState: SnackbarHostState,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val extended = LocalSaathColors.current
@@ -96,32 +105,67 @@ fun MapHomeScreen(
     var showFilterSheet by remember { mutableStateOf(false) }
     var showSearchSheet by remember { mutableStateOf(false) }
     var showSetupSheet by remember { mutableStateOf(false) }
-    var showPermissionHint by remember { mutableStateOf(false) }
+    var showEditEventSheet by remember { mutableStateOf(false) }
+    var locationHintMessage by remember { mutableStateOf<String?>(null) }
+    var showEnablePermissionButton by remember { mutableStateOf(false) }
     var recenterTrigger by remember { mutableIntStateOf(0) }
     val mapsConfigured = remember { hasValidMapsApiKey() }
+
+    suspend fun refreshLocation(recenterOnSuccess: Boolean) {
+        val result = LocationHelper.fetchCoarseLocationResult(context)
+        viewModel.onLocationResult(result)
+        when (result) {
+            is LocationFetchResult.Success -> {
+                locationHintMessage = null
+                showEnablePermissionButton = false
+                if (recenterOnSuccess) recenterTrigger++
+            }
+            LocationFetchResult.PermissionDenied -> {
+                locationHintMessage = "Using approximate preview area. Enable location to discover nearby."
+                showEnablePermissionButton = true
+            }
+            LocationFetchResult.LocationDisabled -> {
+                locationHintMessage = "Device location is turned off. Turn on Location services for nearby discovery."
+                showEnablePermissionButton = false
+            }
+            LocationFetchResult.Unavailable -> {
+                locationHintMessage = null
+                showEnablePermissionButton = false
+            }
+        }
+    }
 
     val locationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         val granted = grants.values.any { it }
         if (granted) {
-            showPermissionHint = false
-            scope.launch {
-                val coarse = LocationHelper.fetchCoarseLocation(context)
-                viewModel.onLocationUpdated(granted = true, coarse = coarse)
-                recenterTrigger++
-            }
+            scope.launch { refreshLocation(recenterOnSuccess = true) }
         } else {
-            showPermissionHint = true
-            viewModel.onLocationUpdated(granted = false, coarse = null)
+            locationHintMessage = "Using approximate preview area. Enable location to discover nearby."
+            showEnablePermissionButton = true
+            viewModel.onLocationResult(LocationFetchResult.PermissionDenied)
         }
     }
 
     LaunchedEffect(Unit) {
         if (LocationHelper.hasLocationPermission(context)) {
-            val coarse = LocationHelper.fetchCoarseLocation(context)
-            viewModel.onLocationUpdated(granted = true, coarse = coarse)
+            refreshLocation(recenterOnSuccess = false)
         }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (LocationHelper.hasLocationPermission(context)) {
+                    scope.launch { refreshLocation(recenterOnSuccess = false) }
+                } else {
+                    viewModel.onLocationResult(LocationFetchResult.PermissionDenied)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(state.statusMessage) {
@@ -367,7 +411,7 @@ fun MapHomeScreen(
                 }
             }
 
-            AnimatedVisibility(visible = showPermissionHint) {
+            AnimatedVisibility(visible = locationHintMessage != null) {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -383,23 +427,25 @@ fun MapHomeScreen(
                         Icon(Icons.Rounded.LocationOff, null, tint = SaathCoral, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Using approximate preview area. Enable location to discover nearby.",
+                            text = locationHintMessage.orEmpty(),
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(
-                            onClick = {
-                                locationLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.ACCESS_COARSE_LOCATION,
-                                        Manifest.permission.ACCESS_FINE_LOCATION
+                        if (showEnablePermissionButton) {
+                            TextButton(
+                                onClick = {
+                                    locationLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                                            Manifest.permission.ACCESS_FINE_LOCATION
+                                        )
                                     )
-                                )
+                                }
+                            ) {
+                                Text("Enable")
                             }
-                        ) {
-                            Text("Enable")
                         }
-                        IconButton(onClick = { showPermissionHint = false }) {
+                        IconButton(onClick = { locationHintMessage = null }) {
                             Icon(Icons.Rounded.Close, "Dismiss", modifier = Modifier.size(16.dp))
                         }
                     }
@@ -461,11 +507,7 @@ fun MapHomeScreen(
                 SmallFloatingActionButton(
                     onClick = {
                         if (LocationHelper.hasLocationPermission(context)) {
-                            scope.launch {
-                                val coarse = LocationHelper.fetchCoarseLocation(context)
-                                viewModel.onLocationUpdated(granted = true, coarse = coarse)
-                                recenterTrigger++
-                            }
+                            scope.launch { refreshLocation(recenterOnSuccess = true) }
                         } else {
                             locationLauncher.launch(
                                 arrayOf(
@@ -510,41 +552,92 @@ fun MapHomeScreen(
 
     // Active Marker Detail Bottom Sheets
     when (val marker = state.selectedMarker) {
-        is MapMarkerItem.EventMarker -> EventDetailSheet(
-            event = marker.event,
-            onDismiss = { viewModel.selectMarker(null) },
-            onInterestedClick = {
-                viewModel.sendInterestNotification(
-                    title = "Saved: ${marker.event.title}",
-                    body = "${marker.event.scheduledLabel} at ${marker.event.areaLabel}"
+        is MapMarkerItem.EventMarker -> {
+            val isHost = !marker.event.sampleData && marker.event.hostId == state.currentUserId
+            EventDetailSheet(
+                event = marker.event,
+                currentUserId = state.currentUserId,
+                isHost = isHost,
+                bannerBitmap = state.selectedEventBanner,
+                myAttendance = state.myAttendance,
+                attendees = state.eventAttendees,
+                invitations = state.eventInvitations,
+                comments = state.eventComments,
+                commentsLoading = state.commentsLoading,
+                commentsError = state.commentsError,
+                isActionInProgress = state.isActionInProgress,
+                onDismiss = {
+                    showEditEventSheet = false
+                    viewModel.selectMarker(null)
+                },
+                onJoinOrRequestClick = {
+                    viewModel.joinOrRequestEvent(
+                        event = marker.event,
+                        displayName = currentUserDisplayName,
+                        photoUrl = currentUserPhotoUrl
+                    )
+                },
+                onLeaveClick = { viewModel.leaveEvent(marker.event) },
+                onApproveAttendee = { attendeeUid ->
+                    viewModel.respondToEventAttendee(marker.event.id, attendeeUid, approve = true)
+                },
+                onDeclineAttendee = { attendeeUid ->
+                    viewModel.respondToEventAttendee(marker.event.id, attendeeUid, approve = false)
+                },
+                onEditEventClick = { showEditEventSheet = true },
+                onCancelEventConfirm = { viewModel.cancelEvent(marker.event) },
+                onInviteByUsername = { username ->
+                    viewModel.inviteUserByUsername(marker.event, currentUserDisplayName, username)
+                },
+                onRevokeInvitation = { inviteeUid ->
+                    viewModel.revokeEventInvitation(marker.event.id, inviteeUid)
+                },
+                onAddComment = { text ->
+                    viewModel.addEventComment(marker.event.id, currentUserDisplayName, text)
+                },
+                onEditComment = { commentId, text ->
+                    viewModel.updateEventComment(marker.event.id, commentId, text)
+                },
+                onDeleteComment = { commentId ->
+                    viewModel.deleteEventComment(marker.event.id, commentId)
+                },
+                onReportClick = {
+                    viewModel.submitReport("EVENT", marker.event.id, "Flagged from map event details")
+                    viewModel.selectMarker(null)
+                }
+            )
+            if (showEditEventSheet && isHost) {
+                EditEventSheet(
+                    event = marker.event,
+                    existingBannerBitmap = state.selectedEventBanner,
+                    isSaving = state.isActionInProgress,
+                    errorMessage = state.editEventError,
+                    onDismiss = { showEditEventSheet = false },
+                    onSave = { form ->
+                        viewModel.saveEditedEvent(marker.event, form) {
+                            showEditEventSheet = false
+                        }
+                    }
                 )
-                viewModel.selectMarker(null)
-            },
-            onReportClick = {
-                viewModel.submitReport("EVENT", marker.event.id, "Flagged from map event details")
-                viewModel.selectMarker(null)
             }
-        )
+        }
         is MapMarkerItem.ActivityMarker -> ActivityDetailSheet(
             activity = marker.activity,
+            isOwnPost = !marker.activity.sampleData && marker.activity.creatorId == state.currentUserId,
+            isActionInProgress = state.isActionInProgress,
             onDismiss = { viewModel.selectMarker(null) },
             onSendInterestClick = {
-                viewModel.sendInterestNotification(
-                    title = "Interest sent: ${marker.activity.title}",
-                    body = "We noted your interest with ${marker.activity.creatorName}."
-                )
-                viewModel.selectMarker(null)
+                viewModel.requestActivityMeetup(marker.activity, currentUserDisplayName)
             }
         )
         is MapMarkerItem.PersonMarker -> PersonPreviewSheet(
             availability = marker.availability,
+            avatarBitmap = state.selectedPersonAvatar,
+            isSelf = !marker.availability.sampleData && marker.availability.userId == state.currentUserId,
+            isActionInProgress = state.isActionInProgress,
             onDismiss = { viewModel.selectMarker(null) },
             onWaveClick = {
-                viewModel.sendInterestNotification(
-                    title = "Preview wave saved",
-                    body = "Demo note for ${marker.availability.displayName}."
-                )
-                viewModel.selectMarker(null)
+                viewModel.requestPersonMeetup(marker.availability, currentUserDisplayName)
             }
         )
         null -> Unit

@@ -4,14 +4,18 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.LocationManager
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class CoarseLocation(
     val lat: Double,
@@ -19,11 +23,30 @@ data class CoarseLocation(
     val label: String
 )
 
+sealed interface LocationFetchResult {
+    data class Success(val location: CoarseLocation) : LocationFetchResult
+    data object PermissionDenied : LocationFetchResult
+    data object LocationDisabled : LocationFetchResult
+    data object Unavailable : LocationFetchResult
+}
+
 object LocationHelper {
+    private const val CURRENT_LOCATION_TIMEOUT_MS = 8_000L
+
     fun hasLocationPermission(context: Context): Boolean {
         val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
         return fine || coarse
+    }
+
+    fun isLocationEnabled(context: Context): Boolean {
+        return try {
+            val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+            manager.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**
@@ -37,21 +60,53 @@ object LocationHelper {
     }
 
     @SuppressLint("MissingPermission")
-    suspend fun fetchCoarseLocation(context: Context): CoarseLocation? {
-        if (!hasLocationPermission(context)) return null
-        return try {
-            val client = LocationServices.getFusedLocationProviderClient(context)
-            val loc = client.lastLocation.await() ?: return null
-            val (cLat, cLng) = coarsen(loc.latitude, loc.longitude)
-            CoarseLocation(
-                lat = cLat,
-                lng = cLng,
-                label = "Near you (approx. area)"
-            )
+    suspend fun fetchCoarseLocationResult(context: Context): LocationFetchResult {
+        if (!hasLocationPermission(context)) return LocationFetchResult.PermissionDenied
+        if (!isLocationEnabled(context)) return LocationFetchResult.LocationDisabled
+
+        val client = LocationServices.getFusedLocationProviderClient(context)
+        val lastKnown = try {
+            client.lastLocation.await()
         } catch (_: Exception) {
             null
         }
+        if (lastKnown != null && lastKnown.latitude.isFinite() && lastKnown.longitude.isFinite()) {
+            val (cLat, cLng) = coarsen(lastKnown.latitude, lastKnown.longitude)
+            return LocationFetchResult.Success(
+                CoarseLocation(
+                    lat = cLat,
+                    lng = cLng,
+                    label = "Near you (approx. area)"
+                )
+            )
+        }
+
+        val cts = CancellationTokenSource()
+        return try {
+            val fresh = withTimeoutOrNull(CURRENT_LOCATION_TIMEOUT_MS) {
+                client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, cts.token).await()
+            }
+            if (fresh != null && fresh.latitude.isFinite() && fresh.longitude.isFinite()) {
+                val (cLat, cLng) = coarsen(fresh.latitude, fresh.longitude)
+                LocationFetchResult.Success(
+                    CoarseLocation(
+                        lat = cLat,
+                        lng = cLng,
+                        label = "Near you (approx. area)"
+                    )
+                )
+            } else {
+                LocationFetchResult.Unavailable
+            }
+        } catch (_: Exception) {
+            LocationFetchResult.Unavailable
+        } finally {
+            cts.cancel()
+        }
     }
+
+    suspend fun fetchCoarseLocation(context: Context): CoarseLocation? =
+        (fetchCoarseLocationResult(context) as? LocationFetchResult.Success)?.location
 
     fun haversineKm(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
         val r = 6371.0

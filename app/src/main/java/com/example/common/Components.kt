@@ -1,5 +1,7 @@
 package com.example.common
 
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -26,11 +28,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -104,14 +108,26 @@ fun SampleDataBadge(
 fun SaathAvatar(
     initials: String,
     photoUrl: String? = null,
+    bitmap: Bitmap? = null,
     size: Dp = 44.dp,
     accentColor: Color = SaathTealDark,
     showOnlineDot: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val extended = LocalSaathColors.current
+    val imageBitmap = remember(bitmap) { bitmap?.takeIf { !it.isRecycled }?.asImageBitmap() }
     Box(modifier = modifier.size(size)) {
-        if (!photoUrl.isNullOrBlank()) {
+        if (imageBitmap != null) {
+            Image(
+                bitmap = imageBitmap,
+                contentDescription = "$initials avatar",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(size)
+                    .clip(CircleShape)
+                    .background(accentColor.copy(alpha = 0.2f))
+            )
+        } else if (!photoUrl.isNullOrBlank()) {
             AsyncImage(
                 model = photoUrl,
                 contentDescription = "$initials avatar",

@@ -89,6 +89,140 @@ class InboxRepository(
         }
     }
 
+    suspend fun createMeetingRequest(
+        hostId: String,
+        targetType: String,
+        targetId: String,
+        title: String,
+        message: String,
+        requesterName: String? = null,
+        hostName: String? = null
+    ): Result<String> {
+        var path = "meetings"
+        return try {
+            val uid = requireUserId()
+            require(hostId.isNotBlank()) { "Missing host information." }
+            require(uid != hostId) { "You cannot send a meetup request to yourself." }
+            require(targetId.isNotBlank()) { "Missing target identifier." }
+            val safeType = targetType.trim().uppercase()
+            require(safeType in setOf("EVENT", "ACTIVITY", "PERSON")) { "Invalid meetup request type." }
+
+            // Duplicate active request guard (PENDING or ACCEPTED for same requester/host/target)
+            val existingSnap = db.collection("meetings")
+                .whereArrayContains("participantUids", uid)
+                .get()
+                .await()
+            val duplicateExists = existingSnap.documents.any { doc ->
+                val status = doc.getString("status")
+                doc.getString("requesterId") == uid &&
+                    doc.getString("hostId") == hostId &&
+                    doc.getString("targetType") == safeType &&
+                    doc.getString("targetId") == targetId &&
+                    status in setOf("PENDING", "ACCEPTED")
+            }
+            if (duplicateExists) {
+                throw IllegalStateException("You already have an active meetup request for this.")
+            }
+
+            val docRef = db.collection("meetings").document()
+            path = docRef.path
+            val payload = mutableMapOf<String, Any?>(
+                "requesterId" to uid,
+                "hostId" to hostId,
+                "participantUids" to listOf(uid, hostId),
+                "targetType" to safeType,
+                "targetId" to targetId.take(128),
+                "title" to title.trim().ifBlank { "Meetup Request" }.take(100),
+                "status" to "PENDING",
+                "message" to message.trim().ifBlank { "Would love to meet up!" }.take(400),
+                "requesterName" to requesterName?.trim()?.takeIf { it.isNotBlank() }?.take(80),
+                "hostName" to hostName?.trim()?.takeIf { it.isNotBlank() }?.take(80),
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            @Suppress("UNCHECKED_CAST")
+            docRef.set(payload.filterValues { it != null } as Map<String, Any>).await()
+            Result.success(docRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun respondToMeetingRequest(meetingId: String, accept: Boolean): Result<Unit> {
+        val path = "meetings/$meetingId"
+        return try {
+            val uid = requireUserId()
+            require(meetingId.isNotBlank()) { "Invalid meetup request ID." }
+            val ref = db.collection("meetings").document(meetingId)
+            val newStatus = if (accept) "ACCEPTED" else "DECLINED"
+
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists()) {
+                    throw IllegalStateException("Meetup request not found.")
+                }
+                if (snap.getString("hostId") != uid) {
+                    throw IllegalStateException("Only the recipient host can accept or decline this request.")
+                }
+                if (snap.getString("status") != "PENDING") {
+                    throw IllegalStateException("This meetup request is no longer pending.")
+                }
+                tx.update(
+                    ref,
+                    mapOf(
+                        "status" to newStatus,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun cancelMeetingRequest(meetingId: String): Result<Unit> {
+        val path = "meetings/$meetingId"
+        return try {
+            val uid = requireUserId()
+            require(meetingId.isNotBlank()) { "Invalid meetup request ID." }
+            val ref = db.collection("meetings").document(meetingId)
+
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists()) {
+                    throw IllegalStateException("Meetup request not found.")
+                }
+                if (snap.getString("requesterId") != uid) {
+                    throw IllegalStateException("Only the requester can cancel this meetup request.")
+                }
+                val status = snap.getString("status")
+                if (status !in setOf("PENDING", "ACCEPTED")) {
+                    throw IllegalStateException("This meetup request can no longer be cancelled.")
+                }
+                tx.update(
+                    ref,
+                    mapOf(
+                        "status" to "CANCELLED",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun submitReport(targetType: String, targetId: String, reason: String): Result<Unit> {
         var path = "reports"
         return try {
