@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "520927243653",
+    "project_id": "project-life-1066c",
+    "storage_bucket": "project-life-1066c.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:520927243653:android:098d60a2f0171c165428ec",
+        "android_client_info": {
+          "package_name": "com.aistudio.project.life"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "520927243653-e35sp335tg61ptc86vv887jg5uoicocs.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.project.life",
+            "certificate_hash": "969b9aeaa0894c7ca4510612daa6f930ca5fd71e"
+          }
+        },
+        {
+          "client_id": "520927243653-7vmumr068full0jq5f1m5f6dsbvnveqd.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBrtEHFucJ-yLRiqOXfukiDixWWn8xQTrU"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "520927243653-7vmumr068full0jq5f1m5f6dsbvnveqd.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
