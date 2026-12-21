@@ -16,21 +16,32 @@ concurrency:
 
 jobs:
   build-release:
+    name: Build and Release AirMate
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Checkout source code
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # 2. Calculate automatic version
       - name: Calculate version
         id: version
         shell: bash
         run: |
+          set -euo pipefail
+
           git fetch --tags --force
 
+          if git tag --points-at "$GITHUB_SHA" | grep -qE '^v[0-9]'; then
+            echo "This commit already has a release tag."
+            exit 1
+          fi
+
           LAST_TAG=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+
           if [ -z "$LAST_TAG" ]; then
             LAST_TAG="v0.0.0"
           fi
@@ -63,12 +74,16 @@ jobs:
           echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
           echo "version_code=$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
 
+          echo "Next AirMate version: $NEXT_VERSION"
+
+      # 3. Setup Java
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
+      # 4. Setup Android SDK
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
@@ -76,19 +91,28 @@ jobs:
         run: |
           sdkmanager "platform-tools" "platforms;android-37" "build-tools;37.0.0"
 
+      # 5. Setup Gradle 9.3.1
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
 
+      # 6. Restore permanent signing key
       - name: Restore AirMate debug signing key
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
-          elif [ -f debug.keystore ]; then
-            echo "Using existing repository debug.keystore"
-          else
-            echo "ERROR: DEBUG_KEYSTORE_BASE64 secret or debug.keystore is missing."
+          set -euo pipefail
+
+          if [ -z "${DEBUG_KEYSTORE_BASE64:-}" ]; then
+            echo "ERROR: DEBUG_KEYSTORE_BASE64 GitHub Secret is missing."
+            exit 1
+          fi
+
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
+
+          if [ ! -s debug.keystore ]; then
+            echo "ERROR: Keystore file is empty."
             exit 1
           fi
 
@@ -97,6 +121,7 @@ jobs:
             -storepass android \
             -alias androiddebugkey
 
+      # 7. Verify application configuration and update version
       - name: Update app version
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
@@ -107,8 +132,12 @@ jobs:
           import re
 
           path = "app/build.gradle.kts"
+
           with open(path, "r", encoding="utf-8") as f:
               content = f.read()
+
+          if 'applicationId = "com.aistudio.project.life"' not in content:
+              raise SystemExit("ERROR: Unexpected AirMate applicationId")
 
           content, code_count = re.subn(
               r'versionCode\s*=\s*\d+',
@@ -116,6 +145,7 @@ jobs:
               content,
               count=1
           )
+
           content, name_count = re.subn(
               r'versionName\s*=\s*"[^"]*"',
               f'versionName = "{os.environ["APP_VERSION"]}"',
@@ -124,74 +154,101 @@ jobs:
           )
 
           if code_count != 1 or name_count != 1:
-              raise SystemExit("Could not update versionCode/versionName")
+              raise SystemExit("ERROR: Could not update app version.")
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(content)
+
+          print("AirMate version configuration updated.")
           PY
 
+      # 8. Build APK using installed Gradle
       - name: Build AirMate APK
         run: |
-          chmod +x ./gradlew
-          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          gradle :app:assembleDebug --no-daemon --stacktrace
 
+      # 9. Verify APK and prepare release files
       - name: Verify APK
-        id: apk
         env:
           APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
+          set -euo pipefail
+
           APK="app/build/outputs/apk/debug/app-debug.apk"
 
           if [ ! -f "$APK" ]; then
-            echo "APK not found"
+            echo "ERROR: APK not found."
             exit 1
           fi
 
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n 1)
 
+          if [ -z "$AAPT" ]; then
+            echo "ERROR: AAPT not found."
+            exit 1
+          fi
+
           BADGING=$("$AAPT" dump badging "$APK")
 
-          echo "$BADGING" | grep "package: name='com.aistudio.project.life'"
+          echo "$BADGING" | grep -F "package: name='com.aistudio.project.life'"
 
-          echo "$BADGING" | grep "versionName='$APP_VERSION'"
+          echo "$BADGING" | grep -F "versionName='$APP_VERSION'"
+
+          echo "$BADGING" | grep -F "versionCode='$APP_VERSION_CODE'"
 
           mkdir -p release-assets
+
           cp "$APK" "release-assets/AirMate-v${APP_VERSION}.apk"
 
           cd release-assets
-          sha256sum *.apk > SHA256SUMS.txt
+
+          sha256sum "AirMate-v${APP_VERSION}.apk" > SHA256SUMS.txt
 
           cat > update-metadata.json <<EOF
           {
             "appName": "AirMate",
             "packageName": "com.aistudio.project.life",
             "version": "${APP_VERSION}",
-            "versionCode": "${{ steps.version.outputs.version_code }}",
+            "versionCode": "${APP_VERSION_CODE}",
             "apk": "AirMate-v${APP_VERSION}.apk"
           }
           EOF
 
-      - name: Upload build artifact
+          echo "APK verification successful."
+
+      # 10. Upload build artifact
+      - name: Upload AirMate APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: AirMate-APK
           path: release-assets/*
           retention-days: 30
 
-      - name: Create GitHub Release
+      # 11. Publish GitHub Release
+      - name: Create AirMate GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: AirMate ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           body: |
             ## AirMate Android Release
 
+            - App: AirMate
             - Version: ${{ steps.version.outputs.version }}
+            - Version Code: ${{ steps.version.outputs.version_code }}
             - Package: com.aistudio.project.life
             - Build: Debug APK
 
-            Download the APK below to install AirMate.
+            ### Installation
+
+            Download the APK and install it on your Android device.
+
+            ### Security
+
+            SHA256 checksum is included with this release.
           files: |
             release-assets/AirMate-v${{ steps.version.outputs.version }}.apk
             release-assets/SHA256SUMS.txt
