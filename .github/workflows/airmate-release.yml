@@ -83,13 +83,42 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      # 4. Setup Android SDK
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK packages
+      # 4. Setup Android SDK using runner's pre-installed cmdline-tools (avoids deprecated 'tools' package)
+      - name: Set up Android SDK & packages
+        shell: bash
         run: |
-          sdkmanager "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          # Accept licenses safely without failing on SIGPIPE from `yes`
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null
+          set -o pipefail
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0"
+
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
       # 5. Setup Gradle 9.3.1
       - name: Set up Gradle
@@ -109,7 +138,7 @@ jobs:
             exit 1
           fi
 
-          printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > debug.keystore
 
           if [ ! -s debug.keystore ]; then
             echo "ERROR: Keystore file is empty."
@@ -162,7 +191,21 @@ jobs:
           print("AirMate version configuration updated.")
           PY
 
-      # 8. Build APK using installed Gradle
+      # 8. Optionally inject Google Maps key if configured in GitHub Secrets
+      - name: Configure Maps API key (optional)
+        env:
+          MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${MAPS_API_KEY:-}" ]; then
+            printf 'MAPS_API_KEY=%s\n' "$MAPS_API_KEY" > .env
+            echo "Configured MAPS_API_KEY from GitHub Secret."
+          else
+            echo "MAPS_API_KEY secret not set; falling back to .env.example."
+          fi
+
+      # 9. Build APK using installed Gradle
       - name: Build AirMate APK
         run: |
           gradle :app:assembleDebug --no-daemon --stacktrace
