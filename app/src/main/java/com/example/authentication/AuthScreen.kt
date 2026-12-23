@@ -186,6 +186,7 @@ fun AuthScreen(
                             scope = scope,
                             onAuthCancelled = {
                                 isLoading = false
+                                errorMessage = "Google Sign-In was cancelled before finishing. If this happened right after selecting an account, check your connection or app signing configuration."
                             }
                         )
                     },

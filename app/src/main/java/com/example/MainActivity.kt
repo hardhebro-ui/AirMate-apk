@@ -1,6 +1,7 @@
 package com.example
 
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -46,6 +47,7 @@ import androidx.credentials.CredentialManager
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.authentication.AUTH_LOG_TAG
 import com.example.authentication.AuthScreen
 import com.example.authentication.signOutFromSaath
 import com.example.common.SaathBrandMark
@@ -99,6 +101,12 @@ private fun SaathRoot(
 
     DisposableEffect(Unit) {
         val listener = FirebaseAuth.AuthStateListener { auth ->
+            val signedIn = auth.currentUser != null
+            val providerCount = auth.currentUser?.providerData?.size ?: 0
+            Log.i(
+                AUTH_LOG_TAG,
+                "stage=auth_state event=changed isSignedIn=$signedIn providerCount=$providerCount nextScreen=${if (signedIn) "ONBOARDING_GATE" else "AUTH_SCREEN"}"
+            )
             currentUser = auth.currentUser
         }
         Firebase.auth.addAuthStateListener(listener)
@@ -108,7 +116,11 @@ private fun SaathRoot(
     val user = currentUser
     if (user == null) {
         AuthScreen(
-            onAuthSuccess = { currentUser = Firebase.auth.currentUser }
+            onAuthSuccess = {
+                val signedIn = Firebase.auth.currentUser != null
+                Log.i(AUTH_LOG_TAG, "stage=auth_screen event=on_auth_success isSignedIn=$signedIn")
+                currentUser = Firebase.auth.currentUser
+            }
         )
     } else {
         key(user.uid) {
@@ -138,15 +150,25 @@ private fun AuthenticatedOnboardingGate(
 
     LaunchedEffect(user.uid, retryToken) {
         gateState = OnboardingGateState.Loading
+        Log.i(AUTH_LOG_TAG, "stage=onboarding_gate event=load_profile_started retryToken=$retryToken")
         val result = userRepo.getUserAccount(user.uid)
         gateState = result.fold(
             onSuccess = { account ->
-                when (OnboardingValidator.determineDestination(account)) {
+                val destination = OnboardingValidator.determineDestination(account)
+                Log.i(
+                    AUTH_LOG_TAG,
+                    "stage=onboarding_gate event=navigation_decision hasAccountDoc=${account != null} destination=${destination.name}"
+                )
+                when (destination) {
                     OnboardingRoute.HOME_MAP -> OnboardingGateState.Completed(account!!)
                     OnboardingRoute.PROFILE_SETUP -> OnboardingGateState.NeedsProfileSetup(account)
                 }
             },
             onFailure = { err ->
+                Log.e(
+                    AUTH_LOG_TAG,
+                    "stage=onboarding_gate event=load_profile_failed errorClass=${err.javaClass.simpleName} destination=ERROR"
+                )
                 OnboardingGateState.Error(
                     friendlyFirestoreErrorMessage(
                         err,

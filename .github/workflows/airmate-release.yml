@@ -35,44 +35,72 @@ jobs:
 
           git fetch --tags --force
 
-          if git tag --points-at "$GITHUB_SHA" | grep -qE '^v[0-9]'; then
-            echo "This commit already has a release tag."
-            exit 1
-          fi
+          EXISTING_RELEASE_TAG=$(git tag --points-at "$GITHUB_SHA" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
 
-          LAST_TAG=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+          if [ -n "$EXISTING_RELEASE_TAG" ]; then
+            if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+              BASE_VERSION="${EXISTING_RELEASE_TAG#v}"
+              SUFFIX="manual.${GITHUB_RUN_NUMBER}"
+              if [ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ]; then
+                SUFFIX="manual.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+              fi
+              NEXT_VERSION="${BASE_VERSION}-${SUFFIX}"
+              NEXT_TAG="v${NEXT_VERSION}"
+              IS_PRERELEASE="true"
+              IS_MANUAL_REBUILD="true"
+              BASE_TAG="$EXISTING_RELEASE_TAG"
 
-          if [ -z "$LAST_TAG" ]; then
-            LAST_TAG="v0.0.0"
-          fi
+              if git rev-parse --verify --quiet "refs/tags/$NEXT_TAG" >/dev/null; then
+                echo "Manual rebuild tag already exists: $NEXT_TAG"
+                exit 1
+              fi
 
-          VERSION="${LAST_TAG#v}"
-          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
-
-          MESSAGE=$(git log -1 --pretty=%s)
-
-          if [[ "$MESSAGE" == *"BREAKING CHANGE"* || "$MESSAGE" == *"!:"* ]]; then
-            MAJOR=$((MAJOR + 1))
-            MINOR=0
-            PATCH=0
-          elif [[ "$MESSAGE" == feat:* || "$MESSAGE" == *"[minor]"* ]]; then
-            MINOR=$((MINOR + 1))
-            PATCH=0
+              echo "Commit already has release tag $EXISTING_RELEASE_TAG; creating manual rebuild prerelease $NEXT_TAG."
+            else
+              echo "This commit already has a release tag."
+              exit 1
+            fi
           else
-            PATCH=$((PATCH + 1))
-          fi
+            LAST_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)
 
-          NEXT_VERSION="$MAJOR.$MINOR.$PATCH"
-          NEXT_TAG="v$NEXT_VERSION"
+            if [ -z "$LAST_TAG" ]; then
+              LAST_TAG="v0.0.0"
+            fi
 
-          if git rev-parse "$NEXT_TAG" >/dev/null 2>&1; then
-            echo "Release tag already exists: $NEXT_TAG"
-            exit 1
+            VERSION="${LAST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+
+            MESSAGE=$(git log -1 --pretty=%s)
+
+            if [[ "$MESSAGE" == *"BREAKING CHANGE"* || "$MESSAGE" == *"!:"* ]]; then
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+            elif [[ "$MESSAGE" == feat:* || "$MESSAGE" == *"[minor]"* ]]; then
+              MINOR=$((MINOR + 1))
+              PATCH=0
+            else
+              PATCH=$((PATCH + 1))
+            fi
+
+            NEXT_VERSION="$MAJOR.$MINOR.$PATCH"
+            NEXT_TAG="v$NEXT_VERSION"
+            IS_PRERELEASE="false"
+            IS_MANUAL_REBUILD="false"
+            BASE_TAG=""
+
+            if git rev-parse --verify --quiet "refs/tags/$NEXT_TAG" >/dev/null; then
+              echo "Release tag already exists: $NEXT_TAG"
+              exit 1
+            fi
           fi
 
           echo "version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
           echo "version_code=$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "is_manual_rebuild=$IS_MANUAL_REBUILD" >> "$GITHUB_OUTPUT"
+          echo "base_tag=$BASE_TAG" >> "$GITHUB_OUTPUT"
 
           echo "Next AirMate version: $NEXT_VERSION"
 
@@ -213,14 +241,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f "app/google-services.json" ]; then
-            echo "Using app/google-services.json from repository."
-          elif [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+          if [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
             echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON secret."
           elif [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 --decode > app/google-services.json
             echo "Restored app/google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret."
+          elif [ -f "app/google-services.json" ]; then
+            echo "Using app/google-services.json from repository."
           else
             echo "ERROR: app/google-services.json is missing from the repository and neither GOOGLE_SERVICES_JSON nor GOOGLE_SERVICES_JSON_BASE64 secret is set."
             echo "Add your app/google-services.json contents as a GitHub Actions secret named GOOGLE_SERVICES_JSON (Settings -> Secrets and variables -> Actions)."
@@ -231,6 +259,9 @@ jobs:
           import json
           with open("app/google-services.json", "r", encoding="utf-8") as f:
               data = json.load(f)
+          project_id = data.get("project_info", {}).get("project_id")
+          if project_id != "project-life-1066c":
+              raise SystemExit("ERROR: app/google-services.json does not match Firebase project_id 'project-life-1066c'.")
           clients = data.get("client", [])
           pkg_ok = any(
               c.get("client_info", {}).get("android_client_info", {}).get("package_name") == "com.aistudio.project.life"
@@ -245,7 +276,7 @@ jobs:
           )
           if not web_ok:
               raise SystemExit("ERROR: app/google-services.json is missing a Web OAuth client (client_type 3), required for default_web_client_id.")
-          print("app/google-services.json verified.")
+          print("app/google-services.json verified (project, package, and Web OAuth client).")
           PY
 
       # 10. Build APK using installed Gradle
@@ -316,8 +347,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: AirMate ${{ steps.version.outputs.tag }}
+          name: AirMate ${{ steps.version.outputs.tag }}${{ steps.version.outputs.is_manual_rebuild == 'true' && ' (Manual Rebuild)' || '' }}
           target_commitish: ${{ github.sha }}
+          prerelease: ${{ steps.version.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.version.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           body: |
             ## AirMate Android Release
@@ -327,6 +360,7 @@ jobs:
             - Version Code: ${{ steps.version.outputs.version_code }}
             - Package: com.aistudio.project.life
             - Build: Debug APK
+            - Trigger: ${{ steps.version.outputs.is_manual_rebuild == 'true' && format('Manual rebuild of {0}', steps.version.outputs.base_tag) || 'Automatic release' }}
 
             ### Installation
 
