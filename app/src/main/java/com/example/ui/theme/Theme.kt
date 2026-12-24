@@ -55,7 +55,7 @@ private val SaathDarkColorScheme = darkColorScheme(
     surfaceVariant = DarkSurfaceVariant,
     onSurfaceVariant = DarkOnSurfaceVariant,
     outline = DarkOutline,
-    outlineVariant = Color(0xFF1D334A)
+    outlineVariant = DarkOutline.copy(alpha = 0.65f)
 )
 
 val SaathShapes = Shapes(

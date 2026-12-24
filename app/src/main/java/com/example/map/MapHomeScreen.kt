@@ -5,6 +5,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -222,6 +223,7 @@ fun MapHomeScreen(
                                 .padding(horizontal = 24.dp),
                             shape = MaterialTheme.shapes.large,
                             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             shadowElevation = 6.dp
                         ) {
                             Column(
@@ -269,6 +271,7 @@ fun MapHomeScreen(
                     .padding(horizontal = 14.dp),
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 shadowElevation = 6.dp
             ) {
                 Row(
@@ -418,6 +421,7 @@ fun MapHomeScreen(
                         .padding(horizontal = 14.dp, vertical = 4.dp),
                     shape = RoundedCornerShape(14.dp),
                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     shadowElevation = 3.dp
                 ) {
                     Row(
@@ -558,6 +562,7 @@ fun MapHomeScreen(
                 event = marker.event,
                 currentUserId = state.currentUserId,
                 isHost = isHost,
+                nowMillis = state.nowMillis,
                 bannerBitmap = state.selectedEventBanner,
                 myAttendance = state.myAttendance,
                 attendees = state.eventAttendees,
@@ -586,6 +591,7 @@ fun MapHomeScreen(
                 },
                 onEditEventClick = { showEditEventSheet = true },
                 onCancelEventConfirm = { viewModel.cancelEvent(marker.event) },
+                onCompleteEventConfirm = { viewModel.completeEvent(marker.event) },
                 onInviteByUsername = { username ->
                     viewModel.inviteUserByUsername(marker.event, currentUserDisplayName, username)
                 },
@@ -601,9 +607,12 @@ fun MapHomeScreen(
                 onDeleteComment = { commentId ->
                     viewModel.deleteEventComment(marker.event.id, commentId)
                 },
-                onReportClick = {
-                    viewModel.submitReport("EVENT", marker.event.id, "Flagged from map event details")
+                onReportWithReason = { reason ->
+                    viewModel.submitReport("EVENT", marker.event.id, reason)
                     viewModel.selectMarker(null)
+                },
+                onBlockHost = { reason ->
+                    viewModel.blockUser(marker.event.hostId, marker.event.hostName, reason)
                 }
             )
             if (showEditEventSheet && isHost) {
@@ -623,21 +632,40 @@ fun MapHomeScreen(
         }
         is MapMarkerItem.ActivityMarker -> ActivityDetailSheet(
             activity = marker.activity,
+            nowMillis = state.nowMillis,
             isOwnPost = !marker.activity.sampleData && marker.activity.creatorId == state.currentUserId,
             isActionInProgress = state.isActionInProgress,
             onDismiss = { viewModel.selectMarker(null) },
             onSendInterestClick = {
                 viewModel.requestActivityMeetup(marker.activity, currentUserDisplayName)
+            },
+            onCloseActivityConfirm = {
+                viewModel.cancelActivity(marker.activity)
+            },
+            onReportWithReason = { reason ->
+                viewModel.submitReport("ACTIVITY", marker.activity.id, reason)
+                viewModel.selectMarker(null)
+            },
+            onBlockCreator = { reason ->
+                viewModel.blockUser(marker.activity.creatorId, marker.activity.creatorName, reason)
             }
         )
         is MapMarkerItem.PersonMarker -> PersonPreviewSheet(
             availability = marker.availability,
+            nowMillis = state.nowMillis,
             avatarBitmap = state.selectedPersonAvatar,
             isSelf = !marker.availability.sampleData && marker.availability.userId == state.currentUserId,
             isActionInProgress = state.isActionInProgress,
             onDismiss = { viewModel.selectMarker(null) },
             onWaveClick = {
                 viewModel.requestPersonMeetup(marker.availability, currentUserDisplayName)
+            },
+            onReportWithReason = { reason ->
+                viewModel.submitReport("USER", marker.availability.userId, reason)
+                viewModel.selectMarker(null)
+            },
+            onBlockPerson = { reason ->
+                viewModel.blockUser(marker.availability.userId, marker.availability.displayName, reason)
             }
         )
         null -> Unit

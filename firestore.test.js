@@ -208,10 +208,12 @@ test("userAvailability restricts list visibility to opted-in users or self", asy
   await assertFails(bobDb.collection("userAvailability").doc(ALICE_UID).get());
   // Aligned optedIn query succeeds
   await assertSucceeds(bobDb.collection("userAvailability").where("optedIn", "==", true).get());
-  // Alice opts in -> Bob can read
+  // Alice opts in with bounded expiresAt -> Bob can read
   await assertSucceeds(
     aliceDb.collection("userAvailability").doc(ALICE_UID).update({
       optedIn: true,
+      durationMinutes: 60,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
       updatedAt: new Date(Date.now() - 1000),
     })
   );
@@ -394,6 +396,27 @@ test("Meetup requests enforce strict host accept/decline and requester cancel ru
       updatedAt: now,
     })
   );
+
+  // Seed the OPEN activity referenced by m_ab_1
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("activities").doc("act_coffee").set({
+      creatorId: BOB_UID,
+      creatorName: "Bob",
+      title: "Coffee partner",
+      description: "Quick coffee chat",
+      activityType: "COFFEE",
+      category: "Social",
+      areaLabel: "Downtown",
+      coarseLat: 28.61,
+      coarseLng: 77.21,
+      status: "OPEN",
+      neededCount: 1,
+      acceptedCount: 0,
+      timeLabel: "Today 5pm",
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
 
   // Alice creates a valid PENDING request to Bob
   await assertSucceeds(
@@ -1229,5 +1252,524 @@ test("Feed posts allow TEXT creation only and block new PHOTO/VIDEO media posts"
     })
   );
 });
+test("Build 03A: Available Now enforces bounded expiresAt (<= 240m) and denies expired get", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 1000);
 
+  // Over 4 hours denied
+  await assertFails(
+    aliceDb.collection("userAvailability").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      optedIn: true,
+      areaLabel: "Mission",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      mood: "Coffee",
+      note: "Too long",
+      durationMinutes: 240,
+      expiresAt: new Date(Date.now() + 300 * 60 * 1000),
+      updatedAt: now,
+    })
+  );
 
+  // Opt-in missing expiresAt denied
+  await assertFails(
+    aliceDb.collection("userAvailability").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      optedIn: true,
+      areaLabel: "Mission",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      mood: "Coffee",
+      note: "No expiry",
+      updatedAt: now,
+    })
+  );
+
+  // Valid 60 min opt-in succeeds
+  await assertSucceeds(
+    aliceDb.collection("userAvailability").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      optedIn: true,
+      areaLabel: "Mission",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      mood: "Coffee",
+      note: "Free for coffee",
+      durationMinutes: 60,
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(bobDb.collection("userAvailability").doc(ALICE_UID).get());
+
+  // Seed already-expired record -> Bob denied get, Alice can still read own
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("userAvailability").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      optedIn: true,
+      areaLabel: "Mission",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      mood: "Coffee",
+      note: "Expired",
+      durationMinutes: 30,
+      expiresAt: new Date(Date.now() - 60 * 1000),
+      updatedAt: now,
+    });
+  });
+  await assertFails(bobDb.collection("userAvailability").doc(ALICE_UID).get());
+  await assertSucceeds(aliceDb.collection("userAvailability").doc(ALICE_UID).get());
+});
+
+test("Build 03A: atomic event join/leave attendeeCount, forged count denial, full/ended/completed guards", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  // Event with capacity 2 (host starts at 1)
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_cap").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Tiny Coffee Table",
+      description: "Only 1 guest seat",
+      category: "COFFEE",
+      areaLabel: "Mission",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      visibility: "PUBLIC",
+      attendeeCount: 1,
+      maxAttendees: 2,
+      scheduledLabel: "Tonight",
+      endTimeMillis: Date.now() + 2 * 60 * 60 * 1000,
+      requiresApproval: false,
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Forged standalone attendeeCount update without attendee doc write denied
+  await assertFails(
+    bobDb.collection("events").doc("evt_cap").update({
+      attendeeCount: 2,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Atomic join by Bob (attendee doc + attendeeCount 1 -> 2) succeeds
+  await assertSucceeds(
+    bobDb.runTransaction(async (tx) => {
+      const evRef = bobDb.collection("events").doc("evt_cap");
+      const attRef = evRef.collection("attendees").doc(BOB_UID);
+      const evSnap = await tx.get(evRef);
+      tx.set(attRef, {
+        eventId: "evt_cap",
+        userId: BOB_UID,
+        displayName: "Bob",
+        status: "APPROVED",
+        createdAt: now,
+        updatedAt: now,
+      });
+      tx.update(evRef, {
+        attendeeCount: evSnap.data().attendeeCount + 1,
+        updatedAt: new Date(Date.now() - 1000),
+      });
+    })
+  );
+
+  // Charlie cannot join now that event is full (2/2)
+  await assertFails(
+    charlieDb.collection("events").doc("evt_cap").collection("attendees").doc(CHARLIE_UID).set({
+      eventId: "evt_cap",
+      userId: CHARLIE_UID,
+      displayName: "Charlie",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Atomic leave by Bob (delete attendee doc + attendeeCount 2 -> 1) succeeds
+  await assertSucceeds(
+    bobDb.runTransaction(async (tx) => {
+      const evRef = bobDb.collection("events").doc("evt_cap");
+      const attRef = evRef.collection("attendees").doc(BOB_UID);
+      const evSnap = await tx.get(evRef);
+      tx.delete(attRef);
+      tx.update(evRef, {
+        attendeeCount: evSnap.data().attendeeCount - 1,
+        updatedAt: new Date(Date.now() - 500),
+      });
+    })
+  );
+
+  // Host marks event COMPLETED -> Charlie cannot join
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_cap").update({
+      status: "COMPLETED",
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+  await assertFails(
+    charlieDb.collection("events").doc("evt_cap").collection("attendees").doc(CHARLIE_UID).set({
+      eventId: "evt_cap",
+      userId: CHARLIE_UID,
+      displayName: "Charlie",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Already-ended active event denies join
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("events").doc("evt_ended").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Past Walk",
+      description: "Already finished",
+      category: "SPORTS",
+      areaLabel: "Park",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      visibility: "PUBLIC",
+      attendeeCount: 1,
+      maxAttendees: 5,
+      scheduledLabel: "Yesterday",
+      endTimeMillis: Date.now() - 60_000,
+      requiresApproval: false,
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+  await assertFails(
+    charlieDb.collection("events").doc("evt_ended").collection("attendees").doc(CHARLIE_UID).set({
+      eventId: "evt_ended",
+      userId: CHARLIE_UID,
+      displayName: "Charlie",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Build 03A: meetup mutual completion atomically unlocks verified friendship and blocks forging/duplicates", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 4000);
+  const sortedIds = [ALICE_UID, BOB_UID].sort();
+  const friendshipId = `${sortedIds[0]}_${sortedIds[1]}`;
+  const meetingId = "mr_mutual_01";
+
+  // Seed activity for meetup
+  await assertSucceeds(
+    aliceDb.collection("activities").doc("act_mutual").set({
+      creatorId: ALICE_UID,
+      creatorName: "Alice",
+      title: "Espresso Catchup",
+      description: "Need 1 coffee partner",
+      activityType: "Coffee partner",
+      category: "COFFEE",
+      areaLabel: "Mission",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      status: "OPEN",
+      neededCount: 1,
+      acceptedCount: 0,
+      timeLabel: "Now",
+      expiresAt: new Date(Date.now() + 3600_000),
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob requests meetup with Alice
+  await assertSucceeds(
+    bobDb.collection("meetings").doc(meetingId).set({
+      requesterId: BOB_UID,
+      hostId: ALICE_UID,
+      participantUids: [BOB_UID, ALICE_UID],
+      targetType: "ACTIVITY",
+      targetId: "act_mutual",
+      title: "Espresso Catchup",
+      status: "PENDING",
+      message: "On my way!",
+      requesterName: "Bob",
+      hostName: "Alice",
+      requesterConfirmedCompleted: false,
+      hostConfirmedCompleted: false,
+      expiresAt: new Date(Date.now() + 3600_000),
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Cannot create friendship while PENDING
+  await assertFails(
+    bobDb.collection("friendships").doc(friendshipId).set({
+      requesterId: BOB_UID,
+      recipientId: ALICE_UID,
+      participantUids: sortedIds,
+      status: "VERIFIED",
+      sourceMeetingId: meetingId,
+      verifiedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Host (Alice) accepts meetup and updates activity capacity atomically
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      tx.update(aliceDb.collection("activities").doc("act_mutual"), {
+        acceptedCount: 1,
+        status: "FILLED",
+        updatedAt: new Date(Date.now() - 3000),
+      });
+      tx.update(aliceDb.collection("meetings").doc(meetingId), {
+        status: "ACCEPTED",
+        updatedAt: new Date(Date.now() - 3000),
+      });
+    })
+  );
+
+  // Cannot skip directly ACCEPTED -> COMPLETED
+  await assertFails(
+    aliceDb.collection("meetings").doc(meetingId).update({
+      status: "COMPLETED",
+      requesterConfirmedCompleted: true,
+      hostConfirmedCompleted: true,
+      completedAt: new Date(Date.now() - 2500),
+      updatedAt: new Date(Date.now() - 2500),
+    })
+  );
+
+  // Move to IN_PROGRESS
+  await assertSucceeds(
+    bobDb.collection("meetings").doc(meetingId).update({
+      status: "IN_PROGRESS",
+      updatedAt: new Date(Date.now() - 2000),
+    })
+  );
+
+  // Bob CANNOT spoof Alice's confirmation flag
+  await assertFails(
+    bobDb.collection("meetings").doc(meetingId).update({
+      hostConfirmedCompleted: true,
+      hostConfirmedAt: new Date(Date.now() - 1500),
+      updatedAt: new Date(Date.now() - 1500),
+    })
+  );
+
+  // Outsider Charlie cannot confirm
+  await assertFails(
+    charlieDb.collection("meetings").doc(meetingId).update({
+      requesterConfirmedCompleted: true,
+      requesterConfirmedAt: new Date(Date.now() - 1500),
+      updatedAt: new Date(Date.now() - 1500),
+    })
+  );
+
+  // Bob confirms first (stays IN_PROGRESS)
+  await assertSucceeds(
+    bobDb.collection("meetings").doc(meetingId).update({
+      requesterConfirmedCompleted: true,
+      requesterConfirmedAt: new Date(Date.now() - 1500),
+      updatedAt: new Date(Date.now() - 1500),
+    })
+  );
+
+  // Single confirmation MUST NOT unlock friendship
+  await assertFails(
+    bobDb.collection("friendships").doc(friendshipId).set({
+      requesterId: BOB_UID,
+      recipientId: ALICE_UID,
+      participantUids: sortedIds,
+      status: "VERIFIED",
+      sourceMeetingId: meetingId,
+      verifiedAt: new Date(Date.now() - 1200),
+      createdAt: new Date(Date.now() - 1200),
+      updatedAt: new Date(Date.now() - 1200),
+    })
+  );
+
+  // Alice confirms second AND atomically creates verified friendship
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 500);
+      tx.update(aliceDb.collection("meetings").doc(meetingId), {
+        hostConfirmedCompleted: true,
+        hostConfirmedAt: ts,
+        status: "COMPLETED",
+        completedAt: ts,
+        updatedAt: ts,
+      });
+      tx.set(aliceDb.collection("friendships").doc(friendshipId), {
+        requesterId: BOB_UID,
+        recipientId: ALICE_UID,
+        participantUids: sortedIds,
+        status: "VERIFIED",
+        sourceMeetingId: meetingId,
+        requesterName: "Bob",
+        recipientName: "Alice",
+        verifiedAt: ts,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+    })
+  );
+
+  // Completed meeting is locked against further edits; friendship is immutable
+  await assertFails(
+    aliceDb.collection("meetings").doc(meetingId).update({
+      status: "CANCELLED",
+      updatedAt: new Date(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("friendships").doc(friendshipId).update({
+      requesterName: "Tampered",
+    })
+  );
+  await assertFails(
+    aliceDb.collection("friendships").doc(friendshipId).delete()
+  );
+  await assertSucceeds(bobDb.collection("friendships").doc(friendshipId).get());
+  await assertFails(charlieDb.collection("friendships").doc(friendshipId).get());
+});
+
+test("Build 03A: owner-scoped blockedUsers blocks meetings, event joins, invitations, and stays private", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  // Alice blocks Bob
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("blockedUsers").doc(BOB_UID).set({
+      blockerId: ALICE_UID,
+      blockedUserId: BOB_UID,
+      blockedDisplayName: "Bob",
+      reason: "Safety test",
+      createdAt: now,
+    })
+  );
+
+  // Bob cannot read Alice's block list or delete his block
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("blockedUsers").doc(BOB_UID).get()
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("blockedUsers").doc(BOB_UID).delete()
+  );
+
+  // Blocked Bob cannot send meetup request to Alice
+  await assertFails(
+    bobDb.collection("meetings").doc("mr_blocked_1").set({
+      requesterId: BOB_UID,
+      hostId: ALICE_UID,
+      participantUids: [BOB_UID, ALICE_UID],
+      targetType: "PERSON",
+      targetId: ALICE_UID,
+      title: "Blocked hi",
+      status: "PENDING",
+      message: "Should fail",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Alice creates a public event -> blocked Bob cannot join or be invited
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_block_test").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Block Check Event",
+      description: "Testing blocks",
+      category: "COFFEE",
+      areaLabel: "Mission",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      visibility: "PUBLIC",
+      attendeeCount: 1,
+      maxAttendees: 5,
+      scheduledLabel: "Tonight",
+      requiresApproval: false,
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    bobDb.collection("events").doc("evt_block_test").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_block_test",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("eventInvitations").doc(`evt_block_test_${BOB_UID}`).set({
+      eventId: "evt_block_test",
+      eventTitle: "Block Check Event",
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      inviteeId: BOB_UID,
+      status: "PENDING",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Build 03A: expired pending meetup can transition to EXPIRED but not ACCEPTED", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("meetings").doc("mr_exp_1").set({
+      requesterId: BOB_UID,
+      hostId: ALICE_UID,
+      participantUids: [BOB_UID, ALICE_UID],
+      targetType: "PERSON",
+      targetId: ALICE_UID,
+      title: "Late Coffee",
+      status: "PENDING",
+      message: "Past window",
+      requesterConfirmedCompleted: false,
+      hostConfirmedCompleted: false,
+      expiresAt: new Date(Date.now() - 60_000),
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  // Cannot accept expired meetup
+  await assertFails(
+    aliceDb.collection("meetings").doc("mr_exp_1").update({
+      status: "ACCEPTED",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Can mark expired meetup as EXPIRED
+  await assertSucceeds(
+    bobDb.collection("meetings").doc("mr_exp_1").update({
+      status: "EXPIRED",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});

@@ -1,6 +1,7 @@
 package com.example.feed
 
 import android.content.Intent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -110,7 +111,7 @@ fun FeedScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "Moments & stories around your city",
+                    text = "Text-only updates around your city",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -151,8 +152,8 @@ fun FeedScreen(
                 ) {
                     EmptyStateCard(
                         icon = Icons.Rounded.PeopleOutline,
-                        title = "No friends connected yet",
-                        description = "AirMate never adds fake friendships. Connect with real people at nearby events or switch to Explore Public to browse sample stories.",
+                        title = "No verified friends yet",
+                        description = "Verified friendships unlock when you and another member mutually confirm a completed meetup. Explore nearby events or check Explore Public.",
                         actionLabel = "Explore Map",
                         onActionClick = onExploreMapClick
                     )
@@ -225,8 +226,8 @@ fun FeedScreen(
                 Spacer(modifier = Modifier.height(12.dp))
                 EmptyStateCard(
                     icon = Icons.Outlined.ChatBubbleOutline,
-                    title = "Comments coming in next milestone",
-                    description = "Commenting and real-time threads will connect directly to Cloud Firestore in Build 02."
+                    title = "Event memories live inside events",
+                    description = "Feed posts stay lightweight and text-only. Open any joined or hosted event to read and share text-based event memories."
                 )
             }
         }
@@ -248,8 +249,7 @@ private fun PostCard(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
-        shadowElevation = 2.dp
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         Column {
             // Header

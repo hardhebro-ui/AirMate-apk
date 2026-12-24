@@ -3,7 +3,6 @@ package com.example.feed
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.SaathSampleData
 import com.example.models.SocialPost
 import com.example.repositories.DiscoveryRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -64,18 +63,11 @@ class FeedViewModel(
         _savedIds,
         _error
     ) { tab, stream, liked, saved, err ->
-        val hasLive = stream.posts.isNotEmpty()
-        val useSamples = !hasLive && (stream.failed || stream.loaded)
-        val displayedPosts = when {
-            hasLive -> stream.posts
-            useSamples -> SaathSampleData.samplePublicPosts
-            else -> emptyList()
-        }
         FeedUiState(
             selectedTab = tab,
-            explorePosts = displayedPosts,
+            explorePosts = stream.posts,
             isLoading = !stream.loaded && !stream.failed,
-            usingSamplePosts = useSamples && displayedPosts.isNotEmpty(),
+            usingSamplePosts = false,
             likedPostIds = liked,
             savedPostIds = saved,
             errorMessage = err
@@ -96,7 +88,7 @@ class FeedViewModel(
                     if (firestoreError == null && error is CancellationException) throw error
                     Log.w("FeedVM", "Failed observing public posts", firestoreError ?: error)
                     _livePostsFailed.value = true
-                    _error.value = "Showing sample posts while feed sync reconnects."
+                    _error.value = "Could not load public posts right now. Check your connection."
                 }
                 .collect {
                     _livePosts.value = it

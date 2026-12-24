@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.common.friendlyFirestoreErrorMessage
 import com.example.data.SaathSampleData
+import com.example.domain.MeetupLifecycle
 import com.example.events.EventFormState
 import com.example.location.CoarseLocation
 import com.example.location.LocationFetchResult
@@ -24,12 +25,14 @@ import com.example.repositories.UserRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 data class MapUiState(
@@ -39,7 +42,7 @@ data class MapUiState(
     val distanceFilter: DistanceFilter = DistanceFilter.KM_10,
     val searchQuery: String = "",
     val isListMode: Boolean = false,
-    val allowSampleFallback: Boolean = true,
+    val allowSampleFallback: Boolean = false,
     val usingSampleData: Boolean = false,
     val centerLat: Double = SaathSampleData.DEFAULT_CENTER_LAT,
     val centerLng: Double = SaathSampleData.DEFAULT_CENTER_LNG,
@@ -62,7 +65,9 @@ data class MapUiState(
     val selectedEventBanner: Bitmap? = null,
     val selectedPersonAvatar: Bitmap? = null,
     val editEventError: String? = null,
-    val isActionInProgress: Boolean = false
+    val isActionInProgress: Boolean = false,
+    val nowMillis: Long = System.currentTimeMillis(),
+    val blockedUserIds: Set<String> = emptySet()
 ) {
     val hasActiveFilters: Boolean
         get() = selectedFilter != MapFilterChip.ALL ||
@@ -77,7 +82,7 @@ private data class MapControlsState(
     val distanceFilter: DistanceFilter = DistanceFilter.KM_10,
     val searchQuery: String = "",
     val isListMode: Boolean = false,
-    val allowSampleFallback: Boolean = true,
+    val allowSampleFallback: Boolean = false,
     val centerLat: Double = SaathSampleData.DEFAULT_CENTER_LAT,
     val centerLng: Double = SaathSampleData.DEFAULT_CENTER_LNG,
     val locationPermissionGranted: Boolean = false,
@@ -123,6 +128,8 @@ class MapViewModel(
     private val _liveEvents = MutableStateFlow<List<SocialEvent>>(emptyList())
     private val _liveActivities = MutableStateFlow<List<CompanyActivity>>(emptyList())
     private val _livePeople = MutableStateFlow<List<UserAvailability>>(emptyList())
+    private val _blockedUserIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _nowMillis = MutableStateFlow(System.currentTimeMillis())
     private val _loadFlags = MutableStateFlow(DiscoveryLoadFlags())
 
     private val _myAttendance = MutableStateFlow<EventAttendee?>(null)
@@ -164,8 +171,14 @@ class MapViewModel(
         )
     }
 
-    private val _streamsData = combine(_liveEvents, _liveActivities, _livePeople) { ev, act, ppl ->
-        Triple(ev, act, ppl)
+    private val _streamsData = combine(
+        _liveEvents,
+        _liveActivities,
+        _livePeople,
+        _blockedUserIds,
+        _nowMillis
+    ) { ev, act, ppl, blocked, now ->
+        DiscoveryStreamsBundle(ev, act, ppl, blocked, now)
     }
 
     val uiState: StateFlow<MapUiState> = combine(
@@ -174,8 +187,20 @@ class MapViewModel(
         _loadFlags,
         _detailState
     ) { ctrl, streams, flags, detail ->
-        val (events, activities, people) = streams
-        val optedInLivePeople = people.filter { it.optedIn }
+        val events = streams.events.filter { it.hostId !in streams.blockedUserIds }
+        val activities = streams.activities.filter { act ->
+            if (act.creatorId in streams.blockedUserIds) return@filter false
+            val expMillis = act.expiresAt?.toDate()?.time
+            expMillis == null || expMillis > streams.nowMillis
+        }
+        val optedInLivePeople = streams.people.filter { p ->
+            p.userId !in streams.blockedUserIds &&
+                MeetupLifecycle.isAvailabilityActive(
+                    optedIn = p.optedIn,
+                    expiresAtMillis = p.expiresAt?.toDate()?.time,
+                    nowMillis = streams.nowMillis
+                )
+        }
 
         val showSampleEvents = ctrl.allowSampleFallback && events.isEmpty() && (flags.eventsLoaded || flags.eventsError)
         val showSampleActivities = ctrl.allowSampleFallback && activities.isEmpty() && (flags.activitiesLoaded || flags.activitiesError)
@@ -245,6 +270,23 @@ class MapViewModel(
             }
         } || (ctrl.allowSampleFallback && (showSampleEvents || showSampleActivities || showSamplePeople))
 
+        // Keep open bottom sheet synced with live attendee counts, statuses, and spots
+        val refreshedSelected = when (val sel = ctrl.selectedMarker) {
+            is MapMarkerItem.EventMarker -> {
+                val live = streams.events.firstOrNull { it.id == sel.event.id && sel.event.id.isNotBlank() }
+                if (live != null) MapMarkerItem.EventMarker(live.copy(distanceKm = sel.event.distanceKm)) else sel
+            }
+            is MapMarkerItem.ActivityMarker -> {
+                val live = streams.activities.firstOrNull { it.id == sel.activity.id && sel.activity.id.isNotBlank() }
+                if (live != null) MapMarkerItem.ActivityMarker(live.copy(distanceKm = sel.activity.distanceKm)) else sel
+            }
+            is MapMarkerItem.PersonMarker -> {
+                val live = streams.people.firstOrNull { it.userId == sel.availability.userId && sel.availability.userId.isNotBlank() }
+                if (live != null) MapMarkerItem.PersonMarker(live.copy(distanceKm = sel.availability.distanceKm)) else sel
+            }
+            null -> null
+        }
+
         MapUiState(
             currentUserId = currentUserId,
             selectedFilter = ctrl.selectedFilter,
@@ -265,17 +307,19 @@ class MapViewModel(
             liveActivitiesCount = activities.size,
             livePeopleCount = optedInLivePeople.size,
             markers = combined,
-            selectedMarker = ctrl.selectedMarker,
+            selectedMarker = refreshedSelected,
             myAttendance = detail.myAttendance,
-            eventAttendees = detail.attendees,
+            eventAttendees = detail.attendees.filter { it.userId !in streams.blockedUserIds },
             eventInvitations = detail.invitations,
-            eventComments = detail.comments,
+            eventComments = detail.comments.filter { it.authorId !in streams.blockedUserIds },
             commentsLoading = detail.commentsLoading,
             commentsError = detail.commentsError,
             selectedEventBanner = detail.bannerBitmap,
             selectedPersonAvatar = detail.personAvatarBitmap,
             editEventError = ctrl.editEventError,
-            isActionInProgress = ctrl.isActionInProgress
+            isActionInProgress = ctrl.isActionInProgress,
+            nowMillis = streams.nowMillis,
+            blockedUserIds = streams.blockedUserIds
         )
     }.stateIn(
         scope = viewModelScope,
@@ -285,6 +329,16 @@ class MapViewModel(
 
     init {
         observeLiveCollections()
+        startExpiryTicker()
+    }
+
+    private fun startExpiryTicker() {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(60_000L)
+                _nowMillis.value = System.currentTimeMillis()
+            }
+        }
     }
 
     private fun observeLiveCollections() {
@@ -312,6 +366,15 @@ class MapViewModel(
                     _loadFlags.value = _loadFlags.value.copy(peopleLoaded = true, peopleError = false)
                 }
         }
+        if (currentUserId.isNotBlank()) {
+            viewModelScope.launch {
+                userRepository.observeBlockedUsers(currentUserId)
+                    .catch { error -> Log.w(TAG, "Error observing blocked users", error) }
+                    .collect { list ->
+                        _blockedUserIds.value = list.map { it.blockedUserId.ifBlank { it.id } }.filter { it.isNotBlank() }.toSet()
+                    }
+            }
+        }
     }
 
     private fun handleStreamError(collection: String, error: Throwable) {
@@ -328,7 +391,7 @@ class MapViewModel(
             else -> _loadFlags.value
         }
         _controls.value = _controls.value.copy(
-            errorMessage = "Some live discovery data is unavailable — showing sample preview where empty."
+            errorMessage = "Some live discovery data could not be loaded right now."
         )
     }
 
@@ -616,6 +679,49 @@ class MapViewModel(
         }
     }
 
+    fun completeEvent(event: SocialEvent) {
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val result = discoveryRepository.completeEvent(event.id)
+            if (result.isSuccess) {
+                val completed = event.copy(status = "COMPLETED")
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    selectedMarker = MapMarkerItem.EventMarker(completed),
+                    statusMessage = "Event marked as completed."
+                )
+            } else {
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    statusMessage = result.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not complete event.")
+                    } ?: "Could not complete event."
+                )
+            }
+        }
+    }
+
+    fun cancelActivity(activity: CompanyActivity) {
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val result = discoveryRepository.cancelActivity(activity.id)
+            _controls.value = if (result.isSuccess) {
+                _controls.value.copy(
+                    isActionInProgress = false,
+                    selectedMarker = null,
+                    statusMessage = "Activity closed."
+                )
+            } else {
+                _controls.value.copy(
+                    isActionInProgress = false,
+                    statusMessage = result.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not close activity.")
+                    } ?: "Could not close activity."
+                )
+            }
+        }
+    }
+
     fun inviteUserByUsername(event: SocialEvent, hostName: String, rawUsername: String) {
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
@@ -736,7 +842,9 @@ class MapViewModel(
                 title = activity.title,
                 message = "Hi ${activity.creatorName}, I'd love to join for ${activity.activityType} (${activity.timeLabel}).",
                 requesterName = requesterName,
-                hostName = activity.creatorName
+                hostName = activity.creatorName,
+                areaLabel = activity.areaLabel,
+                expiresAtMillis = activity.expiresAt?.toDate()?.time
             )
             val msg = if (result.isSuccess) "Meetup request sent to ${activity.creatorName}."
             else result.exceptionOrNull()?.let {
@@ -764,13 +872,37 @@ class MapViewModel(
                 title = "Meet up for ${person.mood}",
                 message = "Hi ${person.displayName}, saw you're available for ${person.mood}. Want to meet up?",
                 requesterName = requesterName,
-                hostName = person.displayName
+                hostName = person.displayName,
+                areaLabel = person.areaLabel,
+                expiresAtMillis = person.expiresAt?.toDate()?.time
             )
             val msg = if (result.isSuccess) "Meetup request sent to ${person.displayName}."
             else result.exceptionOrNull()?.let {
                 friendlyFirestoreErrorMessage(it, "Could not send meetup request.")
             } ?: "Could not send meetup request."
             _controls.value = _controls.value.copy(isActionInProgress = false, statusMessage = msg, selectedMarker = null)
+        }
+    }
+
+    fun blockUser(targetUid: String, displayName: String?, reason: String? = null) {
+        if (targetUid.isBlank() || targetUid == currentUserId) return
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val result = userRepository.blockUser(targetUid, displayName, reason)
+            _controls.value = if (result.isSuccess) {
+                _controls.value.copy(
+                    isActionInProgress = false,
+                    selectedMarker = null,
+                    statusMessage = "Blocked ${displayName?.ifBlank { "user" } ?: "user"}. You can manage blocked users in Profile."
+                )
+            } else {
+                _controls.value.copy(
+                    isActionInProgress = false,
+                    statusMessage = result.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not block user.")
+                    } ?: "Could not block user."
+                )
+            }
         }
     }
 
@@ -790,3 +922,11 @@ class MapViewModel(
         const val TAG = "MapVM"
     }
 }
+
+private data class DiscoveryStreamsBundle(
+    val events: List<SocialEvent>,
+    val activities: List<CompanyActivity>,
+    val people: List<UserAvailability>,
+    val blockedUserIds: Set<String>,
+    val nowMillis: Long
+)

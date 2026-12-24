@@ -52,6 +52,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.common.sanitizePublicPhotoUrl
 import com.example.data.SaathSampleData
+import com.example.domain.AvailabilityDuration
 import com.example.models.MediaType
 import com.example.repositories.DiscoveryRepository
 import com.example.repositories.UserRepository
@@ -95,11 +96,14 @@ fun CreateWorkflowSheet(
     var actType by remember { mutableStateOf("Coffee partner needed") }
     var actArea by remember { mutableStateOf("Mid-Market Area") }
     var actTime by remember { mutableStateOf("Today • 5:00 PM") }
+    var actNeededCount by remember { mutableStateOf(1L) }
+    var actExpireHours by remember { mutableStateOf(6L) }
 
     // Available Now Form State
     var availOptIn by remember { mutableStateOf(true) }
     var availMood by remember { mutableStateOf("Coffee") }
     var availNote by remember { mutableStateOf("") }
+    var availDuration by remember { mutableStateOf(AvailabilityDuration.HOUR_1) }
 
     // Text-Only Feed Post State (Build 03B policy: no photo/video Feed posts)
     var postCaption by remember { mutableStateOf("") }
@@ -271,6 +275,30 @@ fun CreateWorkflowSheet(
                     OutlinedTextField(actArea, { actArea = it }, label = { Text("Approx. area") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(actTime, { actTime = it }, label = { Text("When") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text("Spots needed", style = MaterialTheme.typography.labelLarge)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(1L, 2L, 3L, 4L, 5L).forEach { count ->
+                            FilterChip(
+                                selected = actNeededCount == count,
+                                onClick = { actNeededCount = count },
+                                label = { Text(count.toString()) }
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Auto-expires after", style = MaterialTheme.typography.labelLarge)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(2L to "2h", 6L to "6h", 12L to "12h", 24L to "24h").forEach { (hours, label) ->
+                            FilterChip(
+                                selected = actExpireHours == hours,
+                                onClick = { actExpireHours = hours },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
                     Spacer(modifier = Modifier.height(18.dp))
                     Button(
                         enabled = !isSubmitting && actTitle.trim().length >= 3,
@@ -293,10 +321,11 @@ fun CreateWorkflowSheet(
                                     areaLabel = actArea,
                                     coarseLat = centerLat,
                                     coarseLng = centerLng,
-                                    neededCount = 1L,
+                                    neededCount = actNeededCount,
                                     timeLabel = actTime,
                                     creatorName = displayName,
-                                    creatorPhotoUrl = safePublicPhotoUrl
+                                    creatorPhotoUrl = safePublicPhotoUrl,
+                                    expiresAtMillis = System.currentTimeMillis() + (actExpireHours * 3_600_000L)
                                 )
                                 isSubmitting = false
                                 if (res.isSuccess) {
@@ -335,6 +364,19 @@ fun CreateWorkflowSheet(
                         }
                     }
                     Spacer(modifier = Modifier.height(10.dp))
+                    Text("Visible for", style = MaterialTheme.typography.labelLarge)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AvailabilityDuration.entries.forEach { d ->
+                            FilterChip(
+                                selected = availDuration == d,
+                                onClick = { availDuration = d },
+                                label = { Text(d.label) },
+                                modifier = Modifier.testTag("create_avail_duration_${d.minutes}")
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(availNote, { availNote = it }, label = { Text("Status note (e.g., free for coffee until 5)") }, modifier = Modifier.fillMaxWidth())
                     Spacer(modifier = Modifier.height(18.dp))
                     Button(
@@ -351,11 +393,15 @@ fun CreateWorkflowSheet(
                                     coarseLat = centerLat,
                                     coarseLng = centerLng,
                                     mood = availMood,
-                                    note = availNote.ifBlank { "Open to hanging out!" }
+                                    note = availNote.ifBlank { "Open to hanging out!" },
+                                    duration = availDuration
                                 )
                                 isSubmitting = false
                                 if (res.isSuccess) {
-                                    onSuccessMessage(if (availOptIn) "You're live on AirMate (approx. area)." else "Availability hidden.")
+                                    onSuccessMessage(
+                                        if (availOptIn) "You're live on AirMate for ${availDuration.label} (approx. area)."
+                                        else "Availability hidden."
+                                    )
                                     onDismiss()
                                 } else {
                                     formError = res.exceptionOrNull()?.localizedMessage ?: "Could not update availability."

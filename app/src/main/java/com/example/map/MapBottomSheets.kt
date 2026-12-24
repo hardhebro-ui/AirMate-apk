@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Edit
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.TaskAlt
 import androidx.compose.material.icons.rounded.WavingHand
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -67,6 +69,7 @@ import com.example.activities.categoryColor
 import com.example.activities.categoryIcon
 import com.example.common.SaathAvatar
 import com.example.common.SampleDataBadge
+import com.example.domain.MeetupLifecycle
 import com.example.events.EventCommentsSection
 import com.example.events.HostInvitationsSection
 import com.example.models.CompanyActivity
@@ -84,6 +87,7 @@ import com.example.ui.theme.SaathCoral
 fun EventDetailSheet(
     event: SocialEvent,
     currentUserId: String,
+    nowMillis: Long,
     isHost: Boolean,
     bannerBitmap: Bitmap?,
     myAttendance: EventAttendee?,
@@ -100,22 +104,30 @@ fun EventDetailSheet(
     onDeclineAttendee: (String) -> Unit,
     onEditEventClick: () -> Unit,
     onCancelEventConfirm: () -> Unit,
+    onCompleteEventConfirm: () -> Unit,
     onInviteByUsername: (String) -> Unit,
     onRevokeInvitation: (String) -> Unit,
     onAddComment: (String) -> Unit,
     onEditComment: (String, String) -> Unit,
     onDeleteComment: (String) -> Unit,
-    onReportClick: () -> Unit
+    onReportWithReason: (String) -> Unit,
+    onBlockHost: (String) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val accent = categoryColor(event.category)
     val extended = LocalSaathColors.current
     var showFullDetails by remember { mutableStateOf(false) }
     var showCancelConfirmDialog by remember { mutableStateOf(false) }
+    var showCompleteConfirmDialog by remember { mutableStateOf(false) }
+    var showReportDialog by remember { mutableStateOf(false) }
+    var showBlockDialog by remember { mutableStateOf(false) }
 
-    val approvedCount = remember(attendees) { attendees.count { it.status == "APPROVED" } }
+    val approvedAttendees = remember(attendees) { attendees.filter { it.status == "APPROVED" } }
+    val approvedCount = approvedAttendees.size
     val pendingAttendees = remember(attendees) { attendees.filter { it.status == "REQUESTED" } }
-    val isEventOpen = event.status == "ACTIVE"
+    val isEventEnded = event.endTimeMillis != null && event.endTimeMillis > 0L && nowMillis > event.endTimeMillis
+    val isEventFull = event.attendeeCount >= event.maxAttendees
+    val isEventOpen = event.status == "ACTIVE" && !isEventEnded
     val myStatus = myAttendance?.status
     val canPostComment = !event.sampleData && (isHost || myStatus == "APPROVED")
     val bannerImg = remember(bannerBitmap) { bannerBitmap?.takeIf { !it.isRecycled }?.asImageBitmap() }
@@ -205,12 +217,38 @@ fun EventDetailSheet(
                 if (!event.sampleData && event.status != "ACTIVE") {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.errorContainer
+                        color = if (event.status == "COMPLETED") extended.availableGreen.copy(alpha = 0.16f)
+                        else MaterialTheme.colorScheme.errorContainer
                     ) {
                         Text(
                             text = event.status,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            color = if (event.status == "COMPLETED") extended.availableGreen
+                            else MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                } else if (!event.sampleData && isEventEnded) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = "ENDED",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                } else if (!event.sampleData && isEventFull) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = SaathCoral.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = "FULL",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SaathCoral,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
@@ -371,7 +409,7 @@ fun EventDetailSheet(
                     }
                     else -> {
                         Button(
-                            enabled = isEventOpen && !isActionInProgress,
+                            enabled = isEventOpen && !isEventFull && !isActionInProgress,
                             onClick = onJoinOrRequestClick,
                             modifier = Modifier
                                 .weight(1.3f)
@@ -381,7 +419,9 @@ fun EventDetailSheet(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 when {
+                                    event.status == "COMPLETED" || isEventEnded -> "Ended"
                                     !isEventOpen -> "Closed"
+                                    isEventFull -> "Event Full"
                                     event.requiresApproval -> "Request to Join"
                                     else -> "Join Event"
                                 }
@@ -397,33 +437,56 @@ fun EventDetailSheet(
                 ) {
                     Text(if (showFullDetails) "Hide" else "Details")
                 }
-                OutlinedButton(onClick = onReportClick) {
-                    Icon(Icons.Rounded.Flag, "Report event", modifier = Modifier.size(18.dp))
+                if (!event.sampleData && !isHost) {
+                    OutlinedButton(onClick = { showReportDialog = true }) {
+                        Icon(Icons.Rounded.Flag, "Report event", modifier = Modifier.size(18.dp))
+                    }
                 }
             }
 
-            // Host-only Edit / Cancel actions
+            if (!event.sampleData && !isHost && event.hostId.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                TextButton(
+                    onClick = { showBlockDialog = true },
+                    modifier = Modifier.testTag("event_block_host_button")
+                ) {
+                    Icon(Icons.Rounded.Block, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Block host", color = MaterialTheme.colorScheme.error)
+                }
+            }
+
+            // Host-only Edit / Complete / Cancel actions
             if (isHost && !event.sampleData) {
                 Spacer(modifier = Modifier.height(12.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     OutlinedButton(
                         enabled = !isActionInProgress,
                         onClick = onEditEventClick,
                         modifier = Modifier.weight(1f).testTag("event_edit_button")
                     ) {
                         Icon(Icons.Rounded.Edit, null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text("Edit")
                     }
                     if (event.status == "ACTIVE") {
+                        OutlinedButton(
+                            enabled = !isActionInProgress,
+                            onClick = { showCompleteConfirmDialog = true },
+                            modifier = Modifier.weight(1.1f).testTag("event_complete_button")
+                        ) {
+                            Icon(Icons.Rounded.TaskAlt, null, tint = extended.availableGreen, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Complete", color = extended.availableGreen)
+                        }
                         OutlinedButton(
                             enabled = !isActionInProgress,
                             onClick = { showCancelConfirmDialog = true },
                             modifier = Modifier.weight(1f).testTag("event_cancel_button")
                         ) {
                             Icon(Icons.Rounded.Cancel, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Cancel Event", color = MaterialTheme.colorScheme.error)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Cancel", color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
@@ -518,6 +581,37 @@ fun EventDetailSheet(
                     onInviteByUsername = onInviteByUsername,
                     onRevokeInvitation = onRevokeInvitation
                 )
+            } else if (!event.sampleData && approvedAttendees.isNotEmpty()) {
+                // Privacy-safe approved attendee roster for guests (display name & avatar only; zero PII)
+                Spacer(modifier = Modifier.height(18.dp))
+                HorizontalDivider()
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "Going (${approvedAttendees.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    approvedAttendees.forEach { att ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                        ) {
+                            SaathAvatar(
+                                initials = att.displayName.ifBlank { "AM" }.take(2),
+                                photoUrl = att.photoUrl,
+                                size = 32.dp,
+                                accentColor = accent
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = att.displayName.ifBlank { "AirMate Member" },
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
+                    }
+                }
             }
 
             // Text-based event memories via comments (Build 03B)
@@ -557,19 +651,72 @@ fun EventDetailSheet(
             }
         )
     }
+
+    if (showCompleteConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showCompleteConfirmDialog = false },
+            title = { Text("Mark event completed?") },
+            text = { Text("This marks the event as COMPLETED and closes new RSVPs while keeping comments and attendee history.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showCompleteConfirmDialog = false
+                        onCompleteEventConfirm()
+                    }
+                ) { Text("Mark Completed") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCompleteConfirmDialog = false }) { Text("Not Yet") }
+            }
+        )
+    }
+
+    if (showReportDialog) {
+        ReportReasonDialog(
+            title = "Report Event",
+            onDismiss = { showReportDialog = false },
+            onSubmit = { reason ->
+                showReportDialog = false
+                onReportWithReason(reason)
+            }
+        )
+    }
+
+    if (showBlockDialog) {
+        BlockUserConfirmDialog(
+            displayName = event.hostName.ifBlank { "this host" },
+            onDismiss = { showBlockDialog = false },
+            onConfirm = { reason ->
+                showBlockDialog = false
+                onBlockHost(reason)
+            }
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ActivityDetailSheet(
     activity: CompanyActivity,
+    nowMillis: Long,
     isOwnPost: Boolean,
     isActionInProgress: Boolean,
     onDismiss: () -> Unit,
-    onSendInterestClick: () -> Unit
+    onSendInterestClick: () -> Unit,
+    onCloseActivityConfirm: () -> Unit,
+    onReportWithReason: (String) -> Unit,
+    onBlockCreator: (String) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showFullDetails by remember { mutableStateOf(false) }
+    var showCloseConfirm by remember { mutableStateOf(false) }
+    var showReportDialog by remember { mutableStateOf(false) }
+    var showBlockDialog by remember { mutableStateOf(false) }
+
+    val expMillis = activity.expiresAt?.toDate()?.time
+    val isExpired = expMillis != null && expMillis > 0L && nowMillis > expMillis
+    val isFull = activity.acceptedCount >= activity.neededCount
+    val canRequest = !isOwnPost && !activity.sampleData && activity.status == "OPEN" && !isFull && !isExpired
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -588,6 +735,20 @@ fun ActivityDetailSheet(
                     )
                 }
                 if (activity.sampleData) SampleDataBadge("SAMPLE ACTIVITY")
+                if (!activity.sampleData && (isFull || isExpired || activity.status != "OPEN")) {
+                    Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                        Text(
+                            text = when {
+                                activity.status != "OPEN" -> activity.status
+                                isExpired -> "EXPIRED"
+                                else -> "FULL"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
             }
             Spacer(modifier = Modifier.height(12.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -615,7 +776,7 @@ fun ActivityDetailSheet(
             Spacer(modifier = Modifier.height(14.dp))
             InfoRow(Icons.Rounded.Schedule, activity.timeLabel)
             Spacer(modifier = Modifier.height(6.dp))
-            InfoRow(Icons.Rounded.Group, "Looking for ${activity.neededCount} participant(s)")
+            InfoRow(Icons.Rounded.Group, "${activity.acceptedCount} / ${activity.neededCount} spot(s) filled")
             Spacer(modifier = Modifier.height(6.dp))
             InfoRow(Icons.Rounded.LocationOn, "${activity.areaLabel} • approx. ${activity.distanceKm} km away")
             if (showFullDetails) {
@@ -637,22 +798,37 @@ fun ActivityDetailSheet(
             }
             Spacer(modifier = Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    enabled = !isOwnPost && !isActionInProgress,
-                    onClick = onSendInterestClick,
-                    modifier = Modifier
-                        .weight(1.2f)
-                        .testTag("activity_interest_button")
-                ) {
-                    Icon(Icons.Rounded.WavingHand, null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        when {
-                            activity.sampleData -> "Preview Only"
-                            isOwnPost -> "Your Post"
-                            else -> "Send Request"
-                        }
-                    )
+                if (isOwnPost && !activity.sampleData && activity.status == "OPEN") {
+                    OutlinedButton(
+                        enabled = !isActionInProgress,
+                        onClick = { showCloseConfirm = true },
+                        modifier = Modifier.weight(1.2f).testTag("activity_close_button")
+                    ) {
+                        Icon(Icons.Rounded.Cancel, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Close Activity", color = MaterialTheme.colorScheme.error)
+                    }
+                } else {
+                    Button(
+                        enabled = canRequest && !isActionInProgress,
+                        onClick = onSendInterestClick,
+                        modifier = Modifier
+                            .weight(1.2f)
+                            .testTag("activity_interest_button")
+                    ) {
+                        Icon(Icons.Rounded.WavingHand, null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            when {
+                                activity.sampleData -> "Preview Only"
+                                isOwnPost -> "Your Post"
+                                isExpired -> "Expired"
+                                isFull || activity.status == "FILLED" -> "Full"
+                                activity.status != "OPEN" -> "Closed"
+                                else -> "Send Request"
+                            }
+                        )
+                    }
                 }
                 OutlinedButton(
                     onClick = { showFullDetails = !showFullDetails },
@@ -660,10 +836,65 @@ fun ActivityDetailSheet(
                         .weight(1f)
                         .testTag("activity_details_toggle")
                 ) {
-                    Text(if (showFullDetails) "Hide Details" else "View Details")
+                    Text(if (showFullDetails) "Hide" else "Details")
+                }
+                if (!activity.sampleData && !isOwnPost) {
+                    OutlinedButton(onClick = { showReportDialog = true }) {
+                        Icon(Icons.Rounded.Flag, "Report activity", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+            if (!activity.sampleData && !isOwnPost && activity.creatorId.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                TextButton(
+                    onClick = { showBlockDialog = true },
+                    modifier = Modifier.testTag("activity_block_user_button")
+                ) {
+                    Icon(Icons.Rounded.Block, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Block user", color = MaterialTheme.colorScheme.error)
                 }
             }
         }
+    }
+
+    if (showCloseConfirm) {
+        AlertDialog(
+            onDismissRequest = { showCloseConfirm = false },
+            title = { Text("Close this activity?") },
+            text = { Text("No new meetup requests will be accepted for this activity.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showCloseConfirm = false
+                        onCloseActivityConfirm()
+                    }
+                ) { Text("Close Activity", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCloseConfirm = false }) { Text("Keep Open") }
+            }
+        )
+    }
+    if (showReportDialog) {
+        ReportReasonDialog(
+            title = "Report Activity",
+            onDismiss = { showReportDialog = false },
+            onSubmit = { reason ->
+                showReportDialog = false
+                onReportWithReason(reason)
+            }
+        )
+    }
+    if (showBlockDialog) {
+        BlockUserConfirmDialog(
+            displayName = activity.creatorName.ifBlank { "this user" },
+            onDismiss = { showBlockDialog = false },
+            onConfirm = { reason ->
+                showBlockDialog = false
+                onBlockCreator(reason)
+            }
+        )
     }
 }
 
@@ -671,15 +902,23 @@ fun ActivityDetailSheet(
 @Composable
 fun PersonPreviewSheet(
     availability: UserAvailability,
+    nowMillis: Long,
     avatarBitmap: Bitmap? = null,
     isSelf: Boolean,
     isActionInProgress: Boolean,
     onDismiss: () -> Unit,
-    onWaveClick: () -> Unit
+    onWaveClick: () -> Unit,
+    onReportWithReason: (String) -> Unit,
+    onBlockPerson: (String) -> Unit
 ) {
     val extended = LocalSaathColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showFullDetails by remember { mutableStateOf(false) }
+    var showReportDialog by remember { mutableStateOf(false) }
+    var showBlockDialog by remember { mutableStateOf(false) }
+    val remainingMin = remember(availability.expiresAt, nowMillis) {
+        MeetupLifecycle.remainingMinutes(availability.expiresAt?.toDate()?.time, nowMillis)
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -718,7 +957,10 @@ fun PersonPreviewSheet(
             Spacer(modifier = Modifier.height(14.dp))
             Text(availability.note, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
             Spacer(modifier = Modifier.height(10.dp))
-            InfoRow(Icons.Rounded.Schedule, "Active now (opt-in)")
+            InfoRow(
+                Icons.Rounded.Schedule,
+                if (remainingMin > 0L) "Active now • expires in ${remainingMin} min" else "Active now (opt-in)"
+            )
             Spacer(modifier = Modifier.height(6.dp))
             InfoRow(Icons.Rounded.Group, "1 person opted in")
             Spacer(modifier = Modifier.height(6.dp))
@@ -763,11 +1005,132 @@ fun PersonPreviewSheet(
                         .weight(1f)
                         .testTag("person_details_toggle")
                 ) {
-                    Text(if (showFullDetails) "Hide Details" else "View Details")
+                    Text(if (showFullDetails) "Hide" else "Details")
+                }
+                if (!availability.sampleData && !isSelf) {
+                    OutlinedButton(onClick = { showReportDialog = true }) {
+                        Icon(Icons.Rounded.Flag, "Report user", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+            if (!availability.sampleData && !isSelf && availability.userId.isNotBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                TextButton(
+                    onClick = { showBlockDialog = true },
+                    modifier = Modifier.testTag("person_block_button")
+                ) {
+                    Icon(Icons.Rounded.Block, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Block user", color = MaterialTheme.colorScheme.error)
                 }
             }
         }
     }
+
+    if (showReportDialog) {
+        ReportReasonDialog(
+            title = "Report User",
+            onDismiss = { showReportDialog = false },
+            onSubmit = { reason ->
+                showReportDialog = false
+                onReportWithReason(reason)
+            }
+        )
+    }
+    if (showBlockDialog) {
+        BlockUserConfirmDialog(
+            displayName = availability.displayName.ifBlank { "this user" },
+            onDismiss = { showBlockDialog = false },
+            onConfirm = { reason ->
+                showBlockDialog = false
+                onBlockPerson(reason)
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ReportReasonDialog(
+    title: String,
+    onDismiss: () -> Unit,
+    onSubmit: (String) -> Unit
+) {
+    val reasons = listOf(
+        "Spam or misleading",
+        "Harassment or unsafe behavior",
+        "Inappropriate content",
+        "Fake meetup or scam"
+    )
+    var selectedReason by remember { mutableStateOf(reasons.first()) }
+    var extraNotes by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Select a reason for this report:", style = MaterialTheme.typography.bodySmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    reasons.forEach { reason ->
+                        FilterChip(
+                            selected = selectedReason == reason,
+                            onClick = { selectedReason = reason },
+                            label = { Text(reason, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = extraNotes,
+                    onValueChange = { extraNotes = it.take(240) },
+                    label = { Text("Optional details") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val combined = if (extraNotes.isBlank()) selectedReason
+                    else "$selectedReason: ${extraNotes.trim()}"
+                    onSubmit(combined)
+                },
+                modifier = Modifier.testTag("submit_report_confirm_button")
+            ) {
+                Text("Submit Report")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+fun BlockUserConfirmDialog(
+    displayName: String,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Block $displayName?") },
+        text = {
+            Text("You won't see their events, activities, availability, or meetup requests, and they won't be able to send you new invitations or requests. You can unblock them anytime in Profile.")
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm("Blocked by user") },
+                modifier = Modifier.testTag("confirm_block_user_button")
+            ) {
+                Text("Block", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)

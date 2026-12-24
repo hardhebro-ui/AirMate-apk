@@ -4,23 +4,31 @@ import android.graphics.Bitmap
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.common.Base64ImageHelper
 import com.example.common.EncodedImage
 import com.example.common.friendlyFirestoreErrorMessage
-import com.example.data.SaathSampleData
+import com.example.domain.AvailabilityDuration
+import com.example.domain.MeetingStatus
+import com.example.domain.MeetupLifecycle
+import com.example.models.BlockedUser
 import com.example.models.EventMemory
+import com.example.models.PublicProfile
 import com.example.models.SocialEvent
 import com.example.models.UserAccount
 import com.example.models.UserAvailability
 import com.example.repositories.DiscoveryRepository
+import com.example.repositories.InboxRepository
 import com.example.repositories.UserRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class ProfileTab(val label: String) {
@@ -31,29 +39,53 @@ enum class ProfileTab(val label: String) {
 
 data class ProfileUiState(
     val account: UserAccount? = null,
+    val publicProfile: PublicProfile? = null,
+    val isAccountLoaded: Boolean = false,
+    val isDiscoverable: Boolean = true,
     val availability: UserAvailability? = null,
+    val selectedDuration: AvailabilityDuration = AvailabilityDuration.HOUR_1,
+    val availabilityIsActive: Boolean = false,
+    val availabilityRemainingMinutes: Long = 0L,
+    val verifiedFriendsCount: Int = 0,
+    val completedMeetupsCount: Int = 0,
+    val blockedUsers: List<BlockedUser> = emptyList(),
     val profileBitmap: Bitmap? = null,
+    val pendingPreviewImage: EncodedImage? = null,
+    val pendingPreviewBitmap: Bitmap? = null,
     val hostedEvents: List<SocialEvent> = emptyList(),
     val isUpdatingPhoto: Boolean = false,
+    val isSavingProfile: Boolean = false,
+    val isUpdatingPrivacy: Boolean = false,
     val photoStatusMessage: String? = null,
     val photoError: String? = null,
     val selectedTab: ProfileTab = ProfileTab.POSTS,
-    val sampleMemories: List<EventMemory> = SaathSampleData.sampleMemories,
-    val sampleEvents: List<SocialEvent> = SaathSampleData.sampleEvents.take(3)
+    val memories: List<EventMemory> = emptyList()
 )
 
 class ProfileViewModel(
     private val userRepository: UserRepository,
     private val discoveryRepository: DiscoveryRepository,
+    private val inboxRepository: InboxRepository,
     private val currentUserId: String
 ) : ViewModel() {
 
     private val _selectedTab = MutableStateFlow(ProfileTab.POSTS)
     private val _account = MutableStateFlow<UserAccount?>(null)
+    private val _publicProfile = MutableStateFlow<PublicProfile?>(null)
+    private val _isAccountLoaded = MutableStateFlow(false)
     private val _availability = MutableStateFlow<UserAvailability?>(null)
-    private val _profileBitmap = MutableStateFlow<Bitmap?>(null)
+    private val _selectedDuration = MutableStateFlow(AvailabilityDuration.HOUR_1)
+    private val _nowMillis = MutableStateFlow(System.currentTimeMillis())
+    private val _verifiedFriendsCount = MutableStateFlow(0)
+    private val _completedMeetupsCount = MutableStateFlow(0)
+    private val _blockedUsers = MutableStateFlow<List<BlockedUser>>(emptyList())
+    private val _profileBitmap = MutableStateFlow<Bitmap?>(Base64ImageHelper.getCachedProfileBitmap(currentUserId))
+    private val _pendingPreviewImage = MutableStateFlow<EncodedImage?>(null)
+    private val _pendingPreviewBitmap = MutableStateFlow<Bitmap?>(null)
     private val _hostedEvents = MutableStateFlow<List<SocialEvent>>(emptyList())
     private val _isUpdatingPhoto = MutableStateFlow(false)
+    private val _isSavingProfile = MutableStateFlow(false)
+    private val _isUpdatingPrivacy = MutableStateFlow(false)
     private val _photoStatusMessage = MutableStateFlow<String?>(null)
     private val _photoError = MutableStateFlow<String?>(null)
 
@@ -61,9 +93,29 @@ class ProfileViewModel(
         _profileBitmap,
         _isUpdatingPhoto,
         _photoStatusMessage,
-        _photoError
-    ) { bmp, updating, msg, err ->
-        PhotoState(bmp, updating, msg, err)
+        _photoError,
+        combine(_pendingPreviewImage, _pendingPreviewBitmap) { enc, bmp -> enc to bmp }
+    ) { bmp, updating, msg, err, pending ->
+        PhotoState(bmp, updating, msg, err, pending.first, pending.second)
+    }
+
+    private val _socialState = combine(
+        _verifiedFriendsCount,
+        _completedMeetupsCount,
+        _blockedUsers,
+        _selectedDuration,
+        _nowMillis
+    ) { friendsCount, completedCount, blocked, duration, now ->
+        SocialProfileBundle(friendsCount, completedCount, blocked, duration, now)
+    }
+
+    private val _metaState = combine(
+        _publicProfile,
+        _isAccountLoaded,
+        _isSavingProfile,
+        _isUpdatingPrivacy
+    ) { pub, loaded, saving, updatingPrivacy ->
+        MetaProfileBundle(pub, loaded, saving, updatingPrivacy)
     }
 
     val uiState: StateFlow<ProfileUiState> = combine(
@@ -73,15 +125,40 @@ class ProfileViewModel(
         _hostedEvents,
         _photoState
     ) { account, avail, tab, hosted, photo ->
+        BaseProfileBundle(account, avail, tab, hosted, photo)
+    }.combine(_socialState) { base, social ->
+        base to social
+    }.combine(_metaState) { (base, social), meta ->
+        val expMillis = base.availability?.expiresAt?.toDate()?.time
+        val isActive = MeetupLifecycle.isAvailabilityActive(
+            optedIn = base.availability?.optedIn == true,
+            expiresAtMillis = expMillis,
+            nowMillis = social.nowMillis
+        )
+        val remaining = if (isActive) MeetupLifecycle.remainingMinutes(expMillis, social.nowMillis) else 0L
+
         ProfileUiState(
-            account = account,
-            availability = avail,
-            profileBitmap = photo.bitmap,
-            hostedEvents = hosted,
-            isUpdatingPhoto = photo.isUpdating,
-            photoStatusMessage = photo.statusMessage,
-            photoError = photo.error,
-            selectedTab = tab
+            account = base.account,
+            publicProfile = meta.publicProfile,
+            isAccountLoaded = meta.isAccountLoaded,
+            isDiscoverable = meta.publicProfile?.discoverable ?: true,
+            availability = base.availability,
+            selectedDuration = social.selectedDuration,
+            availabilityIsActive = isActive,
+            availabilityRemainingMinutes = remaining,
+            verifiedFriendsCount = social.verifiedFriendsCount,
+            completedMeetupsCount = social.completedMeetupsCount,
+            blockedUsers = social.blockedUsers,
+            profileBitmap = base.photo.bitmap,
+            pendingPreviewImage = base.photo.pendingEncoded,
+            pendingPreviewBitmap = base.photo.pendingBitmap,
+            hostedEvents = base.hostedEvents,
+            isUpdatingPhoto = base.photo.isUpdating,
+            isSavingProfile = meta.isSavingProfile,
+            isUpdatingPrivacy = meta.isUpdatingPrivacy,
+            photoStatusMessage = base.photo.statusMessage,
+            photoError = base.photo.error,
+            selectedTab = base.selectedTab
         )
     }.stateIn(
         scope = viewModelScope,
@@ -96,8 +173,19 @@ class ProfileViewModel(
                     val fs = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
                     if (fs == null && error is CancellationException) throw error
                     Log.w("ProfileVM", "Error observing account", fs ?: error)
+                    _isAccountLoaded.value = true
                 }
-                .collect { _account.value = it }
+                .collect {
+                    _account.value = it
+                    _isAccountLoaded.value = true
+                }
+        }
+        viewModelScope.launch {
+            userRepository.observePublicProfile(currentUserId)
+                .catch { error ->
+                    Log.w("ProfileVM", "Error observing public profile", error)
+                }
+                .collect { _publicProfile.value = it }
         }
         viewModelScope.launch {
             userRepository.observeMyAvailability(currentUserId)
@@ -106,7 +194,12 @@ class ProfileViewModel(
                     if (fs == null && error is CancellationException) throw error
                     Log.w("ProfileVM", "Error observing availability", fs ?: error)
                 }
-                .collect { _availability.value = it }
+                .collect { avail ->
+                    _availability.value = avail
+                    avail?.durationMinutes?.let { mins ->
+                        _selectedDuration.value = AvailabilityDuration.fromMinutes(mins)
+                    }
+                }
         }
         viewModelScope.launch {
             discoveryRepository.observeMyHostedEvents(currentUserId)
@@ -116,6 +209,33 @@ class ProfileViewModel(
                     Log.w("ProfileVM", "Error observing hosted events", fs ?: error)
                 }
                 .collect { _hostedEvents.value = it }
+        }
+        viewModelScope.launch {
+            inboxRepository.observeFriendships(currentUserId)
+                .catch { error -> Log.w("ProfileVM", "Error observing friendships", error) }
+                .collect { list ->
+                    _verifiedFriendsCount.value = list.count { it.status == "VERIFIED" }
+                }
+        }
+        viewModelScope.launch {
+            inboxRepository.observeMeetingRequests(currentUserId)
+                .catch { error -> Log.w("ProfileVM", "Error observing meetings", error) }
+                .collect { list ->
+                    _completedMeetupsCount.value = list.count {
+                        MeetingStatus.fromRaw(it.status) == MeetingStatus.COMPLETED
+                    }
+                }
+        }
+        viewModelScope.launch {
+            userRepository.observeBlockedUsers(currentUserId)
+                .catch { error -> Log.w("ProfileVM", "Error observing blocked users", error) }
+                .collect { _blockedUsers.value = it }
+        }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(60_000L)
+                _nowMillis.value = System.currentTimeMillis()
+            }
         }
         loadProfileImage()
     }
@@ -127,6 +247,36 @@ class ProfileViewModel(
         }
     }
 
+    fun setProcessingPhoto(processing: Boolean) {
+        _isUpdatingPhoto.value = processing
+        if (processing) _photoError.value = null
+    }
+
+    fun stageProfileImagePreview(encoded: EncodedImage) {
+        val preview = Base64ImageHelper.decodeBase64ToBitmap(
+            encoded.imageBase64,
+            Base64ImageHelper.PROFILE_MAX_BYTES
+        )
+        _isUpdatingPhoto.value = false
+        if (preview == null) {
+            _photoError.value = "Could not preview the selected image. Please try another photo."
+            return
+        }
+        _pendingPreviewImage.value = encoded
+        _pendingPreviewBitmap.value = preview
+        _photoError.value = null
+    }
+
+    fun discardStagedImage() {
+        _pendingPreviewImage.value = null
+        _pendingPreviewBitmap.value = null
+    }
+
+    fun confirmSaveStagedImage() {
+        val encoded = _pendingPreviewImage.value ?: return
+        uploadProfileImage(encoded)
+    }
+
     fun uploadProfileImage(encoded: EncodedImage) {
         viewModelScope.launch {
             _isUpdatingPhoto.value = true
@@ -136,12 +286,14 @@ class ProfileViewModel(
             result.fold(
                 onSuccess = { bmp ->
                     _profileBitmap.value = bmp
-                    _photoStatusMessage.value = "Profile photo updated."
+                    _pendingPreviewImage.value = null
+                    _pendingPreviewBitmap.value = null
+                    _photoStatusMessage.value = "Profile photo saved (${Base64ImageHelper.formatKb(encoded.byteSize)})."
                 },
                 onFailure = { err ->
                     _photoError.value = friendlyFirestoreErrorMessage(
                         err,
-                        "Could not upload profile photo."
+                        "Could not upload profile photo. Your previous photo was kept."
                     )
                 }
             )
@@ -149,7 +301,12 @@ class ProfileViewModel(
     }
 
     fun setPhotoError(message: String) {
+        _isUpdatingPhoto.value = false
         _photoError.value = message
+    }
+
+    fun setStatusMessage(message: String) {
+        _photoStatusMessage.value = message
     }
 
     fun deleteProfileImage() {
@@ -161,12 +318,71 @@ class ProfileViewModel(
             result.fold(
                 onSuccess = {
                     _profileBitmap.value = null
+                    _pendingPreviewImage.value = null
+                    _pendingPreviewBitmap.value = null
                     _photoStatusMessage.value = "Profile photo removed."
                 },
                 onFailure = { err ->
                     _photoError.value = friendlyFirestoreErrorMessage(
                         err,
                         "Could not remove profile photo."
+                    )
+                }
+            )
+        }
+    }
+
+    fun updateProfileDetails(
+        displayName: String,
+        bio: String,
+        city: String,
+        interests: List<String>,
+        onSuccess: () -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            _isSavingProfile.value = true
+            _photoError.value = null
+            val result = userRepository.updateProfileDetails(
+                uid = currentUserId,
+                displayName = displayName,
+                bio = bio,
+                city = city,
+                interests = interests
+            )
+            _isSavingProfile.value = false
+            result.fold(
+                onSuccess = {
+                    _photoStatusMessage.value = "Profile updated."
+                    onSuccess()
+                },
+                onFailure = { err ->
+                    _photoError.value = friendlyFirestoreErrorMessage(
+                        err,
+                        "Could not update your profile."
+                    )
+                }
+            )
+        }
+    }
+
+    fun setDiscoverable(discoverable: Boolean) {
+        viewModelScope.launch {
+            _isUpdatingPrivacy.value = true
+            _photoError.value = null
+            val result = userRepository.updateDiscoverable(currentUserId, discoverable)
+            _isUpdatingPrivacy.value = false
+            result.fold(
+                onSuccess = {
+                    _photoStatusMessage.value = if (discoverable) {
+                        "Your profile is now discoverable."
+                    } else {
+                        "Your profile is hidden from public discovery."
+                    }
+                },
+                onFailure = { err ->
+                    _photoError.value = friendlyFirestoreErrorMessage(
+                        err,
+                        "Could not update discovery visibility."
                     )
                 }
             )
@@ -182,10 +398,21 @@ class ProfileViewModel(
         _selectedTab.value = tab
     }
 
-    fun toggleAvailability(displayName: String, photoUrl: String?, optedIn: Boolean, centerLat: Double, centerLng: Double) {
+    fun selectAvailabilityDuration(duration: AvailabilityDuration) {
+        _selectedDuration.value = duration
+    }
+
+    fun toggleAvailability(
+        displayName: String,
+        photoUrl: String?,
+        optedIn: Boolean,
+        centerLat: Double,
+        centerLng: Double,
+        duration: AvailabilityDuration = _selectedDuration.value
+    ) {
         viewModelScope.launch {
             val current = _availability.value
-            userRepository.updateAvailability(
+            val result = userRepository.updateAvailability(
                 displayName = displayName,
                 photoUrl = photoUrl,
                 optedIn = optedIn,
@@ -193,8 +420,25 @@ class ProfileViewModel(
                 coarseLat = centerLat,
                 coarseLng = centerLng,
                 mood = current?.mood?.ifBlank { "Coffee" } ?: "Coffee",
-                note = current?.note?.ifBlank { "Open to connecting nearby." } ?: "Open to connecting nearby."
+                note = current?.note?.ifBlank { "Open to connecting nearby." } ?: "Open to connecting nearby.",
+                duration = duration
             )
+            _nowMillis.value = System.currentTimeMillis()
+            if (result.isFailure) {
+                _photoError.value = result.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not update availability.")
+                } ?: "Could not update availability."
+            }
+        }
+    }
+
+    fun unblockUser(targetUid: String) {
+        viewModelScope.launch {
+            val result = userRepository.unblockUser(targetUid)
+            _photoStatusMessage.value = if (result.isSuccess) "User unblocked."
+            else result.exceptionOrNull()?.let {
+                friendlyFirestoreErrorMessage(it, "Could not unblock user.")
+            } ?: "Could not unblock user."
         }
     }
 }
@@ -203,5 +447,30 @@ private data class PhotoState(
     val bitmap: Bitmap?,
     val isUpdating: Boolean,
     val statusMessage: String?,
-    val error: String?
+    val error: String?,
+    val pendingEncoded: EncodedImage?,
+    val pendingBitmap: Bitmap?
+)
+
+private data class SocialProfileBundle(
+    val verifiedFriendsCount: Int,
+    val completedMeetupsCount: Int,
+    val blockedUsers: List<BlockedUser>,
+    val selectedDuration: AvailabilityDuration,
+    val nowMillis: Long
+)
+
+private data class MetaProfileBundle(
+    val publicProfile: PublicProfile?,
+    val isAccountLoaded: Boolean,
+    val isSavingProfile: Boolean,
+    val isUpdatingPrivacy: Boolean
+)
+
+private data class BaseProfileBundle(
+    val account: UserAccount?,
+    val availability: UserAvailability?,
+    val selectedTab: ProfileTab,
+    val hostedEvents: List<SocialEvent>,
+    val photo: PhotoState
 )

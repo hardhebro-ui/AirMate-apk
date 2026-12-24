@@ -71,8 +71,8 @@ class ProfileSetupViewModel(
                 ?: OnboardingValidator.suggestUsername(user.displayName, user.email),
             dateOfBirthIso = existingAccount?.dateOfBirth.orEmpty(),
             city = existingAccount?.city.orEmpty(),
-            photoUrl = existingAccount?.photoUrl?.takeIf { it.isNotBlank() } ?: googlePhotoUrl,
-            isCustomLocalPhoto = existingAccount?.photoUrl?.startsWith("file://") == true,
+            photoUrl = existingAccount?.photoUrl?.takeIf { it.startsWith("https://") } ?: googlePhotoUrl,
+            isCustomLocalPhoto = false,
             bio = existingAccount?.bio.orEmpty(),
             selectedGender = existingAccount?.gender,
             selectedInterests = existingAccount?.interests?.toSet() ?: emptySet()

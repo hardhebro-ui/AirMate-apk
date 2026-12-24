@@ -4,22 +4,26 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.common.friendlyFirestoreErrorMessage
-import com.example.data.SaathSampleData
+import com.example.domain.MeetingStatus
 import com.example.models.AppNotification
+import com.example.models.BlockedUser
 import com.example.models.Conversation
 import com.example.models.EventInvitation
 import com.example.models.Friendship
 import com.example.models.MeetingRequest
 import com.example.repositories.DiscoveryRepository
 import com.example.repositories.InboxRepository
+import com.example.repositories.UserRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class InboxSection(val label: String) {
@@ -37,33 +41,35 @@ data class InboxUiState(
     val eventInvitations: List<EventInvitation> = emptyList(),
     val friendRequests: List<Friendship> = emptyList(),
     val notifications: List<AppNotification> = emptyList(),
-    val isSampleConversations: Boolean = false,
-    val isSampleMeetings: Boolean = false,
-    val isSampleFriends: Boolean = false,
-    val isSampleNotifications: Boolean = false,
+    val blockedUsers: List<BlockedUser> = emptyList(),
+    val nowMillis: Long = System.currentTimeMillis(),
     val unreadCount: Int = 0,
     val pendingInvitationsCount: Int = 0,
     val busyMeetingId: String? = null,
     val busyInvitationId: String? = null,
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val loadError: String? = null
 ) {
-    val activeSectionIsSample: Boolean
-        get() = when (selectedSection) {
-            InboxSection.CHATS -> isSampleConversations
-            InboxSection.MEETUPS -> isSampleMeetings && eventInvitations.isEmpty()
-            InboxSection.FRIENDS -> isSampleFriends
-            InboxSection.NOTIFICATIONS -> isSampleNotifications
-        }
-}
+    val activeMeetings: List<MeetingRequest>
+        get() = meetingRequests
+            .filter { MeetingStatus.fromRaw(it.status).isActive }
+            .sortedByDescending { it.updatedAt?.toDate()?.time ?: it.createdAt?.toDate()?.time ?: 0L }
 
-private data class StreamStatus(
-    val loaded: Boolean = false,
-    val failed: Boolean = false
-)
+    val pastMeetings: List<MeetingRequest>
+        get() = meetingRequests
+            .filter { MeetingStatus.fromRaw(it.status).isTerminal }
+            .sortedByDescending { it.updatedAt?.toDate()?.time ?: it.createdAt?.toDate()?.time ?: 0L }
+
+    val verifiedFriendships: List<Friendship>
+        get() = friendRequests
+            .filter { it.status == "VERIFIED" }
+            .sortedByDescending { it.verifiedAt?.toDate()?.time ?: it.createdAt?.toDate()?.time ?: 0L }
+}
 
 class InboxViewModel(
     private val inboxRepository: InboxRepository,
     private val discoveryRepository: DiscoveryRepository,
+    private val userRepository: UserRepository,
     private val currentUserId: String
 ) : ViewModel() {
 
@@ -73,24 +79,13 @@ class InboxViewModel(
     private val _invitations = MutableStateFlow<List<EventInvitation>>(emptyList())
     private val _friends = MutableStateFlow<List<Friendship>>(emptyList())
     private val _notifications = MutableStateFlow<List<AppNotification>>(emptyList())
-
-    private val _convStatus = MutableStateFlow(StreamStatus())
-    private val _meetStatus = MutableStateFlow(StreamStatus())
-    private val _friendStatus = MutableStateFlow(StreamStatus())
-    private val _notifStatus = MutableStateFlow(StreamStatus())
+    private val _blockedUsers = MutableStateFlow<List<BlockedUser>>(emptyList())
+    private val _nowMillis = MutableStateFlow(System.currentTimeMillis())
 
     private val _busyMeetingId = MutableStateFlow<String?>(null)
     private val _busyInvitationId = MutableStateFlow<String?>(null)
     private val _statusMessage = MutableStateFlow<String?>(null)
-
-    private val _statuses = combine(
-        _convStatus,
-        _meetStatus,
-        _friendStatus,
-        _notifStatus
-    ) { conv, meet, fr, notif ->
-        listOf(conv, meet, fr, notif)
-    }
+    private val _loadError = MutableStateFlow<String?>(null)
 
     private val _data = combine(
         _conversations,
@@ -102,47 +97,56 @@ class InboxViewModel(
         InboxDataBundle(convs, meets, invs, friends, notifs)
     }
 
-    private val _busy = combine(_busyMeetingId, _busyInvitationId) { busyMeet, busyInv ->
-        busyMeet to busyInv
+    private val _meta = combine(
+        _blockedUsers,
+        _nowMillis,
+        _busyMeetingId,
+        _busyInvitationId,
+        _statusMessage
+    ) { blocked, now, busyMeet, busyInv, msg ->
+        InboxMetaBundle(blocked, now, busyMeet, busyInv, msg)
     }
 
     val uiState: StateFlow<InboxUiState> = combine(
         _selected,
         _data,
-        _statuses,
-        _busy,
-        _statusMessage
-    ) { section, data, statuses, busyPair, message ->
-        val (convs, meets, invs, friends, notifs) = data
-        val (busyMeetId, busyInvId) = busyPair
-        val convSt = statuses[0]
-        val meetSt = statuses[1]
-        val friendSt = statuses[2]
-        val notifSt = statuses[3]
+        _meta,
+        _loadError
+    ) { section, data, meta, error ->
+        val blockedIds = meta.blockedUsers
+            .map { it.blockedUserId.ifBlank { it.id } }
+            .filter { it.isNotBlank() }
+            .toSet()
 
-        val useSampleConvs = convs.isEmpty() && (convSt.loaded || convSt.failed)
-        val useSampleMeets = meets.isEmpty() && invs.isEmpty() && (meetSt.loaded || meetSt.failed)
-        val useSampleFriends = friends.isEmpty() && (friendSt.loaded || friendSt.failed)
-        val useSampleNotifs = notifs.isEmpty() && (notifSt.loaded || notifSt.failed)
+        val visibleMeetings = data.meetings.filter { m ->
+            val otherUid = if (m.requesterId == currentUserId) m.hostId else m.requesterId
+            otherUid !in blockedIds
+        }
+        val visibleInvitations = data.invitations.filter { it.hostId !in blockedIds }
+        val visibleFriends = data.friendships.filter { f ->
+            val otherUid = if (f.requesterId == currentUserId) f.recipientId else f.requesterId
+            otherUid !in blockedIds
+        }
+        val visibleConversations = data.conversations.filter { c ->
+            c.participantUids.none { it != currentUserId && it in blockedIds }
+        }
 
         InboxUiState(
             currentUserId = currentUserId,
             selectedSection = section,
-            conversations = if (convs.isNotEmpty()) convs else if (useSampleConvs) SaathSampleData.sampleConversations else emptyList(),
-            meetingRequests = if (meets.isNotEmpty()) meets else if (useSampleMeets) SaathSampleData.sampleMeetingRequests else emptyList(),
-            eventInvitations = invs,
-            friendRequests = if (friends.isNotEmpty()) friends else if (useSampleFriends) SaathSampleData.sampleFriendRequests else emptyList(),
-            notifications = if (notifs.isNotEmpty()) notifs else if (useSampleNotifs) SaathSampleData.sampleNotifications else emptyList(),
-            isSampleConversations = useSampleConvs && SaathSampleData.sampleConversations.isNotEmpty(),
-            isSampleMeetings = useSampleMeets && SaathSampleData.sampleMeetingRequests.isNotEmpty(),
-            isSampleFriends = useSampleFriends && SaathSampleData.sampleFriendRequests.isNotEmpty(),
-            isSampleNotifications = useSampleNotifs && SaathSampleData.sampleNotifications.isNotEmpty(),
-            // Never include demo unread notifications in the real badge count
-            unreadCount = notifs.count { !it.read },
-            pendingInvitationsCount = invs.count { it.status == "PENDING" },
-            busyMeetingId = busyMeetId,
-            busyInvitationId = busyInvId,
-            statusMessage = message
+            conversations = visibleConversations,
+            meetingRequests = visibleMeetings,
+            eventInvitations = visibleInvitations,
+            friendRequests = visibleFriends,
+            notifications = data.notifications,
+            blockedUsers = meta.blockedUsers,
+            nowMillis = meta.nowMillis,
+            unreadCount = data.notifications.count { !it.read },
+            pendingInvitationsCount = visibleInvitations.count { it.status == "PENDING" },
+            busyMeetingId = meta.busyMeetingId,
+            busyInvitationId = meta.busyInvitationId,
+            statusMessage = meta.statusMessage,
+            loadError = error
         )
     }.stateIn(
         scope = viewModelScope,
@@ -152,61 +156,48 @@ class InboxViewModel(
 
     init {
         observeInbox()
+        startExpiryTicker()
+    }
+
+    private fun startExpiryTicker() {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(60_000L)
+                _nowMillis.value = System.currentTimeMillis()
+            }
+        }
     }
 
     private fun observeInbox() {
         viewModelScope.launch {
             inboxRepository.observeConversations(currentUserId)
-                .catch {
-                    swallowOrRethrow("conversations", it)
-                    _convStatus.value = StreamStatus(loaded = false, failed = true)
-                }
-                .collect {
-                    _conversations.value = it
-                    _convStatus.value = StreamStatus(loaded = true, failed = false)
-                }
+                .catch { swallowOrRethrow("conversations", it) }
+                .collect { _conversations.value = it }
         }
         viewModelScope.launch {
             inboxRepository.observeMeetingRequests(currentUserId)
-                .catch {
-                    swallowOrRethrow("meetings", it)
-                    _meetStatus.value = StreamStatus(loaded = false, failed = true)
-                }
-                .collect {
-                    _meetings.value = it
-                    _meetStatus.value = StreamStatus(loaded = true, failed = false)
-                }
+                .catch { swallowOrRethrow("meetings", it) }
+                .collect { _meetings.value = it }
         }
         viewModelScope.launch {
             discoveryRepository.observeMyInvitations(currentUserId)
-                .catch {
-                    swallowOrRethrow("eventInvitations", it)
-                }
-                .collect {
-                    _invitations.value = it
-                }
+                .catch { swallowOrRethrow("eventInvitations", it) }
+                .collect { _invitations.value = it }
         }
         viewModelScope.launch {
             inboxRepository.observeFriendships(currentUserId)
-                .catch {
-                    swallowOrRethrow("friendships", it)
-                    _friendStatus.value = StreamStatus(loaded = false, failed = true)
-                }
-                .collect {
-                    _friends.value = it
-                    _friendStatus.value = StreamStatus(loaded = true, failed = false)
-                }
+                .catch { swallowOrRethrow("friendships", it) }
+                .collect { _friends.value = it }
         }
         viewModelScope.launch {
             inboxRepository.observeNotifications(currentUserId)
-                .catch {
-                    swallowOrRethrow("notifications", it)
-                    _notifStatus.value = StreamStatus(loaded = false, failed = true)
-                }
-                .collect {
-                    _notifications.value = it
-                    _notifStatus.value = StreamStatus(loaded = true, failed = false)
-                }
+                .catch { swallowOrRethrow("notifications", it) }
+                .collect { _notifications.value = it }
+        }
+        viewModelScope.launch {
+            userRepository.observeBlockedUsers(currentUserId)
+                .catch { swallowOrRethrow("blockedUsers", it) }
+                .collect { _blockedUsers.value = it }
         }
     }
 
@@ -214,6 +205,7 @@ class InboxViewModel(
         val fs = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
         if (fs == null && error is CancellationException) throw error
         Log.w("InboxVM", "Stream error on $name", fs ?: error)
+        _loadError.value = "Some inbox items could not be loaded right now."
     }
 
     fun selectSection(section: InboxSection) {
@@ -249,11 +241,8 @@ class InboxViewModel(
     }
 
     fun respondToMeeting(meeting: MeetingRequest, accept: Boolean) {
-        if (meeting.sampleData || meeting.id.isBlank()) {
-            _statusMessage.value = "Sample preview only — live meetup requests can be accepted or declined."
-            return
-        }
-        if (meeting.hostId != currentUserId || meeting.status != "PENDING") {
+        if (meeting.id.isBlank()) return
+        if (meeting.hostId != currentUserId || meeting.status != MeetingStatus.PENDING.name) {
             _statusMessage.value = "Only the recipient host can respond to pending requests."
             return
         }
@@ -271,13 +260,65 @@ class InboxViewModel(
         }
     }
 
-    fun cancelMeeting(meeting: MeetingRequest) {
-        if (meeting.sampleData || meeting.id.isBlank()) {
-            _statusMessage.value = "Sample preview only — live meetup requests can be cancelled."
-            return
+    fun startMeeting(meeting: MeetingRequest) {
+        if (meeting.id.isBlank()) return
+        viewModelScope.launch {
+            _busyMeetingId.value = meeting.id
+            val result = inboxRepository.startMeeting(meeting.id)
+            _busyMeetingId.value = null
+            _statusMessage.value = if (result.isSuccess) {
+                "Meetup marked in progress. Both participants can confirm completion after meeting."
+            } else {
+                result.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not start meetup.")
+                } ?: "Could not start meetup."
+            }
         }
-        if (meeting.requesterId != currentUserId || meeting.status !in setOf("PENDING", "ACCEPTED")) {
-            _statusMessage.value = "Only the sender can cancel this active request."
+    }
+
+    fun confirmMeetingCompletion(meeting: MeetingRequest) {
+        if (meeting.id.isBlank()) return
+        viewModelScope.launch {
+            _busyMeetingId.value = meeting.id
+            val result = inboxRepository.confirmMeetingCompletion(
+                meetingId = meeting.id,
+                fallbackRequesterName = meeting.requesterName,
+                fallbackHostName = meeting.hostName
+            )
+            _busyMeetingId.value = null
+            _statusMessage.value = result.fold(
+                onSuccess = { completed ->
+                    if (completed) "Meetup completed! Verified friendship unlocked."
+                    else "Your completion is confirmed. Waiting for the other participant."
+                },
+                onFailure = { err ->
+                    friendlyFirestoreErrorMessage(err, "Could not confirm completion right now.")
+                }
+            )
+        }
+    }
+
+    fun expireMeeting(meeting: MeetingRequest) {
+        if (meeting.id.isBlank()) return
+        viewModelScope.launch {
+            _busyMeetingId.value = meeting.id
+            val result = inboxRepository.expireMeeting(meeting.id)
+            _busyMeetingId.value = null
+            _statusMessage.value = if (result.isSuccess) {
+                "Meetup marked as expired."
+            } else {
+                result.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not mark meetup expired.")
+                } ?: "Could not mark meetup expired."
+            }
+        }
+    }
+
+    fun cancelMeeting(meeting: MeetingRequest) {
+        if (meeting.id.isBlank()) return
+        val status = MeetingStatus.fromRaw(meeting.status)
+        if (status == MeetingStatus.PENDING && meeting.requesterId != currentUserId) {
+            _statusMessage.value = "Only the requester can cancel a pending request."
             return
         }
         viewModelScope.launch {
@@ -285,12 +326,23 @@ class InboxViewModel(
             val result = inboxRepository.cancelMeetingRequest(meeting.id)
             _busyMeetingId.value = null
             _statusMessage.value = if (result.isSuccess) {
-                "Meetup request cancelled."
+                "Meetup cancelled."
             } else {
                 result.exceptionOrNull()?.let {
-                    friendlyFirestoreErrorMessage(it, "Could not cancel meetup request right now.")
-                } ?: "Could not cancel meetup request right now."
+                    friendlyFirestoreErrorMessage(it, "Could not cancel meetup right now.")
+                } ?: "Could not cancel meetup right now."
             }
+        }
+    }
+
+    fun unblockUser(targetUid: String) {
+        if (targetUid.isBlank()) return
+        viewModelScope.launch {
+            val result = userRepository.unblockUser(targetUid)
+            _statusMessage.value = if (result.isSuccess) "User unblocked."
+            else result.exceptionOrNull()?.let {
+                friendlyFirestoreErrorMessage(it, "Could not unblock user.")
+            } ?: "Could not unblock user."
         }
     }
 
@@ -305,4 +357,12 @@ private data class InboxDataBundle(
     val invitations: List<EventInvitation>,
     val friendships: List<Friendship>,
     val notifications: List<AppNotification>
+)
+
+private data class InboxMetaBundle(
+    val blockedUsers: List<BlockedUser>,
+    val nowMillis: Long,
+    val busyMeetingId: String?,
+    val busyInvitationId: String?,
+    val statusMessage: String?
 )

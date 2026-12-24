@@ -34,7 +34,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,9 +57,14 @@ import com.example.onboarding.OnboardingRoute
 import com.example.onboarding.OnboardingValidator
 import com.example.onboarding.ProfileSetupScreen
 import com.example.onboarding.ProfileSetupViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.preferences.AppPreferences
+import com.example.preferences.AppPreferencesRepository
+import com.example.preferences.AppThemeMode
 import com.example.repositories.SaathFirestoreProvider
 import com.example.repositories.UserRepository
 import com.example.ui.theme.SaathTheme
+import kotlinx.coroutines.launch
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
@@ -78,14 +82,25 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
+            val context = LocalContext.current
+            val prefsRepo = remember(context) { AppPreferencesRepository(context.applicationContext) }
+            val prefs by prefsRepo.preferences.collectAsStateWithLifecycle(initialValue = AppPreferences())
+            val scope = rememberCoroutineScope()
             val systemDark = isSystemInDarkTheme()
-            var darkThemeOverride by rememberSaveable { mutableStateOf<Boolean?>(null) }
-            val isDark = darkThemeOverride ?: systemDark
+            val isDark = when (prefs.themeMode) {
+                AppThemeMode.DARK -> true
+                AppThemeMode.LIGHT -> false
+                AppThemeMode.SYSTEM -> systemDark
+            }
 
             SaathTheme(darkTheme = isDark) {
                 SaathRoot(
                     isDarkTheme = isDark,
-                    onToggleTheme = { darkThemeOverride = !isDark }
+                    preferences = prefs,
+                    onSetThemeMode = { mode -> scope.launch { prefsRepo.setThemeMode(mode) } },
+                    onSetDefaultRadiusKm = { km -> scope.launch { prefsRepo.setDefaultRadiusKm(km) } },
+                    onSetMeetupAlerts = { enabled -> scope.launch { prefsRepo.setMeetupAlertsEnabled(enabled) } },
+                    onSetEventAlerts = { enabled -> scope.launch { prefsRepo.setEventAlertsEnabled(enabled) } }
                 )
             }
         }
@@ -95,7 +110,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun SaathRoot(
     isDarkTheme: Boolean,
-    onToggleTheme: () -> Unit
+    preferences: AppPreferences,
+    onSetThemeMode: (AppThemeMode) -> Unit,
+    onSetDefaultRadiusKm: (Int) -> Unit,
+    onSetMeetupAlerts: (Boolean) -> Unit,
+    onSetEventAlerts: (Boolean) -> Unit
 ) {
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
 
@@ -127,7 +146,11 @@ private fun SaathRoot(
             AuthenticatedOnboardingGate(
                 user = user,
                 isDarkTheme = isDarkTheme,
-                onToggleTheme = onToggleTheme
+                preferences = preferences,
+                onSetThemeMode = onSetThemeMode,
+                onSetDefaultRadiusKm = onSetDefaultRadiusKm,
+                onSetMeetupAlerts = onSetMeetupAlerts,
+                onSetEventAlerts = onSetEventAlerts
             )
         }
     }
@@ -137,7 +160,11 @@ private fun SaathRoot(
 private fun AuthenticatedOnboardingGate(
     user: FirebaseUser,
     isDarkTheme: Boolean,
-    onToggleTheme: () -> Unit
+    preferences: AppPreferences,
+    onSetThemeMode: (AppThemeMode) -> Unit,
+    onSetDefaultRadiusKm: (Int) -> Unit,
+    onSetMeetupAlerts: (Boolean) -> Unit,
+    onSetEventAlerts: (Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -217,7 +244,11 @@ private fun AuthenticatedOnboardingGate(
             SaathAppScaffold(
                 user = user,
                 isDarkTheme = isDarkTheme,
-                onToggleTheme = onToggleTheme
+                preferences = preferences,
+                onSetThemeMode = onSetThemeMode,
+                onSetDefaultRadiusKm = onSetDefaultRadiusKm,
+                onSetMeetupAlerts = onSetMeetupAlerts,
+                onSetEventAlerts = onSetEventAlerts
             )
         }
     }

@@ -6,10 +6,14 @@ import com.example.common.EncodedImage
 import com.example.common.OperationType
 import com.example.common.handleFirestoreError
 import com.example.common.sanitizePublicPhotoUrl
+import com.example.domain.AvailabilityDuration
 import com.example.location.LocationHelper
+import com.example.models.BlockedUser
 import com.example.models.ProfileImageDoc
+import com.example.models.PublicProfile
 import com.example.models.UserAccount
 import com.example.models.UserAvailability
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.DocumentSnapshot
@@ -20,6 +24,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import java.util.Date
 
 class UserRepository(
     private val db: FirebaseFirestore,
@@ -27,7 +32,7 @@ class UserRepository(
 ) {
     private fun requireUserId(): String =
         auth.currentUser?.uid
-            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+            ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
 
     fun observeUserAccount(userId: String): Flow<UserAccount?> =
         db.collection("users").document(userId)
@@ -97,10 +102,9 @@ class UserRepository(
         val safeBio = bio.trim().take(240)
         val safeGender = gender?.trim()?.takeIf { it.isNotEmpty() }?.take(40)
         val safeInterests = interests.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
-        // Private owner-only users/{uid} may keep local file:// avatars for on-device rendering
-        val safeLocalOrRemotePhotoUrl = photoUrl?.trim()?.takeIf { it.isNotEmpty() }?.take(500)
-        // Public documents strictly accept validated HTTPS URLs only
-        val publicPhotoUrl = sanitizePublicPhotoUrl(safeLocalOrRemotePhotoUrl)
+        // Never persist file:// or content:// URIs; only validated HTTPS URLs may be stored in photoUrl.
+        // Custom user-picked avatars are stored strictly as compressed Base64 JPEG in profileImages/{uid}.
+        val publicPhotoUrl = sanitizePublicPhotoUrl(photoUrl)
         val userPath = "users/$uid"
 
         return try {
@@ -132,7 +136,7 @@ class UserRepository(
                     "username" to normalizedUsername,
                     "bio" to safeBio,
                     "email" to user.email?.take(254),
-                    "photoUrl" to safeLocalOrRemotePhotoUrl,
+                    "photoUrl" to publicPhotoUrl,
                     "dateOfBirth" to dateOfBirth.trim(),
                     "city" to safeCity,
                     "gender" to safeGender,
@@ -203,7 +207,7 @@ class UserRepository(
                     username = normalizedUsername,
                     bio = safeBio,
                     email = user.email,
-                    photoUrl = safeLocalOrRemotePhotoUrl,
+                    photoUrl = publicPhotoUrl,
                     dateOfBirth = dateOfBirth.trim(),
                     city = safeCity,
                     gender = safeGender,
@@ -217,6 +221,113 @@ class UserRepository(
             Result.failure(e)
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, userPath)
+            Result.failure(e)
+        }
+    }
+
+    fun observePublicProfile(userId: String): Flow<PublicProfile?> =
+        db.collection("publicProfiles").document(userId)
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+
+    suspend fun getPublicProfile(userId: String): Result<PublicProfile?> {
+        val path = "publicProfiles/$userId"
+        return try {
+            requireUserId()
+            if (userId.isBlank()) return Result.success(null)
+            val snap = db.collection("publicProfiles").document(userId).get().await()
+            val profile = if (snap.exists()) {
+                snap.toObject(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            } else {
+                null
+            }
+            Result.success(profile)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateProfileDetails(
+        uid: String,
+        displayName: String,
+        bio: String,
+        city: String,
+        interests: List<String>
+    ): Result<Unit> {
+        val userPath = "users/$uid"
+        val safeName = displayName.trim().take(80)
+        val safeBio = bio.trim().take(240)
+        val safeCity = city.trim().take(80)
+        val safeInterests = interests.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
+        return try {
+            val activeUid = requireUserId()
+            check(activeUid == uid) { "Signed-in user changed." }
+            require(safeName.length >= 2) { "Display name must be at least 2 characters." }
+            require(safeCity.length >= 2) { "City must be at least 2 characters." }
+
+            val userRef = db.collection("users").document(uid)
+            val publicRef = db.collection("publicProfiles").document(uid)
+            db.runTransaction { tx ->
+                val userSnap = tx.get(userRef)
+                val publicSnap = tx.get(publicRef)
+                if (!userSnap.exists()) {
+                    throw IllegalStateException("Profile not found.")
+                }
+                tx.update(
+                    userRef,
+                    mapOf(
+                        "displayName" to safeName,
+                        "bio" to safeBio,
+                        "city" to safeCity,
+                        "interests" to safeInterests,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                if (publicSnap.exists()) {
+                    tx.update(
+                        publicRef,
+                        mapOf(
+                            "displayName" to safeName,
+                            "bio" to safeBio,
+                            "areaLabel" to safeCity,
+                            "interests" to safeInterests,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                Unit
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, userPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateDiscoverable(uid: String, discoverable: Boolean): Result<Unit> {
+        val path = "publicProfiles/$uid"
+        return try {
+            val activeUid = requireUserId()
+            check(activeUid == uid) { "Signed-in user changed." }
+            val publicRef = db.collection("publicProfiles").document(uid)
+            publicRef.update(
+                mapOf(
+                    "discoverable" to discoverable,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
         }
     }
@@ -338,7 +449,8 @@ class UserRepository(
         coarseLat: Double,
         coarseLng: Double,
         mood: String,
-        note: String
+        note: String,
+        duration: AvailabilityDuration = AvailabilityDuration.HOUR_1
     ): Result<Unit> {
         var path = "userAvailability/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
@@ -363,6 +475,14 @@ class UserRepository(
                 "note" to note.take(160),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (optedIn) {
+                val safeMinutes = duration.minutes.coerceIn(15L, AvailabilityDuration.MAX_DURATION_MINUTES)
+                // Subtract 5s safety margin to avoid failing strict server <= request.time + 240m check on slight clock skew
+                val marginMillis = if (safeMinutes == AvailabilityDuration.MAX_DURATION_MINUTES) 30_000L else 0L
+                val expiresMillis = System.currentTimeMillis() + (safeMinutes * 60_000L) - marginMillis
+                rawMap["durationMinutes"] = safeMinutes
+                rawMap["expiresAt"] = Timestamp(Date(expiresMillis))
+            }
             @Suppress("UNCHECKED_CAST")
             val payload = rawMap.filterValues { it != null } as Map<String, Any>
             docRef.set(payload).await()
@@ -371,6 +491,64 @@ class UserRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- Owner-scoped safety block list (users/{uid}/blockedUsers/{blockedUid}) ---
+
+    fun observeBlockedUsers(userId: String): Flow<List<BlockedUser>> =
+        db.collection("users").document(userId)
+            .collection("blockedUsers")
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObjects(BlockedUser::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+
+    suspend fun blockUser(
+        targetUid: String,
+        displayName: String? = null,
+        reason: String? = null
+    ): Result<Unit> {
+        var path = "users/unknown/blockedUsers/$targetUid"
+        return try {
+            val uid = requireUserId()
+            require(targetUid.isNotBlank() && targetUid != uid) { "Cannot block this user." }
+            val ref = db.collection("users").document(uid)
+                .collection("blockedUsers").document(targetUid)
+            path = ref.path
+            val rawMap = mutableMapOf<String, Any?>(
+                "blockerId" to uid,
+                "blockedUserId" to targetUid,
+                "blockedDisplayName" to displayName?.trim()?.takeIf { it.isNotEmpty() }?.take(80),
+                "reason" to reason?.trim()?.takeIf { it.isNotEmpty() }?.take(300),
+                "createdAt" to FieldValue.serverTimestamp()
+            )
+            @Suppress("UNCHECKED_CAST")
+            ref.set(rawMap.filterValues { it != null } as Map<String, Any>).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun unblockUser(targetUid: String): Result<Unit> {
+        var path = "users/unknown/blockedUsers/$targetUid"
+        return try {
+            val uid = requireUserId()
+            require(targetUid.isNotBlank()) { "Invalid user ID." }
+            val ref = db.collection("users").document(uid)
+                .collection("blockedUsers").document(targetUid)
+            path = ref.path
+            ref.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
             Result.failure(e)
         }
     }

@@ -2,15 +2,15 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// AirMate Brand Core Palette — Deep Navy + Luminous Teal + Warm Coral
-val SaathTeal = Color(0xFF00B4A2)
+// AirMate Brand Core Palette — Deep Obsidian Navy + Luminous Teal + Warm Coral
+val SaathTeal = Color(0xFF00C4B0)
 val SaathTealDark = Color(0xFF008F81)
 val SaathTealLight = Color(0xFF5EEAD4)
 val SaathTealSoft = Color(0xFFE0F7F4)
 
-val SaathNavy = Color(0xFF0D1B2A)
-val SaathNavyElevated = Color(0xFF15263A)
-val SaathNavySurface = Color(0xFF1B3047)
+val SaathNavy = Color(0xFF09131F)
+val SaathNavyElevated = Color(0xFF102030)
+val SaathNavySurface = Color(0xFF162A3E)
 val SaathNavyMuted = Color(0xFF334E68)
 
 val SaathCoral = Color(0xFFFF6B57)
@@ -25,16 +25,16 @@ val LightBackground = Color(0xFFF5F7FA)
 val LightSurface = Color(0xFFFFFFFF)
 val LightSurfaceVariant = Color(0xFFEBF1F5)
 val LightOutline = Color(0xFFD0DCE5)
-val LightOnSurface = Color(0xFF0D1B2A)
+val LightOnSurface = Color(0xFF09131F)
 val LightOnSurfaceVariant = Color(0xFF4A6075)
 
-// Dark Theme Surfaces
-val DarkBackground = Color(0xFF08121D)
-val DarkSurface = Color(0xFF0F1D2C)
-val DarkSurfaceVariant = Color(0xFF172A3E)
-val DarkOutline = Color(0xFF28415C)
-val DarkOnSurface = Color(0xFFF0F5F9)
-val DarkOnSurfaceVariant = Color(0xFF9EB4C8)
+// Dark Theme Surfaces (obsidian-navy social aesthetic)
+val DarkBackground = Color(0xFF060E17)
+val DarkSurface = Color(0xFF0D1926)
+val DarkSurfaceVariant = Color(0xFF142538)
+val DarkOutline = Color(0xFF233B54)
+val DarkOnSurface = Color(0xFFF2F6FA)
+val DarkOnSurfaceVariant = Color(0xFF98AEC4)
 
 // Map Canvas Theme Tokens
 val MapLightBase = Color(0xFFEAF0F4)

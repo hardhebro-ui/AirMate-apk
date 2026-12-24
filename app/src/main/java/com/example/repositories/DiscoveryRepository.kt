@@ -6,6 +6,7 @@ import com.example.common.EncodedImage
 import com.example.common.OperationType
 import com.example.common.handleFirestoreError
 import com.example.common.sanitizePublicPhotoUrl
+import com.example.domain.MeetupLifecycle
 import com.example.location.LocationHelper
 import com.example.models.CompanyActivity
 import com.example.models.EventAttendee
@@ -233,26 +234,40 @@ class DiscoveryRepository(
             val uid = requireUserId()
             require(event.id.isNotBlank() && !event.sampleData) { "Cannot RSVP to a sample preview event." }
             require(event.hostId != uid) { "You are the host of this event." }
-            require(event.status == "ACTIVE") { "This event is no longer accepting RSVPs." }
 
-            val attendeeRef = db.collection("events").document(event.id).collection("attendees").document(uid)
+            val eventRef = db.collection("events").document(event.id)
+            val attendeeRef = eventRef.collection("attendees").document(uid)
             path = attendeeRef.path
-            val desiredStatus = if (event.requiresApproval) "REQUESTED" else "APPROVED"
             val safePhoto = sanitizePublicPhotoUrl(photoUrl)
 
             val resultingStatus = db.runTransaction { tx ->
-                val existing = tx.get(attendeeRef)
-                if (existing.exists()) {
-                    val currentStatus = existing.getString("status") ?: "APPROVED"
-                    throw IllegalStateException(
-                        when (currentStatus) {
-                            "APPROVED" -> "You have already joined this event."
-                            "REQUESTED" -> "Your join request is already pending host approval."
-                            "DECLINED" -> "Your request for this event was declined by the host."
-                            else -> "You already have an RSVP record for this event."
-                        }
-                    )
+                val eventSnap = tx.get(eventRef)
+                if (!eventSnap.exists()) {
+                    throw IllegalStateException("This event no longer exists.")
                 }
+                val existingAtt = tx.get(attendeeRef)
+                val liveHostId = eventSnap.getString("hostId") ?: event.hostId
+                val liveStatus = eventSnap.getString("status") ?: "ACTIVE"
+                val liveCount = eventSnap.getLong("attendeeCount") ?: 0L
+                val liveMax = eventSnap.getLong("maxAttendees") ?: 1L
+                val liveEndMillis = eventSnap.getLong("endTimeMillis")
+                val requiresApproval = eventSnap.getBoolean("requiresApproval") ?: false
+
+                val decision = MeetupLifecycle.canJoinEvent(
+                    userId = uid,
+                    hostId = liveHostId,
+                    eventStatus = liveStatus,
+                    attendeeCount = liveCount,
+                    maxAttendees = liveMax,
+                    endTimeMillis = liveEndMillis,
+                    existingAttendeeStatus = if (existingAtt.exists()) existingAtt.getString("status") ?: "APPROVED" else null,
+                    nowMillis = System.currentTimeMillis()
+                )
+                if (!decision.allowed) {
+                    throw IllegalStateException(decision.reason ?: "Cannot join this event.")
+                }
+
+                val desiredStatus = if (requiresApproval) "REQUESTED" else "APPROVED"
                 val payload = mutableMapOf<String, Any?>(
                     "eventId" to event.id,
                     "userId" to uid,
@@ -264,6 +279,15 @@ class DiscoveryRepository(
                 )
                 @Suppress("UNCHECKED_CAST")
                 tx.set(attendeeRef, payload.filterValues { it != null } as Map<String, Any>)
+                if (desiredStatus == "APPROVED") {
+                    tx.update(
+                        eventRef,
+                        mapOf(
+                            "attendeeCount" to liveCount + 1L,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
                 desiredStatus
             }.await()
 
@@ -281,9 +305,29 @@ class DiscoveryRepository(
         return try {
             val uid = requireUserId()
             require(eventId.isNotBlank()) { "Invalid event ID." }
-            val attendeeRef = db.collection("events").document(eventId).collection("attendees").document(uid)
+            val eventRef = db.collection("events").document(eventId)
+            val attendeeRef = eventRef.collection("attendees").document(uid)
             path = attendeeRef.path
-            attendeeRef.delete().await()
+
+            db.runTransaction { tx ->
+                val eventSnap = tx.get(eventRef)
+                val attSnap = tx.get(attendeeRef)
+                if (!attSnap.exists()) return@runTransaction
+                val wasApproved = attSnap.getString("status") == "APPROVED"
+                tx.delete(attendeeRef)
+                if (wasApproved && eventSnap.exists()) {
+                    val liveCount = eventSnap.getLong("attendeeCount") ?: 0L
+                    if (liveCount > 0L) {
+                        tx.update(
+                            eventRef,
+                            mapOf(
+                                "attendeeCount" to liveCount - 1L,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                }
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -315,6 +359,22 @@ class DiscoveryRepository(
                 if (!attSnap.exists()) {
                     throw IllegalStateException("Attendee record no longer exists.")
                 }
+                val oldStatus = attSnap.getString("status") ?: "REQUESTED"
+                val liveStatus = eventSnap.getString("status") ?: "ACTIVE"
+                val liveCount = eventSnap.getLong("attendeeCount") ?: 0L
+                val liveMax = eventSnap.getLong("maxAttendees") ?: 1L
+
+                if (oldStatus == newStatus) return@runTransaction
+
+                if (approve) {
+                    if (liveStatus != "ACTIVE") {
+                        throw IllegalStateException("Cannot approve attendees for an inactive event.")
+                    }
+                    if (oldStatus != "APPROVED" && liveCount >= liveMax) {
+                        throw IllegalStateException("This event is already at full capacity.")
+                    }
+                }
+
                 tx.update(
                     attendeeRef,
                     mapOf(
@@ -322,6 +382,22 @@ class DiscoveryRepository(
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
+
+                val delta = when {
+                    oldStatus != "APPROVED" && newStatus == "APPROVED" -> 1L
+                    oldStatus == "APPROVED" && newStatus != "APPROVED" -> -1L
+                    else -> 0L
+                }
+                if (delta != 0L) {
+                    val nextCount = (liveCount + delta).coerceIn(0L, liveMax)
+                    tx.update(
+                        eventRef,
+                        mapOf(
+                            "attendeeCount" to nextCount,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
             }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -513,6 +589,38 @@ class DiscoveryRepository(
                     eventRef,
                     mapOf(
                         "status" to "CANCELLED",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun completeEvent(eventId: String): Result<Unit> {
+        val path = "events/$eventId"
+        return try {
+            val uid = requireUserId()
+            require(eventId.isNotBlank()) { "Invalid event ID." }
+            val eventRef = db.collection("events").document(eventId)
+            db.runTransaction { tx ->
+                val snap = tx.get(eventRef)
+                if (!snap.exists() || snap.getString("hostId") != uid) {
+                    throw IllegalStateException("Only the event host can mark this event completed.")
+                }
+                val currentStatus = snap.getString("status") ?: "ACTIVE"
+                if (currentStatus != "ACTIVE") {
+                    throw IllegalStateException("Only active events can be marked completed.")
+                }
+                tx.update(
+                    eventRef,
+                    mapOf(
+                        "status" to "COMPLETED",
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
@@ -724,7 +832,9 @@ class DiscoveryRepository(
         neededCount: Long,
         timeLabel: String,
         creatorName: String,
-        creatorPhotoUrl: String?
+        creatorPhotoUrl: String?,
+        scheduledTimeMillis: Long? = null,
+        expiresAtMillis: Long? = null
     ): Result<String> {
         var path = "activities"
         return try {
@@ -744,6 +854,7 @@ class DiscoveryRepository(
                     "COFFEE", "DINNER", "PARTY", "FOOD", "SPORTS", "GAMING", "MOVIES", "TRAVEL", "WALKING"
                 )
             ) normalizedCategory else "COFFEE"
+            val effectiveExpiryMillis = expiresAtMillis ?: (System.currentTimeMillis() + 6L * 60L * 60L * 1000L)
             val rawMap = mutableMapOf<String, Any?>(
                 "creatorId" to uid,
                 "creatorName" to creatorName.ifBlank { "AirMate Member" }.take(80),
@@ -757,7 +868,10 @@ class DiscoveryRepository(
                 "coarseLng" to safeLng,
                 "status" to "OPEN",
                 "neededCount" to neededCount.coerceIn(1L, 50L),
+                "acceptedCount" to 0L,
                 "timeLabel" to timeLabel.trim().ifBlank { "Today" }.take(80),
+                "scheduledTimeMillis" to scheduledTimeMillis,
+                "expiresAt" to Timestamp(Date(effectiveExpiryMillis)),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -768,6 +882,37 @@ class DiscoveryRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun cancelActivity(activityId: String): Result<Unit> {
+        val path = "activities/$activityId"
+        return try {
+            val uid = requireUserId()
+            require(activityId.isNotBlank()) { "Invalid activity ID." }
+            val ref = db.collection("activities").document(activityId)
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists() || snap.getString("creatorId") != uid) {
+                    throw IllegalStateException("Only the creator can close this activity.")
+                }
+                if (snap.getString("status") == "CLOSED") {
+                    return@runTransaction
+                }
+                tx.update(
+                    ref,
+                    mapOf(
+                        "status" to "CLOSED",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
         }
     }

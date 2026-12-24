@@ -341,15 +341,44 @@ jobs:
 
           sha256sum "AirMate-v${APP_VERSION}.apk" > SHA256SUMS.txt
 
-          cat > update-metadata.json <<EOF
-          {
-            "appName": "AirMate",
-            "packageName": "com.aistudio.project.life",
-            "version": "${APP_VERSION}",
-            "versionCode": "${APP_VERSION_CODE}",
-            "apk": "AirMate-v${APP_VERSION}.apk"
+          APK_FILENAME="AirMate-v${APP_VERSION}.apk"
+          APK_SHA256=$(awk '{print $1}' SHA256SUMS.txt | head -n 1)
+          APK_SIZE_BYTES=$(wc -c < "$APK_FILENAME" | tr -d '[:space:]')
+          RELEASE_TAG="${{ steps.version.outputs.tag }}"
+          IS_PRERELEASE="${{ steps.version.outputs.is_prerelease }}"
+
+          APP_VERSION="$APP_VERSION" \
+          APP_VERSION_CODE="$APP_VERSION_CODE" \
+          APK_FILENAME="$APK_FILENAME" \
+          APK_SHA256="$APK_SHA256" \
+          APK_SIZE_BYTES="$APK_SIZE_BYTES" \
+          RELEASE_TAG="$RELEASE_TAG" \
+          IS_PRERELEASE="$IS_PRERELEASE" \
+          REPO_SLUG="${{ github.repository }}" \
+          python3 - <<'PY'
+          import json
+          import os
+
+          tag = os.environ["RELEASE_TAG"]
+          apk = os.environ["APK_FILENAME"]
+          repo = os.environ["REPO_SLUG"]
+          metadata = {
+              "appName": "AirMate",
+              "packageName": "com.aistudio.project.life",
+              "version": os.environ["APP_VERSION"],
+              "versionCode": os.environ["APP_VERSION_CODE"],
+              "apk": apk,
+              "tag": tag,
+              "sha256": os.environ["APK_SHA256"],
+              "apkSize": int(os.environ["APK_SIZE_BYTES"]),
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "apkDownloadUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk}",
+              "prerelease": os.environ["IS_PRERELEASE"].lower() == "true",
           }
-          EOF
+          with open("update-metadata.json", "w", encoding="utf-8") as f:
+              json.dump(metadata, f, indent=2)
+              f.write("\n")
+          PY
 
           echo "APK verification successful."
 

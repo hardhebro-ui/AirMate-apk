@@ -66,6 +66,13 @@ data class MeetingRequest(
     val message: String = "",
     val requesterName: String? = null,
     val hostName: String? = null,
+    val areaLabel: String? = null,
+    val requesterConfirmedCompleted: Boolean = false,
+    val hostConfirmedCompleted: Boolean = false,
+    val requesterConfirmedAt: Timestamp? = null,
+    val hostConfirmedAt: Timestamp? = null,
+    val completedAt: Timestamp? = null,
+    val expiresAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     val sampleData: Boolean = false,
@@ -79,12 +86,27 @@ data class Friendship(
     val requesterId: String = "",
     val recipientId: String = "",
     val participantUids: List<String> = emptyList(),
-    val status: String = "PENDING",
+    val status: String = "VERIFIED",
+    val sourceMeetingId: String? = null,
+    val requesterName: String? = null,
+    val recipientName: String? = null,
+    val verifiedAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     val sampleData: Boolean = false,
     val sampleDisplayName: String = "",
     val sampleUsername: String = ""
+)
+
+@Keep
+@IgnoreExtraProperties
+data class BlockedUser(
+    @DocumentId val id: String = "",
+    val blockerId: String = "",
+    val blockedUserId: String = "",
+    val blockedDisplayName: String? = null,
+    val reason: String? = null,
+    @ServerTimestamp val createdAt: Timestamp? = null
 )
 
 @Keep

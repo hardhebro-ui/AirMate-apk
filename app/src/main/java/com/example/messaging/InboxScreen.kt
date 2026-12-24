@@ -1,10 +1,13 @@
 package com.example.messaging
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PersonAddAlt
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +45,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,7 +58,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.common.EmptyStateCard
 import com.example.common.SaathAvatar
-import com.example.common.SampleDataBadge
+import com.example.domain.MeetingStatus
+import com.example.domain.MeetupLifecycle
+import com.example.models.MeetingRequest
 import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SaathTealDark
@@ -66,6 +75,7 @@ fun InboxScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val extended = LocalSaathColors.current
+    var pendingCancelMeeting by remember { mutableStateOf<MeetingRequest?>(null) }
 
     LaunchedEffect(state.statusMessage) {
         state.statusMessage?.let {
@@ -89,9 +99,8 @@ fun InboxScreen(
         ) {
             Column {
                 Text("Inbox", style = MaterialTheme.typography.headlineLarge, color = MaterialTheme.colorScheme.onBackground)
-                Text("Chats, meetups, friends & alerts", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Chats, meetups, verified friends & alerts", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (state.activeSectionIsSample) SampleDataBadge("SAMPLE DATA")
         }
 
         PrimaryTabRow(
@@ -130,7 +139,8 @@ fun InboxScreen(
                             Surface(
                                 shape = MaterialTheme.shapes.large,
                                 color = MaterialTheme.colorScheme.surface,
-                                tonalElevation = 1.dp
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                tonalElevation = 0.dp
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -143,29 +153,9 @@ fun InboxScreen(
                                     )
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(conv.title, style = MaterialTheme.typography.titleSmall, maxLines = 1)
-                                            if (conv.sampleData) SampleDataBadge("DEMO")
-                                        }
+                                        Text(conv.title, style = MaterialTheme.typography.titleSmall, maxLines = 1)
                                         Spacer(modifier = Modifier.height(3.dp))
                                         Text(conv.lastMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                                    }
-                                    Column(horizontalAlignment = Alignment.End) {
-                                        if (conv.sampleTimeLabel.isNotBlank()) {
-                                            Text(conv.sampleTimeLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                        if (conv.sampleUnreadCount > 0) {
-                                            Spacer(modifier = Modifier.height(4.dp))
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(20.dp)
-                                                    .clip(CircleShape)
-                                                    .background(MaterialTheme.colorScheme.primary),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(conv.sampleUnreadCount.toString(), style = MaterialTheme.typography.labelSmall, color = Color.White)
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -210,7 +200,8 @@ fun InboxScreen(
                             Surface(
                                 shape = MaterialTheme.shapes.large,
                                 color = MaterialTheme.colorScheme.surface,
-                                tonalElevation = 1.dp,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                tonalElevation = 0.dp,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("event_invitation_card_${inv.eventId}")
@@ -298,126 +289,67 @@ fun InboxScreen(
                             }
                         }
                     }
-                    if (state.meetingRequests.isEmpty() && state.eventInvitations.isEmpty()) {
+
+                    val activeMeetings = state.activeMeetings
+                    val pastMeetings = state.pastMeetings
+
+                    if (activeMeetings.isEmpty() && pastMeetings.isEmpty() && state.eventInvitations.isEmpty()) {
                         item {
                             EmptyStateCard(
                                 icon = Icons.Rounded.EventAvailable,
                                 title = "No meetup requests",
-                                description = "Requests to join your Find Company plans and private event invitations will show up here.",
-                                actionLabel = "Browse Activities",
+                                description = "Send a meetup request on the map or post a Find Company activity to get started.",
+                                actionLabel = "Browse Map",
                                 onActionClick = onExploreClick
                             )
                         }
-                    } else if (state.meetingRequests.isNotEmpty()) {
-                        if (state.eventInvitations.isNotEmpty()) {
-                            item(key = "header_meetup_requests") {
+                    } else {
+                        if (activeMeetings.isNotEmpty()) {
+                            item(key = "header_active_meetings") {
                                 Text(
-                                    text = "Meetup Requests",
+                                    text = "Active Meetups (${activeMeetings.size})",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onBackground,
                                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                                 )
                             }
+                            items(activeMeetings, key = { it.id }) { req ->
+                                MeetupRequestCard(
+                                    req = req,
+                                    currentUserId = state.currentUserId,
+                                    nowMillis = state.nowMillis,
+                                    isBusy = state.busyMeetingId == req.id,
+                                    onAccept = { viewModel.respondToMeeting(req, accept = true) },
+                                    onDecline = { viewModel.respondToMeeting(req, accept = false) },
+                                    onStart = { viewModel.startMeeting(req) },
+                                    onConfirmComplete = { viewModel.confirmMeetingCompletion(req) },
+                                    onMarkExpired = { viewModel.expireMeeting(req) },
+                                    onCancelClick = { pendingCancelMeeting = req }
+                                )
+                            }
                         }
-                        items(state.meetingRequests, key = { it.id }) { req ->
-                            val isIncoming = !req.sampleData && req.hostId == state.currentUserId
-                            val isOutgoing = !req.sampleData && req.requesterId == state.currentUserId
-                            val isBusy = state.busyMeetingId == req.id
-                            val counterpartLabel = when {
-                                req.sampleData && req.sampleCounterpartName.isNotBlank() ->
-                                    "Preview from ${req.sampleCounterpartName}"
-                                isIncoming -> "Incoming from ${req.requesterName?.takeIf { it.isNotBlank() } ?: "AirMate member"}"
-                                isOutgoing -> "Outgoing to ${req.hostName?.takeIf { it.isNotBlank() } ?: "Host"}"
-                                else -> ""
+                        if (pastMeetings.isNotEmpty()) {
+                            item(key = "header_past_meetings") {
+                                Text(
+                                    text = "Past Meetups (${pastMeetings.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 4.dp, end = 4.dp, top = 6.dp)
+                                )
                             }
-                            val statusColor = when (req.status) {
-                                "ACCEPTED" -> extended.availableGreen
-                                "DECLINED", "CANCELLED" -> MaterialTheme.colorScheme.onSurfaceVariant
-                                else -> SaathCoral
-                            }
-                            Surface(
-                                shape = MaterialTheme.shapes.large,
-                                color = MaterialTheme.colorScheme.surface,
-                                tonalElevation = 1.dp
-                            ) {
-                                Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text(req.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                        if (req.sampleData) {
-                                            SampleDataBadge("DEMO")
-                                        } else {
-                                            Surface(
-                                                shape = RoundedCornerShape(999.dp),
-                                                color = MaterialTheme.colorScheme.secondaryContainer
-                                            ) {
-                                                Text(
-                                                    text = if (isIncoming) "INCOMING" else "OUTGOING",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (counterpartLabel.isNotBlank()) {
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(
-                                            text = counterpartLabel,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(req.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Spacer(modifier = Modifier.height(10.dp))
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Surface(shape = RoundedCornerShape(999.dp), color = statusColor.copy(alpha = 0.14f)) {
-                                            Text(
-                                                text = "Status: ${req.status}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = statusColor,
-                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                            )
-                                        }
-                                        if (!req.sampleData) {
-                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                if (isIncoming && req.status == "PENDING") {
-                                                    OutlinedButton(
-                                                        enabled = !isBusy,
-                                                        onClick = { viewModel.respondToMeeting(req, accept = false) },
-                                                        modifier = Modifier.testTag("meeting_decline_${req.id}")
-                                                    ) {
-                                                        Text("Decline")
-                                                    }
-                                                    Button(
-                                                        enabled = !isBusy,
-                                                        onClick = { viewModel.respondToMeeting(req, accept = true) },
-                                                        modifier = Modifier.testTag("meeting_accept_${req.id}")
-                                                    ) {
-                                                        Text("Accept")
-                                                    }
-                                                } else if (isOutgoing && req.status in setOf("PENDING", "ACCEPTED")) {
-                                                    OutlinedButton(
-                                                        enabled = !isBusy,
-                                                        onClick = { viewModel.cancelMeeting(req) },
-                                                        modifier = Modifier.testTag("meeting_cancel_${req.id}")
-                                                    ) {
-                                                        Text("Cancel")
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                            items(pastMeetings, key = { it.id }) { req ->
+                                MeetupRequestCard(
+                                    req = req,
+                                    currentUserId = state.currentUserId,
+                                    nowMillis = state.nowMillis,
+                                    isBusy = false,
+                                    onAccept = {},
+                                    onDecline = {},
+                                    onStart = {},
+                                    onConfirmComplete = {},
+                                    onMarkExpired = {},
+                                    onCancelClick = {}
+                                )
                             }
                         }
                     }
@@ -442,48 +374,65 @@ fun InboxScreen(
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Text(
-                                    text = "Verified friendships require a backend-confirmed meetup. Sending new friend requests is disabled until server verification is deployed.",
+                                    text = "Verified friendships are unlocked only when both participants independently confirm a completed meetup.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
                     }
-                    if (state.friendRequests.isEmpty()) {
+                    val verified = state.verifiedFriendships
+                    if (verified.isEmpty()) {
                         item {
                             EmptyStateCard(
                                 icon = Icons.Rounded.PersonAddAlt,
                                 title = "No verified friendships yet",
-                                description = "Meet people at local events first — AirMate unlocks friendships only after verified meetings."
+                                description = "Start a meetup from the Meetups tab and both confirm completion after meeting to unlock a verified friendship."
                             )
                         }
                     } else {
-                        items(state.friendRequests, key = { it.id }) { fr ->
+                        items(verified, key = { it.id }) { fr ->
+                            val counterpartName = if (fr.requesterId == state.currentUserId) {
+                                fr.recipientName?.takeIf { it.isNotBlank() } ?: "Verified AirMate"
+                            } else {
+                                fr.requesterName?.takeIf { it.isNotBlank() } ?: "Verified AirMate"
+                            }
                             Surface(
                                 shape = MaterialTheme.shapes.large,
                                 color = MaterialTheme.colorScheme.surface,
-                                tonalElevation = 1.dp
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                tonalElevation = 0.dp,
+                                modifier = Modifier.fillMaxWidth().testTag("verified_friend_card_${fr.id}")
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(14.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     SaathAvatar(
-                                        initials = fr.sampleDisplayName.ifBlank { "FR" }.take(2),
+                                        initials = counterpartName.take(2),
                                         size = 46.dp,
-                                        accentColor = SaathCoral
+                                        accentColor = extended.availableGreen
                                     )
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(fr.sampleDisplayName.ifBlank { "Pending request" }, style = MaterialTheme.typography.titleSmall)
-                                            if (fr.sampleData) SampleDataBadge("DEMO")
-                                        }
-                                        if (fr.sampleUsername.isNotBlank()) {
-                                            Text("@${fr.sampleUsername}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
+                                        Text(counterpartName, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            text = "Confirmed via mutual meetup completion",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
-                                    Text(fr.status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = extended.availableGreen.copy(alpha = 0.14f)
+                                    ) {
+                                        Text(
+                                            text = "VERIFIED",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = extended.availableGreen,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -508,7 +457,12 @@ fun InboxScreen(
                                 shape = MaterialTheme.shapes.large,
                                 color = if (!notif.read) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                                 else MaterialTheme.colorScheme.surface,
-                                tonalElevation = 1.dp
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (!notif.read) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                    else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                tonalElevation = 0.dp
                             ) {
                                 Row(
                                     modifier = Modifier.padding(14.dp),
@@ -525,10 +479,7 @@ fun InboxScreen(
                                     }
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(notif.title, style = MaterialTheme.typography.titleSmall, fontWeight = if (!notif.read) FontWeight.Bold else FontWeight.Medium)
-                                            if (notif.sampleData) SampleDataBadge("DEMO")
-                                        }
+                                        Text(notif.title, style = MaterialTheme.typography.titleSmall, fontWeight = if (!notif.read) FontWeight.Bold else FontWeight.Medium)
                                         Spacer(modifier = Modifier.height(3.dp))
                                         Text(notif.body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
@@ -544,6 +495,204 @@ fun InboxScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingCancelMeeting?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingCancelMeeting = null },
+            title = { Text("Cancel this meetup?") },
+            text = { Text("This marks \"${target.title}\" as CANCELLED for both participants.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingCancelMeeting = null
+                        viewModel.cancelMeeting(target)
+                    },
+                    modifier = Modifier.testTag("confirm_cancel_meeting_button")
+                ) {
+                    Text("Cancel Meetup", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingCancelMeeting = null }) { Text("Keep Active") }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MeetupRequestCard(
+    req: MeetingRequest,
+    currentUserId: String,
+    nowMillis: Long,
+    isBusy: Boolean,
+    onAccept: () -> Unit,
+    onDecline: () -> Unit,
+    onStart: () -> Unit,
+    onConfirmComplete: () -> Unit,
+    onMarkExpired: () -> Unit,
+    onCancelClick: () -> Unit
+) {
+    val extended = LocalSaathColors.current
+    val isIncoming = req.hostId == currentUserId
+    val isOutgoing = req.requesterId == currentUserId
+    val status = MeetingStatus.fromRaw(req.status)
+    val expiresMillis = req.expiresAt?.toDate()?.time
+    val isPastExpiry = MeetupLifecycle.isMeetingExpired(status, expiresMillis, nowMillis)
+    val myConfirmed = if (isIncoming) req.hostConfirmedCompleted else req.requesterConfirmedCompleted
+    val otherConfirmed = if (isIncoming) req.requesterConfirmedCompleted else req.hostConfirmedCompleted
+
+    val counterpartLabel = when {
+        isIncoming -> "From ${req.requesterName?.takeIf { it.isNotBlank() } ?: "AirMate member"}"
+        isOutgoing -> "To ${req.hostName?.takeIf { it.isNotBlank() } ?: "Host"}"
+        else -> ""
+    }
+    val statusColor = when (status) {
+        MeetingStatus.ACCEPTED -> extended.availableGreen
+        MeetingStatus.IN_PROGRESS -> MaterialTheme.colorScheme.primary
+        MeetingStatus.COMPLETED -> extended.availableGreen
+        MeetingStatus.DECLINED, MeetingStatus.CANCELLED, MeetingStatus.EXPIRED ->
+            MaterialTheme.colorScheme.onSurfaceVariant
+        MeetingStatus.PENDING -> SaathCoral
+    }
+
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 0.dp,
+        modifier = Modifier.fillMaxWidth().testTag("meeting_card_${req.id}")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(req.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer
+                ) {
+                    Text(
+                        text = if (isIncoming) "INCOMING" else "OUTGOING",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+            if (counterpartLabel.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = if (!req.areaLabel.isNullOrBlank()) "$counterpartLabel • ${req.areaLabel}" else counterpartLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(req.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            if (status == MeetingStatus.IN_PROGRESS) {
+                Spacer(modifier = Modifier.height(8.dp))
+                val hint = when {
+                    myConfirmed && otherConfirmed -> "Both confirmed!"
+                    myConfirmed -> "You confirmed • Waiting for the other participant."
+                    otherConfirmed -> "Other participant confirmed • Confirm to unlock Verified Friendship."
+                    else -> "Confirm after you meet. Both participants must confirm independently."
+                }
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(shape = RoundedCornerShape(999.dp), color = statusColor.copy(alpha = 0.14f)) {
+                    Text(
+                        text = status.displayLabel.uppercase(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                if (isPastExpiry) {
+                    Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.errorContainer) {
+                        Text(
+                            text = "PAST EXPIRY",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            if (status.isActive) {
+                Spacer(modifier = Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (isIncoming && status == MeetingStatus.PENDING && !isPastExpiry) {
+                        OutlinedButton(
+                            enabled = !isBusy,
+                            onClick = onDecline,
+                            modifier = Modifier.testTag("meeting_decline_${req.id}")
+                        ) { Text("Decline") }
+                        Button(
+                            enabled = !isBusy,
+                            onClick = onAccept,
+                            modifier = Modifier.testTag("meeting_accept_${req.id}")
+                        ) { Text("Accept") }
+                    }
+                    if (status == MeetingStatus.ACCEPTED && !isPastExpiry) {
+                        Button(
+                            enabled = !isBusy,
+                            onClick = onStart,
+                            modifier = Modifier.testTag("meeting_start_${req.id}")
+                        ) { Text("Start Meetup") }
+                    }
+                    if (status == MeetingStatus.IN_PROGRESS && !myConfirmed) {
+                        Button(
+                            enabled = !isBusy,
+                            onClick = onConfirmComplete,
+                            modifier = Modifier.testTag("meeting_confirm_complete_${req.id}")
+                        ) { Text("Confirm Completed") }
+                    }
+                    if (isPastExpiry && status in setOf(MeetingStatus.PENDING, MeetingStatus.ACCEPTED)) {
+                        OutlinedButton(
+                            enabled = !isBusy,
+                            onClick = onMarkExpired,
+                            modifier = Modifier.testTag("meeting_expire_${req.id}")
+                        ) { Text("Mark Expired") }
+                    }
+                    val canCancel = (status == MeetingStatus.PENDING && isOutgoing) ||
+                        status in setOf(MeetingStatus.ACCEPTED, MeetingStatus.IN_PROGRESS)
+                    if (canCancel) {
+                        OutlinedButton(
+                            enabled = !isBusy,
+                            onClick = onCancelClick,
+                            modifier = Modifier.testTag("meeting_cancel_${req.id}")
+                        ) { Text("Cancel") }
                     }
                 }
             }
