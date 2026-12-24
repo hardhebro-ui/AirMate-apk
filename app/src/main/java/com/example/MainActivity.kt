@@ -265,7 +265,7 @@ private fun OnboardingLoadingScreen() {
         contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            SaathBrandMark(size = 56.dp)
+            SaathBrandMark(size = 68.dp)
             Spacer(modifier = Modifier.height(16.dp))
             Text(
                 text = "AirMate",
@@ -273,16 +273,22 @@ private fun OnboardingLoadingScreen() {
                 fontWeight = FontWeight.ExtraBold,
                 color = MaterialTheme.colorScheme.onBackground
             )
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Discover. Meet. Connect.",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(22.dp))
             CircularProgressIndicator(
-                modifier = Modifier.size(28.dp),
-                strokeWidth = 3.dp,
+                modifier = Modifier.size(26.dp),
+                strokeWidth = 2.5.dp,
                 color = MaterialTheme.colorScheme.primary
             )
             Spacer(modifier = Modifier.height(12.dp))
             Text(
                 text = "Checking your profile...",
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }

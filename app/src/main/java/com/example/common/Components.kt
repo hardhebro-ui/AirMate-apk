@@ -19,7 +19,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -37,11 +36,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.R
 import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SaathTeal
@@ -52,32 +53,20 @@ fun SaathBrandMark(
     modifier: Modifier = Modifier,
     size: Dp = 32.dp
 ) {
-    Box(
+    val shape = RoundedCornerShape(size * 0.28f)
+    Image(
+        painter = painterResource(id = R.drawable.airmate_brand_mark),
+        contentDescription = "AirMate brand mark",
+        contentScale = ContentScale.Crop,
         modifier = modifier
             .size(size)
-            .clip(RoundedCornerShape(size * 0.32f))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(SaathTealDark, SaathTeal)
-                )
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.Place,
-            contentDescription = "AirMate brand mark",
-            tint = Color.White,
-            modifier = Modifier.size(size * 0.62f)
-        )
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(size * 0.14f)
-                .size(size * 0.22f)
-                .clip(CircleShape)
-                .background(SaathCoral)
-        )
-    }
+            .clip(shape)
+            .border(
+                width = 0.75.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+                shape = shape
+            )
+    )
 }
 
 @Composable
