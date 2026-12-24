@@ -32,11 +32,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.activity.ComponentActivity
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,6 +52,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.lifecycleScope
 import com.example.R
 import com.example.common.ErrorBanner
 import com.example.common.SaathBrandMark
@@ -63,6 +66,10 @@ fun AuthScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val signInScope = remember(context, scope) {
+        (context.findActivity() as? ComponentActivity)?.lifecycleScope ?: scope
+    }
+    val currentOnAuthSuccess by rememberUpdatedState(onAuthSuccess)
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
     var isLoading by remember { mutableStateOf(false) }
@@ -177,16 +184,16 @@ fun AuthScreen(
                             credentialManager = credentialManager,
                             onAuthSuccess = {
                                 isLoading = false
-                                onAuthSuccess()
+                                currentOnAuthSuccess()
                             },
                             onAuthError = { msg ->
                                 isLoading = false
                                 errorMessage = msg
                             },
-                            scope = scope,
+                            scope = signInScope,
                             onAuthCancelled = {
                                 isLoading = false
-                                errorMessage = "Google Sign-In was cancelled before finishing. If this happened right after selecting an account, check your connection or app signing configuration."
+                                errorMessage = "Google Sign-In did not finish before returning to the app. Tap Continue with Google to try again."
                             }
                         )
                     },
