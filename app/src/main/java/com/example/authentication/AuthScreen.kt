@@ -24,11 +24,13 @@ import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Celebration
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -75,6 +77,29 @@ fun AuthScreen(
     var isLoading by remember { mutableStateOf(false) }
     var isAutoChecking by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    fun launchGoogleSignIn(useGoogleIdFlow: Boolean) {
+        errorMessage = null
+        isLoading = true
+        onGoogleSignInClicked(
+            context = context,
+            credentialManager = credentialManager,
+            onAuthSuccess = {
+                isLoading = false
+                currentOnAuthSuccess()
+            },
+            onAuthError = { msg ->
+                isLoading = false
+                errorMessage = msg
+            },
+            scope = signInScope,
+            onAuthCancelled = { detail ->
+                isLoading = false
+                errorMessage = detail
+            },
+            useGoogleIdFlow = useGoogleIdFlow
+        )
+    }
 
     LaunchedEffect(Unit) {
         attemptAutoSignIn(
@@ -168,35 +193,17 @@ fun AuthScreen(
                 Spacer(modifier = Modifier.height(32.dp))
 
                 errorMessage?.let { msg ->
-                    ErrorBanner(
-                        message = msg,
-                        onDismiss = { errorMessage = null },
-                        modifier = Modifier.padding(bottom = 14.dp)
-                    )
+                    SelectionContainer {
+                        ErrorBanner(
+                            message = msg,
+                            onDismiss = { errorMessage = null },
+                            modifier = Modifier.padding(bottom = 14.dp)
+                        )
+                    }
                 }
 
                 Button(
-                    onClick = {
-                        errorMessage = null
-                        isLoading = true
-                        onGoogleSignInClicked(
-                            context = context,
-                            credentialManager = credentialManager,
-                            onAuthSuccess = {
-                                isLoading = false
-                                currentOnAuthSuccess()
-                            },
-                            onAuthError = { msg ->
-                                isLoading = false
-                                errorMessage = msg
-                            },
-                            scope = signInScope,
-                            onAuthCancelled = {
-                                isLoading = false
-                                errorMessage = "Google Sign-In did not finish before returning to the app. Tap Continue with Google to try again."
-                            }
-                        )
-                    },
+                    onClick = { launchGoogleSignIn(useGoogleIdFlow = false) },
                     enabled = !isLoading && !isAutoChecking,
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -230,6 +237,24 @@ fun AuthScreen(
                             text = "Continue with Google",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                if (errorMessage != null && !isLoading && !isAutoChecking) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = { launchGoogleSignIn(useGoogleIdFlow = true) },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("google_sign_in_alt_button")
+                    ) {
+                        Text(
+                            text = "Try Alternative Google Sign-In",
+                            style = MaterialTheme.typography.labelLarge
                         )
                     }
                 }

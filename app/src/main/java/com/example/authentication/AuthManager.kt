@@ -43,7 +43,7 @@ private fun sanitizeAuthMessage(raw: String?): String {
         .take(200)
 }
 
-private fun getSigningCertSha1(context: Context): String {
+private fun getSigningCertDigest(context: Context, algorithm: String): String {
     return try {
         val pm = context.packageManager
         val pkgName = context.packageName
@@ -62,12 +62,16 @@ private fun getSigningCertSha1(context: Context): String {
             @Suppress("DEPRECATION")
             info.signatures?.firstOrNull()?.toByteArray()
         } ?: return "unavailable"
-        val digest = MessageDigest.getInstance("SHA-1").digest(certBytes)
+        val digest = MessageDigest.getInstance(algorithm).digest(certBytes)
         digest.joinToString(":") { "%02X".format(it) }
     } catch (_: Exception) {
         "unavailable"
     }
 }
+
+private fun getSigningCertSha1(context: Context): String = getSigningCertDigest(context, "SHA-1")
+
+private fun getSigningCertSha256(context: Context): String = getSigningCertDigest(context, "SHA-256")
 
 private fun isLikelyAccountReauthFailure(e: GetCredentialCancellationException): Boolean {
     val msg = e.message?.lowercase().orEmpty()
@@ -93,6 +97,8 @@ private fun isLikelyConfigOrSystemCancel(e: GetCredentialCancellationException):
 
 private fun friendlyReauthErrorMessage(
     primaryError: GetCredentialCancellationException,
+    packageName: String,
+    certSha1: String,
     fallbackDetail: String? = null
 ): String {
     val primaryMsg = sanitizeAuthMessage(primaryError.message)
@@ -101,10 +107,24 @@ private fun friendlyReauthErrorMessage(
     } else {
         "$primaryMsg / fallback: $fallbackDetail (${primaryError.type})"
     }
-    return "Google Play Services aborted sign-in (not an intentional cancel). " +
-        "For a new Google account, check that the OAuth consent screen is Published " +
-        "(or add this account as a Test user), verify this APK's SHA-1/SHA-256 is registered " +
-        "in Firebase, and ensure the Google account is verified on this device. [$suffix]"
+    return "Google Play Services aborted sign-in (not an intentional cancel).\n" +
+        "Reason: $suffix\n" +
+        "Package: $packageName\n" +
+        "APK SHA-1: $certSha1\n" +
+        "Verify this SHA-1 is added in Firebase (project-life-1066c) and that the OAuth consent screen is In production (or lists this account as a Test user)."
+}
+
+private fun friendlyCancellationDiagnosticMessage(
+    error: GetCredentialCancellationException,
+    packageName: String,
+    certSha1: String
+): String {
+    val safeMsg = sanitizeAuthMessage(error.message)
+    return "Google Sign-In did not finish before returning to the app.\n" +
+        "Reason: $safeMsg (${error.type})\n" +
+        "Package: $packageName\n" +
+        "APK SHA-1: $certSha1\n" +
+        "If you selected an account and were returned immediately, confirm this exact SHA-1 is registered in Firebase (project-life-1066c) and that the OAuth consent screen is In production or includes your email under Test users."
 }
 
 private fun friendlyFirebaseAuthMessage(e: FirebaseAuthException): String {
@@ -278,7 +298,8 @@ fun onGoogleSignInClicked(
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
-    onAuthCancelled: () -> Unit = {}
+    onAuthCancelled: (String) -> Unit = {},
+    useGoogleIdFlow: Boolean = false
 ) {
     val activity = context.findActivity() ?: run {
         Log.e(AUTH_LOG_TAG, "stage=manual_signin outcome=failed reason=no_activity_context")
@@ -302,16 +323,29 @@ fun onGoogleSignInClicked(
     }
 
     val certSha1 = getSigningCertSha1(activity)
-    val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
-    val request = GetCredentialRequest.Builder()
-        .addCredentialOption(signInOption)
-        .build()
+    val certSha256 = getSigningCertSha256(activity)
+    val primaryFlowName = if (useGoogleIdFlow) "google_id_all_accounts" else "sign_in_with_google"
+    val request = GetCredentialRequest.Builder().apply {
+        if (useGoogleIdFlow) {
+            addCredentialOption(
+                GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(clientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+            )
+        } else {
+            addCredentialOption(
+                GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+            )
+        }
+    }.build()
 
     scope.launch {
         try {
             Log.i(
                 AUTH_LOG_TAG,
-                "stage=manual_signin event=cm_request_started flow=sign_in_with_google pkg=${activity.packageName} certSha1=$certSha1 clientIdLen=${clientId.length}"
+                "stage=manual_signin event=cm_request_started flow=$primaryFlowName pkg=${activity.packageName} certSha1=$certSha1 certSha256=$certSha256 clientIdLen=${clientId.length}"
             )
             val cred = credentialManager.getCredential(activity, request).credential
             when (val outcome = exchangeGoogleCredentialWithFirebase("manual_signin", cred)) {
@@ -322,9 +356,9 @@ fun onGoogleSignInClicked(
             val safeMsg = sanitizeAuthMessage(e.message)
             Log.w(
                 AUTH_LOG_TAG,
-                "stage=manual_signin event=cm_cancelled flow=sign_in_with_google pkg=${activity.packageName} certSha1=$certSha1 type=${e.type} msg=$safeMsg"
+                "stage=manual_signin event=cm_cancelled flow=$primaryFlowName pkg=${activity.packageName} certSha1=$certSha1 certSha256=$certSha256 type=${e.type} msg=$safeMsg"
             )
-            if (isLikelyAccountReauthFailure(e)) {
+            if (!useGoogleIdFlow && isLikelyAccountReauthFailure(e)) {
                 // On some Play Services builds, GetSignInWithGoogleOption aborts with [16] Account reauth failed
                 // even for valid accounts; retry once using GetGoogleIdOption allowing new (unauthorized) accounts.
                 try {
@@ -354,7 +388,14 @@ fun onGoogleSignInClicked(
                         AUTH_LOG_TAG,
                         "stage=manual_signin_fallback event=cm_cancelled type=${fbCancel.type} msg=$fbMsg"
                     )
-                    onAuthError(friendlyReauthErrorMessage(e, "$fbMsg (${fbCancel.type})"))
+                    onAuthError(
+                        friendlyReauthErrorMessage(
+                            primaryError = e,
+                            packageName = activity.packageName,
+                            certSha1 = certSha1,
+                            fallbackDetail = "$fbMsg (${fbCancel.type})"
+                        )
+                    )
                 } catch (fbCoroutineCancel: CancellationException) {
                     Log.w(AUTH_LOG_TAG, "stage=manual_signin_fallback event=coroutine_cancelled")
                     throw fbCoroutineCancel
@@ -364,33 +405,59 @@ fun onGoogleSignInClicked(
                         AUTH_LOG_TAG,
                         "stage=manual_signin_fallback event=cm_failed class=${fbErr.javaClass.simpleName} type=${fbErr.type} msg=$fbMsg"
                     )
-                    onAuthError(friendlyReauthErrorMessage(e, "$fbMsg (${fbErr.type})"))
+                    onAuthError(
+                        friendlyReauthErrorMessage(
+                            primaryError = e,
+                            packageName = activity.packageName,
+                            certSha1 = certSha1,
+                            fallbackDetail = "$fbMsg (${fbErr.type})"
+                        )
+                    )
                 } catch (fbErr: Exception) {
                     val fbMsg = sanitizeAuthMessage(fbErr.message)
                     Log.e(
                         AUTH_LOG_TAG,
                         "stage=manual_signin_fallback outcome=failed class=${fbErr.javaClass.simpleName} msg=$fbMsg"
                     )
-                    onAuthError(friendlyReauthErrorMessage(e, "${fbErr.javaClass.simpleName}: $fbMsg"))
+                    onAuthError(
+                        friendlyReauthErrorMessage(
+                            primaryError = e,
+                            packageName = activity.packageName,
+                            certSha1 = certSha1,
+                            fallbackDetail = "${fbErr.javaClass.simpleName}: $fbMsg"
+                        )
+                    )
                 }
             } else if (isLikelyConfigOrSystemCancel(e)) {
-                onAuthError("Google Sign-In could not finish: $safeMsg (${e.type})")
+                onAuthError(
+                    "Google Sign-In could not finish: $safeMsg (${e.type})\n" +
+                        "Package: ${activity.packageName}\n" +
+                        "APK SHA-1: $certSha1"
+                )
             } else {
-                onAuthCancelled()
+                onAuthCancelled(
+                    friendlyCancellationDiagnosticMessage(
+                        error = e,
+                        packageName = activity.packageName,
+                        certSha1 = certSha1
+                    )
+                )
             }
         } catch (e: GetCredentialException) {
             Log.e(
                 AUTH_LOG_TAG,
-                "stage=manual_signin event=cm_failed pkg=${activity.packageName} certSha1=$certSha1 class=${e.javaClass.simpleName} type=${e.type} msg=${sanitizeAuthMessage(e.message)}"
+                "stage=manual_signin event=cm_failed flow=$primaryFlowName pkg=${activity.packageName} certSha1=$certSha1 certSha256=$certSha256 class=${e.javaClass.simpleName} type=${e.type} msg=${sanitizeAuthMessage(e.message)}"
             )
-            onAuthError(friendlyCredentialExceptionMessage(e))
+            onAuthError(
+                "${friendlyCredentialExceptionMessage(e)}\nPackage: ${activity.packageName}\nAPK SHA-1: $certSha1"
+            )
         } catch (e: CancellationException) {
-            Log.w(AUTH_LOG_TAG, "stage=manual_signin event=coroutine_cancelled")
+            Log.w(AUTH_LOG_TAG, "stage=manual_signin event=coroutine_cancelled flow=$primaryFlowName")
             throw e
         } catch (e: Exception) {
             Log.e(
                 AUTH_LOG_TAG,
-                "stage=manual_signin outcome=failed class=${e.javaClass.simpleName} msg=${sanitizeAuthMessage(e.message)}"
+                "stage=manual_signin outcome=failed flow=$primaryFlowName class=${e.javaClass.simpleName} msg=${sanitizeAuthMessage(e.message)}"
             )
             onAuthError(
                 "${sanitizeAuthMessage(e.localizedMessage).takeUnless { it == "none" } ?: "Sign in failed. Please try again."} (${e.javaClass.simpleName})"

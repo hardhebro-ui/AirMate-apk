@@ -173,10 +173,15 @@ jobs:
             exit 1
           fi
 
-          keytool -list \
+          KEYTOOL_OUT=$(keytool -list -v \
             -keystore debug.keystore \
             -storepass android \
-            -alias androiddebugkey
+            -alias androiddebugkey)
+          echo "$KEYTOOL_OUT" | grep -E "Alias name:|SHA1:|SHA256:" || true
+          SIGNING_SHA1=$(echo "$KEYTOOL_OUT" | sed -n 's/.*SHA1:[[:space:]]*//p' | head -n 1 | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [ -n "$SIGNING_SHA1" ]; then
+            echo "SIGNING_SHA1_HEX=$SIGNING_SHA1" >> "$GITHUB_ENV"
+          fi
 
       # 7. Verify application configuration and update version
       - name: Update app version
@@ -276,6 +281,20 @@ jobs:
           )
           if not web_ok:
               raise SystemExit("ERROR: app/google-services.json is missing a Web OAuth client (client_type 3), required for default_web_client_id.")
+          import os
+          signing_sha1 = os.environ.get("SIGNING_SHA1_HEX", "").strip().lower()
+          cert_hashes = sorted({
+              oc.get("android_info", {}).get("certificate_hash", "").strip().lower()
+              for c in clients
+              if c.get("client_info", {}).get("android_client_info", {}).get("package_name") == "com.aistudio.project.life"
+              for oc in c.get("oauth_client", [])
+              if oc.get("client_type") == 1 and oc.get("android_info", {}).get("certificate_hash")
+          })
+          if signing_sha1:
+              if signing_sha1 in cert_hashes:
+                  print(f"OK: Signing keystore SHA-1 ({signing_sha1}) matches Android OAuth client in app/google-services.json.")
+              else:
+                  print(f"::warning::Signing keystore SHA-1 ({signing_sha1}) does NOT match any Android OAuth certificate_hash in app/google-services.json ({cert_hashes}). Add this SHA-1 in Firebase Console (project-life-1066c) and update the GOOGLE_SERVICES_JSON secret so Google Sign-In works in the installed APK.")
           print("app/google-services.json verified (project, package, and Web OAuth client).")
           PY
 
