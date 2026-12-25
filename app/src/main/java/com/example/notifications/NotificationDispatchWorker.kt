@@ -23,7 +23,10 @@ class NotificationDispatchWorker(
     override suspend fun doWork(): Result {
         val endpoint = NotificationDispatchLogic.buildDispatchEndpoint(
             BuildConfig.AIRMATE_NOTIFICATION_WORKER_URL
-        ) ?: return Result.failure()
+        ) ?: run {
+            Log.w(TAG, "Queued notification dispatch disabled: Worker URL is missing or invalid.")
+            return Result.failure()
+        }
 
         val rawEventType = inputData.getString(KEY_EVENT_TYPE).orEmpty()
         val eventType = runCatching { DispatchEventType.valueOf(rawEventType) }.getOrNull()

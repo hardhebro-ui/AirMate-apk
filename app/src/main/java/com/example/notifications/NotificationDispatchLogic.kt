@@ -31,7 +31,8 @@ object NotificationDispatchLogic {
 
     /**
      * Validates and normalizes the public HTTPS Cloudflare Worker base URL.
-     * Returns null when unconfigured, placeholder, or non-HTTPS so the app degrades gracefully.
+     * Returns null when unconfigured, placeholder, non-HTTPS, contains credentials/query/fragment,
+     * or includes a path suffix (such as /health or /v1/notifications/dispatch) so the app degrades safely.
      */
     fun normalizeWorkerBaseUrl(raw: String?): String? {
         val clean = raw?.trim().orEmpty()
@@ -39,9 +40,13 @@ object NotificationDispatchLogic {
         if (clean.startsWith("YOUR_", ignoreCase = true)) return null
         if (!clean.startsWith("https://", ignoreCase = true)) return null
         if (clean.contains("?") || clean.contains("#")) return null
+        if (clean.any { it.isWhitespace() || it <= ' ' }) return null
         val trimmed = clean.trimEnd('/')
-        val hostPart = trimmed.removePrefix("https://").removePrefix("HTTPS://")
-        if (hostPart.isBlank() || hostPart.contains(" ")) return null
+        val hostPart = trimmed.substring(8)
+        if (hostPart.isBlank()) return null
+        if (hostPart.contains('/') || hostPart.contains('\\') || hostPart.contains('@')) return null
+        val hostOnly = hostPart.substringBefore(':')
+        if (hostOnly.isBlank() || hostOnly.startsWith('.') || hostOnly.endsWith('.')) return null
         return "https://$hostPart"
     }
 

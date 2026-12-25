@@ -21,6 +21,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal object NotificationDispatchHttpClient {
     private const val CONNECT_TIMEOUT_MS = 10_000
@@ -58,7 +59,7 @@ internal object NotificationDispatchHttpClient {
  * - Never blocks or reverts the user's primary Firestore action.
  * - Sends only allowlisted event types, source document IDs, and deterministic idempotency keys.
  * - Enqueues WorkManager retry with exponential backoff only on transient network/5xx/429 failures.
- * - Degrades silently when AIRMATE_NOTIFICATION_WORKER_URL is unconfigured.
+ * - Degrades safely with a single configuration warning when AIRMATE_NOTIFICATION_WORKER_URL is unconfigured or invalid.
  * - Never logs Firebase ID tokens or raw credentials.
  */
 class NotificationDispatchRepository(
@@ -68,6 +69,7 @@ class NotificationDispatchRepository(
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val missingUrlWarningLogged = AtomicBoolean(false)
 
     fun dispatchAsync(
         eventType: DispatchEventType,
@@ -75,7 +77,12 @@ class NotificationDispatchRepository(
         idempotencyKey: String = ""
     ) {
         val endpoint = NotificationDispatchLogic.buildDispatchEndpoint(workerBaseUrlProvider())
-            ?: return // Worker URL not yet configured; primary app workflow remains unaffected.
+        if (endpoint == null) {
+            if (missingUrlWarningLogged.compareAndSet(false, true)) {
+                Log.w(TAG, "Push notification dispatch disabled: Worker URL is missing or invalid.")
+            }
+            return
+        }
 
         val actorUid = auth.currentUser?.uid ?: return
         val request = NotificationDispatchRequest(

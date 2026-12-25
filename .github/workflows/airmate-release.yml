@@ -238,6 +238,61 @@ jobs:
             echo "MAPS_API_KEY secret not set; falling back to .env.example."
           fi
 
+      # 8b. Inject public AirMate Cloudflare Worker base URL from GitHub repository variable
+      - name: Configure AirMate notification Worker URL (optional)
+        env:
+          AIRMATE_NOTIFICATION_WORKER_URL: ${{ vars.AIRMATE_NOTIFICATION_WORKER_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          from urllib.parse import urlsplit
+
+          raw = os.environ.get("AIRMATE_NOTIFICATION_WORKER_URL", "").strip()
+          if not raw:
+              print("::warning::AIRMATE_NOTIFICATION_WORKER_URL repository variable is not set; falling back to .env.example placeholder (push dispatch disabled).")
+              raise SystemExit(0)
+
+          if raw.upper().startswith("YOUR_"):
+              print("::warning::AIRMATE_NOTIFICATION_WORKER_URL is still a placeholder; falling back to .env.example (push dispatch disabled).")
+              raise SystemExit(0)
+
+          if any(ch.isspace() for ch in raw):
+              raise SystemExit("ERROR: AIRMATE_NOTIFICATION_WORKER_URL must not contain whitespace.")
+
+          normalized = raw.rstrip("/")
+          parts = urlsplit(normalized)
+          if parts.scheme.lower() != "https" or not parts.netloc:
+              raise SystemExit("ERROR: AIRMATE_NOTIFICATION_WORKER_URL must be a valid HTTPS URL (e.g. https://airmate-notification-worker.<subdomain>.workers.dev).")
+          if parts.username or parts.password:
+              raise SystemExit("ERROR: AIRMATE_NOTIFICATION_WORKER_URL must not contain credentials.")
+          if parts.query or parts.fragment:
+              raise SystemExit("ERROR: AIRMATE_NOTIFICATION_WORKER_URL must not include query parameters or fragments.")
+          if parts.path:
+              if parts.path.lower() == "/health":
+                  raise SystemExit("ERROR: AIRMATE_NOTIFICATION_WORKER_URL must be the base Worker origin without /health.")
+              raise SystemExit("ERROR: AIRMATE_NOTIFICATION_WORKER_URL must be the base Worker origin without a path suffix.")
+
+          safe_origin = f"https://{parts.netloc}"
+
+          # Preserve any existing .env entries (such as MAPS_API_KEY) while replacing any prior URL entry.
+          env_path = ".env"
+          existing_lines = []
+          if os.path.exists(env_path):
+              with open(env_path, "r", encoding="utf-8") as f:
+                  existing_lines = [
+                      line for line in f.read().splitlines()
+                      if not re.match(r"^\s*AIRMATE_NOTIFICATION_WORKER_URL\s*=", line)
+                  ]
+          existing_lines.append(f"AIRMATE_NOTIFICATION_WORKER_URL={safe_origin}")
+          with open(env_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(existing_lines) + "\n")
+
+          print("Configured AIRMATE_NOTIFICATION_WORKER_URL from GitHub repository variable.")
+          PY
+
       # 9. Restore and validate app/google-services.json (required for Firebase & default_web_client_id)
       - name: Restore Google Services config
         env:

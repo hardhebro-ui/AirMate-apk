@@ -10,22 +10,43 @@ import org.junit.Test
 class NotificationDispatchLogicTest {
 
     @Test
-    fun normalizeWorkerBaseUrl_acceptsHttpsAndRejectsBlankPlaceholderOrHttp() {
+    fun normalizeWorkerBaseUrl_acceptsHttpsOriginAndRejectsBlankPlaceholderOrHttp() {
         assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl(null))
         assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl(""))
         assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("   "))
         assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("YOUR_WORKER_URL"))
-        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("http://insecure.workers.dev"))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("YOUR_CLOUDFLARE_WORKER_URL"))
+        assertNull(NotificationDispatchLogic.buildDispatchEndpoint("YOUR_CLOUDFLARE_WORKER_URL"))
+        assertNull(NotificationDispatchLogic.buildDispatchEndpoint(""))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("http://airmate-notification-worker.hardhebro.workers.dev"))
+        assertNull(NotificationDispatchLogic.buildDispatchEndpoint("http://airmate-notification-worker.hardhebro.workers.dev"))
         assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("https://evil.dev?foo=bar"))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("https://evil.dev#frag"))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("https://user:pass@evil.dev"))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("https://bad host.workers.dev"))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("https://.workers.dev"))
 
         assertEquals(
-            "https://airmate-notification-worker.demo.workers.dev",
-            NotificationDispatchLogic.normalizeWorkerBaseUrl("  https://airmate-notification-worker.demo.workers.dev/// ")
+            "https://airmate-notification-worker.hardhebro.workers.dev",
+            NotificationDispatchLogic.normalizeWorkerBaseUrl("  HTTPS://airmate-notification-worker.hardhebro.workers.dev/// ")
         )
         assertEquals(
-            "https://airmate-notification-worker.demo.workers.dev/v1/notifications/dispatch",
-            NotificationDispatchLogic.buildDispatchEndpoint("https://airmate-notification-worker.demo.workers.dev/")
+            "https://airmate-notification-worker.hardhebro.workers.dev/v1/notifications/dispatch",
+            NotificationDispatchLogic.buildDispatchEndpoint("https://airmate-notification-worker.hardhebro.workers.dev")
         )
+        assertEquals(
+            "https://airmate-notification-worker.hardhebro.workers.dev/v1/notifications/dispatch",
+            NotificationDispatchLogic.buildDispatchEndpoint("https://airmate-notification-worker.hardhebro.workers.dev/")
+        )
+    }
+
+    @Test
+    fun buildDispatchEndpoint_rejectsHealthAndUnexpectedPathSuffixes() {
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("https://airmate-notification-worker.hardhebro.workers.dev/health"))
+        assertNull(NotificationDispatchLogic.buildDispatchEndpoint("https://airmate-notification-worker.hardhebro.workers.dev/health"))
+        assertNull(NotificationDispatchLogic.buildDispatchEndpoint("https://airmate-notification-worker.hardhebro.workers.dev/health/"))
+        assertNull(NotificationDispatchLogic.buildDispatchEndpoint("https://airmate-notification-worker.hardhebro.workers.dev/v1/notifications/dispatch"))
+        assertNull(NotificationDispatchLogic.buildDispatchEndpoint("https://airmate-notification-worker.hardhebro.workers.dev/api"))
     }
 
     @Test
