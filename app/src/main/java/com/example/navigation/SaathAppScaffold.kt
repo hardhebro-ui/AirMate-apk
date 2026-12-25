@@ -279,6 +279,13 @@ fun SaathAppScaffold(
         }
     )
 
+    DisposableEffect(notificationViewModel, user.uid) {
+        notificationViewModel.ensureListening()
+        onDispose {
+            notificationViewModel.cancelListeners()
+        }
+    }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -626,6 +633,7 @@ fun SaathAppScaffold(
                     showSettings = false
                     showNotificationSettings = false
                     showAppUpdates = false
+                    notificationViewModel.cancelListeners()
                     scope.launch {
                         FcmTokenManager.removeCurrentTokenBeforeSignOut(context)
                         signOutFromSaath(credentialManager, scope)

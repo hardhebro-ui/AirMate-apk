@@ -128,9 +128,9 @@ fun NotificationSettingsScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            state.errorMessage?.let { err ->
+            state.preferencesErrorMessage?.let { err ->
                 item {
-                    ErrorBanner(message = err, onDismiss = { viewModel.clearError() })
+                    ErrorBanner(message = err, onDismiss = { viewModel.clearPreferencesError() })
                 }
             }
 

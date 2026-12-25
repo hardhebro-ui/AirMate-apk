@@ -524,9 +524,30 @@ fun InboxScreen(
                 }
 
                 InboxSection.NOTIFICATIONS -> {
-                    notifState.errorMessage?.let { err ->
-                        item(key = "notif_error") {
-                            ErrorBanner(message = err, onDismiss = { notificationViewModel.clearError() })
+                    notifState.alertsErrorMessage?.let { err ->
+                        item(key = "notif_alerts_error") {
+                            ErrorBanner(
+                                message = err,
+                                onDismiss = { notificationViewModel.clearAlertsError() },
+                                onRetry = { notificationViewModel.retryAlerts() }
+                            )
+                        }
+                    }
+                    notifState.markAllReadErrorMessage?.let { err ->
+                        item(key = "notif_mark_all_error") {
+                            ErrorBanner(
+                                message = err,
+                                onDismiss = { notificationViewModel.clearMarkAllReadError() }
+                            )
+                        }
+                    }
+                    notifState.paginationErrorMessage?.let { err ->
+                        item(key = "notif_pagination_error") {
+                            ErrorBanner(
+                                message = err,
+                                onDismiss = { notificationViewModel.clearPaginationError() },
+                                onRetry = { notificationViewModel.loadOlderNotifications() }
+                            )
                         }
                     }
 
