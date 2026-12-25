@@ -76,6 +76,7 @@ fun CreateWorkflowSheet(
     centerLng: Double,
     discoveryRepository: DiscoveryRepository,
     userRepository: UserRepository,
+    isUsingFallbackLocation: Boolean = false,
     onDismiss: () -> Unit,
     onSuccessMessage: (String) -> Unit
 ) {
@@ -198,6 +199,23 @@ fun CreateWorkflowSheet(
                 }
 
                 CreateFlowStep.EVENT -> {
+                    if (isUsingFallbackLocation) {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp)
+                                .testTag("create_event_fallback_location_notice")
+                        ) {
+                            Text(
+                                text = "Device location isn't active yet, so this event will use the preview area (approx. San Francisco). Enable location on the map first so nearby users in your city can find it.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
                     EventFormFields(
                         state = eventForm,
                         onStateChange = {

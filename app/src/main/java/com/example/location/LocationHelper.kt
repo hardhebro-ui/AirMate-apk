@@ -108,14 +108,21 @@ object LocationHelper {
     suspend fun fetchCoarseLocation(context: Context): CoarseLocation? =
         (fetchCoarseLocationResult(context) as? LocationFetchResult.Success)?.location
 
+    fun isValidCoordinatePair(lat: Double, lng: Double): Boolean =
+        lat.isFinite() && lng.isFinite() && lat in -90.0..90.0 && lng in -180.0..180.0
+
     fun haversineKm(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        if (!isValidCoordinatePair(lat1, lng1) || !isValidCoordinatePair(lat2, lng2)) {
+            return Double.NaN
+        }
         val r = 6371.0
         val dLat = Math.toRadians(lat2 - lat1)
         val dLng = Math.toRadians(lng2 - lng1)
-        val a = sin(dLat / 2) * sin(dLat / 2) +
+        val a = (sin(dLat / 2) * sin(dLat / 2) +
             cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
-            sin(dLng / 2) * sin(dLng / 2)
-        val c = 2 * atan2(sqrt(a), sqrt(1 - a))
-        return ((r * c) * 10.0).roundToInt() / 10.0
+            sin(dLng / 2) * sin(dLng / 2)).coerceIn(0.0, 1.0)
+        val c = 2 * atan2(sqrt(a), sqrt((1.0 - a).coerceIn(0.0, 1.0)))
+        val km = r * c
+        return if (km.isFinite()) (km * 10.0).roundToInt() / 10.0 else Double.NaN
     }
 }

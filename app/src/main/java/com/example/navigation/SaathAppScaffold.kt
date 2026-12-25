@@ -734,6 +734,7 @@ fun SaathAppScaffold(
             centerLng = mapState.centerLng,
             discoveryRepository = discoveryRepo,
             userRepository = userRepo,
+            isUsingFallbackLocation = mapState.isUsingFallbackLocation,
             onDismiss = { showCreateSheet = false },
             onSuccessMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }

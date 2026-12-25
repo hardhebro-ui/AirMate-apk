@@ -36,9 +36,11 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.FloatingActionButton
@@ -67,6 +69,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -188,9 +191,19 @@ fun MapHomeScreen(
                     markers = state.markers,
                     usingSampleData = state.usingSampleData,
                     distanceLabel = state.distanceFilter.label,
+                    eventsOutsideRadiusCount = state.eventsOutsideRadiusCount,
+                    eventsRawDocCount = state.eventsRawDocCount,
+                    eventsSkippedMalformedCount = state.eventsSkippedMalformedCount,
+                    eventsExcludedBlocked = state.eventsExcludedBlocked,
+                    eventsExcludedInvalidCoords = state.eventsExcludedInvalidCoords,
+                    eventsFromCache = state.eventsFromCache,
+                    eventsErrorCode = state.eventsErrorCode,
+                    eventsErrorMessage = state.eventsErrorMessage,
+                    isRefreshing = state.isRefreshing,
                     onMarkerClick = { viewModel.selectMarker(it) },
                     onExpandRadius = { viewModel.expandRadiusToMax() },
-                    onResetFilters = { viewModel.resetFilters() }
+                    onResetFilters = { viewModel.resetFilters() },
+                    onRefresh = { viewModel.refreshDiscovery() }
                 )
             } else {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -230,24 +243,64 @@ fun MapHomeScreen(
                                 modifier = Modifier.padding(20.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
+                                val emptyTitle = if (state.hasEventsQueryError) {
+                                    "Couldn't load public events (${state.eventsErrorCode})"
+                                } else {
+                                    "No nearby activities"
+                                }
+                                val emptyBody = if (state.hasEventsQueryError) {
+                                    state.eventsErrorMessage
+                                        ?: "The public events query failed (${state.eventsErrorCode}). Tap Retry to try again."
+                                } else if (state.eventsOutsideRadiusCount > 0) {
+                                    val noun = if (state.eventsOutsideRadiusCount == 1) "event" else "events"
+                                    "${state.eventsOutsideRadiusCount} live $noun outside ${state.distanceFilter.label}. Expand your radius, refresh, or make sure location is enabled on both devices."
+                                } else {
+                                    "Nothing found within ${state.distanceFilter.label}. Expand your radius, refresh, or reset filters."
+                                }
                                 Text(
-                                    text = "No nearby activities",
+                                    text = emptyTitle,
                                     style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (state.hasEventsQueryError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "Nothing found within ${state.distanceFilter.label}. Expand your radius or reset filters.",
+                                    text = emptyBody,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (!state.hasEventsQueryError && !state.usingSampleData) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = buildDiscoveryDiagnosticLine(
+                                            rawDocCount = state.eventsRawDocCount,
+                                            skippedMalformedCount = state.eventsSkippedMalformedCount,
+                                            excludedOutsideRadius = state.eventsOutsideRadiusCount,
+                                            excludedInvalidCoords = state.eventsExcludedInvalidCoords,
+                                            excludedBlocked = state.eventsExcludedBlocked,
+                                            fromCache = state.eventsFromCache,
+                                            radiusLabel = state.distanceFilter.label
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.testTag("map_empty_diagnostics")
+                                    )
+                                }
                                 Spacer(modifier = Modifier.height(14.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    OutlinedButton(onClick = { viewModel.resetFilters() }) {
-                                        Text("Reset")
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.refreshDiscovery() },
+                                        modifier = Modifier.testTag("map_empty_refresh_button")
+                                    ) {
+                                        Text(if (state.isRefreshing) "Refreshing" else if (state.hasEventsQueryError) "Retry" else "Refresh")
                                     }
-                                    Button(onClick = { viewModel.expandRadiusToMax() }) {
-                                        Text("25 km")
+                                    if (!state.hasEventsQueryError) {
+                                        OutlinedButton(onClick = { viewModel.resetFilters() }) {
+                                            Text("Reset")
+                                        }
+                                        Button(onClick = { viewModel.expandRadiusToMax() }) {
+                                            Text("25 km")
+                                        }
                                     }
                                 }
                             }
@@ -406,11 +459,35 @@ fun MapHomeScreen(
             // Legend / Error / Permission Banners
             AnimatedVisibility(visible = state.errorMessage != null) {
                 state.errorMessage?.let { msg ->
-                    ErrorBanner(
-                        message = msg,
-                        onDismiss = { viewModel.clearErrorMessage() },
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        ErrorBanner(
+                            message = msg,
+                            onDismiss = { viewModel.clearErrorMessage() },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            IconButton(
+                                onClick = { viewModel.refreshDiscovery() },
+                                modifier = Modifier.testTag("map_error_retry_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Retry loading discovery",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -461,21 +538,65 @@ fun MapHomeScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 14.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (state.usingSampleData) {
-                        SampleDataBadge("SAMPLE PREVIEW • ${state.markers.size}")
+                        SampleDataBadge(
+                            label = "SAMPLE PREVIEW • ${state.markers.size}",
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
                     } else {
                         Surface(
                             shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                            color = if (state.hasEventsQueryError) {
+                                MaterialTheme.colorScheme.errorContainer
+                            } else {
+                                MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                            },
+                            modifier = Modifier.weight(1f, fill = false)
                         ) {
-                            Text(
-                                text = "Live • ${state.markers.size} within ${state.distanceFilter.label}",
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
+                            Row(
+                                modifier = Modifier.padding(start = 10.dp, end = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val statusText = when {
+                                    state.hasEventsQueryError -> "Events error • ${state.eventsErrorCode}"
+                                    state.eventsOutsideRadiusCount > 0 ->
+                                        "Live • ${state.markers.size} in ${state.distanceFilter.label} (${state.eventsOutsideRadiusCount} farther)"
+                                    else -> "Live • ${state.markers.size} within ${state.distanceFilter.label}"
+                                }
+                                Text(
+                                    text = statusText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (state.hasEventsQueryError) {
+                                        MaterialTheme.colorScheme.onErrorContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                IconButton(
+                                    onClick = { viewModel.refreshDiscovery() },
+                                    modifier = Modifier.testTag("map_refresh_button")
+                                ) {
+                                    if (state.isRefreshing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(14.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = "Refresh nearby events",
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -701,11 +822,22 @@ private fun MapListContent(
     markers: List<MapMarkerItem>,
     usingSampleData: Boolean,
     distanceLabel: String,
+    eventsOutsideRadiusCount: Int,
+    eventsRawDocCount: Int,
+    eventsSkippedMalformedCount: Int,
+    eventsExcludedBlocked: Int,
+    eventsExcludedInvalidCoords: Int,
+    eventsFromCache: Boolean,
+    eventsErrorCode: String?,
+    eventsErrorMessage: String?,
+    isRefreshing: Boolean,
     onMarkerClick: (MapMarkerItem) -> Unit,
     onExpandRadius: () -> Unit,
-    onResetFilters: () -> Unit
+    onResetFilters: () -> Unit,
+    onRefresh: () -> Unit
 ) {
     val extended = LocalSaathColors.current
+    val hasEventsError = eventsErrorCode != null
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -719,29 +851,110 @@ private fun MapListContent(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "${markers.size} nearby within $distanceLabel",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                if (usingSampleData) SampleDataBadge("SAMPLE PREVIEW")
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (hasEventsError) {
+                            "Events error ($eventsErrorCode)"
+                        } else {
+                            "${markers.size} nearby within $distanceLabel"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (hasEventsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onBackground
+                    )
+                    if (!hasEventsError && !usingSampleData && eventsOutsideRadiusCount > 0) {
+                        val noun = if (eventsOutsideRadiusCount == 1) "event" else "events"
+                        Text(
+                            text = "$eventsOutsideRadiusCount live $noun outside $distanceLabel",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (usingSampleData) SampleDataBadge("SAMPLE PREVIEW")
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.testTag("list_refresh_button")
+                    ) {
+                        if (isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh nearby events",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
             }
         }
         if (markers.isEmpty()) {
             item {
+                val emptyTitle = if (hasEventsError) {
+                    "Couldn't load public events ($eventsErrorCode)"
+                } else {
+                    "No activities within $distanceLabel"
+                }
+                val emptyDescription = if (hasEventsError) {
+                    eventsErrorMessage
+                        ?: "The public events query failed ($eventsErrorCode). Tap Retry to try again."
+                } else if (eventsOutsideRadiusCount > 0) {
+                    val noun = if (eventsOutsideRadiusCount == 1) "event" else "events"
+                    "$eventsOutsideRadiusCount live $noun exist outside $distanceLabel. The host may be in a different city or using the preview default area. Try expanding to 25 km or refreshing."
+                } else {
+                    "Try expanding your search radius to 25 km, refreshing, or resetting your active filters."
+                }
                 EmptyStateCard(
                     icon = Icons.Rounded.Map,
-                    title = "No activities within $distanceLabel",
-                    description = "Try expanding your search radius to 25 km or resetting your active filters.",
-                    actionLabel = "Expand to 25 km",
-                    onActionClick = onExpandRadius
+                    title = emptyTitle,
+                    description = emptyDescription,
+                    actionLabel = if (hasEventsError) "Retry" else "Expand to 25 km",
+                    onActionClick = if (hasEventsError) onRefresh else onExpandRadius
                 )
+                if (!hasEventsError && !usingSampleData) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = buildDiscoveryDiagnosticLine(
+                            rawDocCount = eventsRawDocCount,
+                            skippedMalformedCount = eventsSkippedMalformedCount,
+                            excludedOutsideRadius = eventsOutsideRadiusCount,
+                            excludedInvalidCoords = eventsExcludedInvalidCoords,
+                            excludedBlocked = eventsExcludedBlocked,
+                            fromCache = eventsFromCache,
+                            radiusLabel = distanceLabel
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp)
+                            .testTag("list_empty_diagnostics")
+                    )
+                }
                 Spacer(modifier = Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = onResetFilters,
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Reset Filters")
+                    OutlinedButton(
+                        onClick = onRefresh,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("list_empty_refresh_button")
+                    ) {
+                        Text(if (isRefreshing) "Refreshing..." else "Refresh")
+                    }
+                    if (!hasEventsError) {
+                        OutlinedButton(
+                            onClick = onResetFilters,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Reset Filters")
+                        }
+                    }
                 }
             }
         } else {
@@ -822,3 +1035,23 @@ private fun LegendDot(color: Color, label: String) {
         )
     }
 }
+
+private fun buildDiscoveryDiagnosticLine(
+    rawDocCount: Int,
+    skippedMalformedCount: Int,
+    excludedOutsideRadius: Int,
+    excludedInvalidCoords: Int,
+    excludedBlocked: Int,
+    fromCache: Boolean,
+    radiusLabel: String
+): String {
+    val parts = mutableListOf<String>()
+    parts.add("Public query returned $rawDocCount doc${if (rawDocCount == 1) "" else "s"}")
+    if (skippedMalformedCount > 0) parts.add("$skippedMalformedCount unreadable")
+    if (excludedOutsideRadius > 0) parts.add("$excludedOutsideRadius outside $radiusLabel")
+    if (excludedInvalidCoords > 0) parts.add("$excludedInvalidCoords invalid coords")
+    if (excludedBlocked > 0) parts.add("$excludedBlocked blocked")
+    val source = if (fromCache) " (from local cache)" else " (server)"
+    return parts.joinToString(" • ") + source
+}
+

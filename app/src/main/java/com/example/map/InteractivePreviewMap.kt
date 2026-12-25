@@ -248,15 +248,26 @@ fun InteractivePreviewMap(
             drawCircle(color = SaathTealDark, radius = 9f, center = userPos)
         }
 
-        // Convert lat/lng delta into screen coordinates centered around centerLat/centerLng
+        // Convert lat/lng delta into screen coordinates scaled accurately to the active radius ring
+        val radiusFactor = when (distanceFilter) {
+            DistanceFilter.KM_1 -> 0.20f
+            DistanceFilter.KM_5 -> 0.38f
+            DistanceFilter.KM_10 -> 0.54f
+            DistanceFilter.KM_25 -> 0.72f
+        }
+        val ringRadiusPx = (widthPx.coerceAtMost(heightPx) * radiusFactor * animatedScale).coerceAtLeast(60f)
+        val safeCosLat = kotlin.math.cos(Math.toRadians(centerLat.coerceIn(-85.0, 85.0))).coerceAtLeast(0.15)
+        val degPerKmLat = 1.0 / 111.32
+        val degPerKmLng = 1.0 / (111.32 * safeCosLat)
+        val radiusDegLat = distanceFilter.km.toDouble() * degPerKmLat
+        val radiusDegLng = distanceFilter.km.toDouble() * degPerKmLng
+
         fun project(lat: Double, lng: Double): Offset {
-            val baseSpanLat = 0.048
-            val baseSpanLng = 0.056
-            val nx = ((lng - centerLng) / baseSpanLng).toFloat()
-            val ny = (-(lat - centerLat) / baseSpanLat).toFloat()
+            val nx = ((lng - centerLng) / radiusDegLng).toFloat()
+            val ny = (-(lat - centerLat) / radiusDegLat).toFloat()
             return Offset(
-                x = centerPx.x + panOffset.x + (nx * widthPx * 0.52f * animatedScale),
-                y = centerPx.y + panOffset.y + (ny * heightPx * 0.48f * animatedScale)
+                x = centerPx.x + panOffset.x + (nx * ringRadiusPx),
+                y = centerPx.y + panOffset.y + (ny * ringRadiusPx)
             )
         }
 

@@ -68,6 +68,8 @@ fun friendlyFirestoreErrorMessage(
     return when (rootError?.code) {
         FirebaseFirestoreException.Code.PERMISSION_DENIED ->
             "Firestore permissions aren't published yet. Publish the updated firestore.rules in Firebase Console (project-life-1066c) and try again."
+        FirebaseFirestoreException.Code.FAILED_PRECONDITION ->
+            "A required Firestore index or query condition is missing in Firebase Console (project-life-1066c). Please try again shortly."
         FirebaseFirestoreException.Code.UNAVAILABLE ->
             "Can't reach AirMate right now. Check your internet connection and try again."
         else -> throwable.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback

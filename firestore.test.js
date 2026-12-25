@@ -2594,3 +2594,243 @@ test("Build 03G: notificationDeliveryLogs are strictly server-only (no client re
     })
   );
 });
+
+test("Build 03K: cross-account public event discovery works with exact Kotlin payload while keeping privacy, host-only edits, and blocks enforced", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const nowMs = Date.now();
+  const now = new Date(nowMs - 2000);
+  const startMs = nowMs + 3600 * 1000;
+  const endMs = nowMs + 7200 * 1000;
+
+  // Exact field set written by DiscoveryRepository.createEvent(...)
+  const publicEventPayload = {
+    hostId: ALICE_UID,
+    hostName: "Alice Host",
+    title: "Cross-Account Coffee Hangout",
+    description: "Testing live discovery from another Google account.",
+    category: "COFFEE",
+    areaLabel: "Downtown Area",
+    coarseLat: 28.61,
+    coarseLng: 77.21,
+    visibility: "PUBLIC",
+    attendeeCount: 1,
+    maxAttendees: 12,
+    scheduledLabel: "Today, 6:00 PM",
+    startTimeMillis: startMs,
+    endTimeMillis: endMs,
+    startTimestamp: new Date(startMs),
+    endTimestamp: new Date(endMs),
+    hasBanner: false,
+    requiresApproval: false,
+    status: "ACTIVE",
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await assertSucceeds(
+    aliceDb.collection("events").doc("ev_b03k_public").set(publicEventPayload)
+  );
+
+  // Private event created by Alice with the same Kotlin schema
+  await assertSucceeds(
+    aliceDb.collection("events").doc("ev_b03k_private").set({
+      ...publicEventPayload,
+      title: "Private Study Session",
+      visibility: "PRIVATE",
+    })
+  );
+
+  // Account B can get AND list Account A's PUBLIC event using the exact single-field app query
+  const bobGet = await assertSucceeds(bobDb.collection("events").doc("ev_b03k_public").get());
+  if (!bobGet.exists || bobGet.data().hostId !== ALICE_UID) {
+    throw new Error("Expected Account B get() to return Account A's public event.");
+  }
+  const bobList = await assertSucceeds(
+    bobDb.collection("events").where("visibility", "==", "PUBLIC").limit(250).get()
+  );
+  const foundIds = bobList.docs.map((d) => d.id);
+  if (!foundIds.includes("ev_b03k_public")) {
+    throw new Error(`Expected Account B PUBLIC query to contain ev_b03k_public, got: ${foundIds}`);
+  }
+  if (foundIds.includes("ev_b03k_private")) {
+    throw new Error("Private event leaked into Account B PUBLIC query.");
+  }
+
+  // Account B cannot read or query Alice's PRIVATE event
+  await assertFails(bobDb.collection("events").doc("ev_b03k_private").get());
+  await assertFails(bobDb.collection("events").where("visibility", "==", "PRIVATE").get());
+
+  // Host-only edit & delete protections remain enforced
+  await assertFails(
+    bobDb.collection("events").doc("ev_b03k_public").update({
+      title: "Tampered Title",
+      updatedAt: new Date(nowMs - 500),
+    })
+  );
+  await assertFails(
+    bobDb.collection("events").doc("ev_b03k_public").update({
+      visibility: "PRIVATE",
+      updatedAt: new Date(nowMs - 500),
+    })
+  );
+  await assertFails(
+    bobDb.collection("events").doc("ev_b03k_public").update({
+      status: "CANCELLED",
+      updatedAt: new Date(nowMs - 500),
+    })
+  );
+  await assertFails(bobDb.collection("events").doc("ev_b03k_public").delete());
+
+  // Block protection: once Alice blocks Bob, Bob cannot join or be invited to Alice's public event
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("blockedUsers").doc(BOB_UID).set({
+      blockerId: ALICE_UID,
+      blockedUserId: BOB_UID,
+      blockedDisplayName: "Bob",
+      reason: "Test block",
+      createdAt: now,
+    })
+  );
+  await assertFails(
+    bobDb.collection("events").doc("ev_b03k_public").collection("attendees").doc(BOB_UID).set({
+      eventId: "ev_b03k_public",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "APPROVED",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("events").doc("ev_b03k_public").collection("invitations").doc(BOB_UID).set({
+      eventId: "ev_b03k_public",
+      hostId: ALICE_UID,
+      hostName: "Alice Host",
+      eventTitle: "Cross-Account Coffee Hangout",
+      inviteeId: BOB_UID,
+      inviteeName: "Bob",
+      status: "PENDING",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Build 03K: bidirectional cross-account event discovery (A -> B and B -> A) matches app queries and keeps rules-as-constraints enforced", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const nowMs = Date.now();
+  const now = new Date(nowMs - 2000);
+  const startMs = nowMs + 3600 * 1000;
+  const endMs = nowMs + 7200 * 1000;
+
+  const makePayload = (hostId, hostName, title, visibility) => ({
+    hostId,
+    hostName,
+    hostPhotoUrl: "https://example.com/avatar.jpg",
+    title,
+    description: "Bidirectional discovery verification.",
+    category: "COFFEE",
+    areaLabel: "Central Area",
+    coarseLat: 28.61,
+    coarseLng: 77.21,
+    visibility,
+    attendeeCount: 1,
+    maxAttendees: 15,
+    scheduledLabel: "Today, 6:00 PM",
+    startTimeMillis: startMs,
+    endTimeMillis: endMs,
+    startTimestamp: new Date(startMs),
+    endTimestamp: new Date(endMs),
+    venueLabel: "Corner Cafe",
+    contributionDetails: "Pay your own",
+    rules: "Be kind",
+    hasBanner: false,
+    requiresApproval: false,
+    status: "ACTIVE",
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  // Both Account A and Account B create PUBLIC and PRIVATE events using the full Kotlin field set
+  await assertSucceeds(
+    aliceDb.collection("events").doc("ev_a_pub").set(makePayload(ALICE_UID, "Alice", "Alice Public Coffee", "PUBLIC"))
+  );
+  await assertSucceeds(
+    aliceDb.collection("events").doc("ev_a_priv").set(makePayload(ALICE_UID, "Alice", "Alice Private Hangout", "PRIVATE"))
+  );
+  await assertSucceeds(
+    bobDb.collection("events").doc("ev_b_pub").set(makePayload(BOB_UID, "Bob", "Bob Public Coffee", "PUBLIC"))
+  );
+  await assertSucceeds(
+    bobDb.collection("events").doc("ev_b_priv").set(makePayload(BOB_UID, "Bob", "Bob Private Hangout", "PRIVATE"))
+  );
+
+  // Direction 1: Account A -> Account B (exact app discovery query)
+  const bobPublicSnap = await assertSucceeds(
+    bobDb.collection("events").where("visibility", "==", "PUBLIC").limit(250).get()
+  );
+  const bobPublicIds = bobPublicSnap.docs.map((d) => d.id);
+  if (!bobPublicIds.includes("ev_a_pub") || !bobPublicIds.includes("ev_b_pub")) {
+    throw new Error(`Account B PUBLIC query missing expected public events: ${bobPublicIds}`);
+  }
+  if (bobPublicIds.includes("ev_a_priv") || bobPublicIds.includes("ev_b_priv")) {
+    throw new Error(`Account B PUBLIC query leaked private events: ${bobPublicIds}`);
+  }
+  const bobGetsAlicePub = await assertSucceeds(bobDb.collection("events").doc("ev_a_pub").get());
+  if (!bobGetsAlicePub.exists || bobGetsAlicePub.data().hostId !== ALICE_UID) {
+    throw new Error("Account B could not get() Account A public event.");
+  }
+
+  // Direction 2: Account B -> Account A (exact app discovery query)
+  const alicePublicSnap = await assertSucceeds(
+    aliceDb.collection("events").where("visibility", "==", "PUBLIC").limit(250).get()
+  );
+  const alicePublicIds = alicePublicSnap.docs.map((d) => d.id);
+  if (!alicePublicIds.includes("ev_b_pub") || !alicePublicIds.includes("ev_a_pub")) {
+    throw new Error(`Account A PUBLIC query missing expected public events: ${alicePublicIds}`);
+  }
+  if (alicePublicIds.includes("ev_a_priv") || alicePublicIds.includes("ev_b_priv")) {
+    throw new Error(`Account A PUBLIC query leaked private events: ${alicePublicIds}`);
+  }
+  const aliceGetsBobPub = await assertSucceeds(aliceDb.collection("events").doc("ev_b_pub").get());
+  if (!aliceGetsBobPub.exists || aliceGetsBobPub.data().hostId !== BOB_UID) {
+    throw new Error("Account A could not get() Account B public event.");
+  }
+
+  // Creator self-hosted queries (Profile -> Events) work for own UID only (includes PRIVATE)
+  const aliceHosted = await assertSucceeds(
+    aliceDb.collection("events").where("hostId", "==", ALICE_UID).limit(100).get()
+  );
+  const aliceHostedIds = aliceHosted.docs.map((d) => d.id);
+  if (!aliceHostedIds.includes("ev_a_pub") || !aliceHostedIds.includes("ev_a_priv")) {
+    throw new Error(`Alice self-hosted query missing own events: ${aliceHostedIds}`);
+  }
+  const bobHosted = await assertSucceeds(
+    bobDb.collection("events").where("hostId", "==", BOB_UID).limit(100).get()
+  );
+  const bobHostedIds = bobHosted.docs.map((d) => d.id);
+  if (!bobHostedIds.includes("ev_b_pub") || !bobHostedIds.includes("ev_b_priv")) {
+    throw new Error(`Bob self-hosted query missing own events: ${bobHostedIds}`);
+  }
+
+  // Rules are not filters: cross-account hostId queries & unfiltered list queries are denied
+  await assertFails(aliceDb.collection("events").where("hostId", "==", BOB_UID).limit(100).get());
+  await assertFails(bobDb.collection("events").where("hostId", "==", ALICE_UID).limit(100).get());
+  await assertFails(aliceDb.collection("events").get());
+  await assertFails(bobDb.collection("events").get());
+
+  // Cross-account private event get/list denied in both directions
+  await assertFails(bobDb.collection("events").doc("ev_a_priv").get());
+  await assertFails(aliceDb.collection("events").doc("ev_b_priv").get());
+  await assertFails(bobDb.collection("events").where("visibility", "==", "PRIVATE").get());
+  await assertFails(aliceDb.collection("events").where("visibility", "==", "PRIVATE").get());
+
+  // Unauthenticated access denied
+  await assertFails(unauthDb.collection("events").doc("ev_a_pub").get());
+  await assertFails(unauthDb.collection("events").where("visibility", "==", "PUBLIC").limit(250).get());
+});
+
+

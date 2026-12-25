@@ -43,6 +43,14 @@ data class PostsPage(
     val hasMore: Boolean
 )
 
+data class PublicEventsSnapshotResult(
+    val events: List<SocialEvent>,
+    val rawDocCount: Int,
+    val skippedMalformedCount: Int,
+    val fromCache: Boolean,
+    val hasPendingWrites: Boolean
+)
+
 class DiscoveryRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth,
@@ -52,26 +60,83 @@ class DiscoveryRepository(
         auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in before writing to Firestore.")
 
+    companion object {
+        const val DISCOVERY_LOG_TAG = "AirMateDiscovery"
+        const val PUBLIC_EVENTS_LIMIT = 250L
+    }
+
+    private fun safeDeserializeEvent(doc: DocumentSnapshot): SocialEvent? {
+        return try {
+            doc.toObject(SocialEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+        } catch (e: Exception) {
+            android.util.Log.w(
+                DISCOVERY_LOG_TAG,
+                "stage=event_deserialize_skipped docId=${doc.id} errorClass=${e.javaClass.simpleName}"
+            )
+            null
+        }
+    }
+
     // Aligned with firestore.rules: allow list when visibility == 'PUBLIC'
-    fun observePublicEvents(): Flow<List<SocialEvent>> =
-        db.collection("events")
+    // Single-field equality query requires no composite index; sorted newest-first client-side.
+    fun observePublicEventsWithMeta(): Flow<PublicEventsSnapshotResult> {
+        val hasAuth = auth.currentUser != null
+        android.util.Log.i(
+            DISCOVERY_LOG_TAG,
+            "stage=public_events_query_start path=events filter=visibility==PUBLIC limit=$PUBLIC_EVENTS_LIMIT hasAuth=$hasAuth"
+        )
+        return db.collection("events")
             .whereEqualTo("visibility", "PUBLIC")
-            .limit(100)
+            .limit(PUBLIC_EVENTS_LIMIT)
             .snapshots()
             .map { snapshot ->
-                snapshot.toObjects(SocialEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                var skipped = 0
+                val parsed = snapshot.documents.mapNotNull { doc ->
+                    val ev = safeDeserializeEvent(doc)
+                    if (ev == null) skipped++
+                    ev
+                }.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                android.util.Log.i(
+                    DISCOVERY_LOG_TAG,
+                    "stage=public_events_snapshot path=events docCount=${snapshot.documents.size} parsedCount=${parsed.size} skippedMalformed=$skipped fromCache=${snapshot.metadata.isFromCache} hasPendingWrites=${snapshot.metadata.hasPendingWrites()} hasAuth=${auth.currentUser != null}"
+                )
+                PublicEventsSnapshotResult(
+                    events = parsed,
+                    rawDocCount = snapshot.documents.size,
+                    skippedMalformedCount = skipped,
+                    fromCache = snapshot.metadata.isFromCache,
+                    hasPendingWrites = snapshot.metadata.hasPendingWrites()
+                )
             }
+    }
+
+    fun observePublicEvents(): Flow<List<SocialEvent>> =
+        observePublicEventsWithMeta().map { it.events }
 
     // Aligned with firestore.rules: allow list when hostId == request.auth.uid (includes PRIVATE events)
-    fun observeMyHostedEvents(hostUid: String): Flow<List<SocialEvent>> =
-        db.collection("events")
+    fun observeMyHostedEvents(hostUid: String): Flow<List<SocialEvent>> {
+        android.util.Log.i(
+            DISCOVERY_LOG_TAG,
+            "stage=hosted_events_query_start path=events filter=hostId==self limit=100 hasAuth=${auth.currentUser != null}"
+        )
+        return db.collection("events")
             .whereEqualTo("hostId", hostUid)
             .limit(100)
             .snapshots()
             .map { snapshot ->
-                snapshot.toObjects(SocialEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                var skipped = 0
+                val parsed = snapshot.documents.mapNotNull { doc ->
+                    val ev = safeDeserializeEvent(doc)
+                    if (ev == null) skipped++
+                    ev
+                }.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                android.util.Log.i(
+                    DISCOVERY_LOG_TAG,
+                    "stage=hosted_events_snapshot path=events docCount=${snapshot.documents.size} parsedCount=${parsed.size} skippedMalformed=$skipped fromCache=${snapshot.metadata.isFromCache} hasPendingWrites=${snapshot.metadata.hasPendingWrites()}"
+                )
+                parsed
             }
+    }
 
     suspend fun getEventById(eventId: String): Result<SocialEvent?> {
         val path = "events/$eventId"
@@ -745,7 +810,16 @@ class DiscoveryRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             @Suppress("UNCHECKED_CAST")
-            docRef.set(rawMap.filterValues { it != null } as Map<String, Any>).await()
+            val payload = rawMap.filterValues { it != null } as Map<String, Any>
+            android.util.Log.i(
+                DISCOVERY_LOG_TAG,
+                "stage=event_create_attempt path=$path eventId=${docRef.id} visibility=$safeVisibility status=ACTIVE lat=$safeLat lng=$safeLng hasBanner=${bannerImage != null}"
+            )
+            docRef.set(payload).await()
+            android.util.Log.i(
+                DISCOVERY_LOG_TAG,
+                "stage=event_create_committed path=$path eventId=${docRef.id} visibility=$safeVisibility status=ACTIVE"
+            )
 
             if (bannerImage != null) {
                 val bannerRes = saveEventBanner(docRef.id, bannerImage)
@@ -781,6 +855,13 @@ class DiscoveryRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            val fsCode = (generateSequence<Throwable>(e) { it.cause }
+                .firstOrNull { it is com.google.firebase.firestore.FirebaseFirestoreException } as? com.google.firebase.firestore.FirebaseFirestoreException)
+                ?.code?.name ?: "NONE"
+            android.util.Log.e(
+                DISCOVERY_LOG_TAG,
+                "stage=event_create_failed path=$path firestoreCode=$fsCode errorClass=${e.javaClass.simpleName}"
+            )
             handleFirestoreError(e, OperationType.CREATE, path)
             Result.failure(e)
         }

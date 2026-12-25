@@ -46,12 +46,23 @@ data class MapUiState(
     val usingSampleData: Boolean = false,
     val centerLat: Double = SaathSampleData.DEFAULT_CENTER_LAT,
     val centerLng: Double = SaathSampleData.DEFAULT_CENTER_LNG,
+    val isUsingFallbackLocation: Boolean = true,
     val locationPermissionGranted: Boolean = false,
     val locationLabel: String = "Preview city (approx. area)",
     val isLoading: Boolean = true,
+    val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
     val statusMessage: String? = null,
     val liveEventsCount: Int = 0,
+    val eventsReturnedCount: Int = 0,
+    val eventsRawDocCount: Int = 0,
+    val eventsSkippedMalformedCount: Int = 0,
+    val eventsFromCache: Boolean = false,
+    val eventsOutsideRadiusCount: Int = 0,
+    val eventsExcludedInvalidCoords: Int = 0,
+    val eventsExcludedBlocked: Int = 0,
+    val eventsErrorCode: String? = null,
+    val eventsErrorMessage: String? = null,
     val liveActivitiesCount: Int = 0,
     val livePeopleCount: Int = 0,
     val markers: List<MapMarkerItem> = emptyList(),
@@ -74,6 +85,9 @@ data class MapUiState(
             selectedCategory != MapCategorySubFilter.ALL ||
             distanceFilter != DistanceFilter.KM_10 ||
             searchQuery.isNotBlank()
+
+    val hasEventsQueryError: Boolean
+        get() = eventsErrorCode != null
 }
 
 private data class MapControlsState(
@@ -85,11 +99,18 @@ private data class MapControlsState(
     val allowSampleFallback: Boolean = false,
     val centerLat: Double = SaathSampleData.DEFAULT_CENTER_LAT,
     val centerLng: Double = SaathSampleData.DEFAULT_CENTER_LNG,
+    val isUsingFallbackLocation: Boolean = true,
     val locationPermissionGranted: Boolean = false,
     val locationLabel: String = "Preview city (approx. area)",
     val selectedMarker: MapMarkerItem? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
+    val eventsErrorCode: String? = null,
+    val eventsErrorMessage: String? = null,
+    val eventsRawDocCount: Int = 0,
+    val eventsSkippedMalformedCount: Int = 0,
+    val eventsFromCache: Boolean = false,
+    val isRefreshing: Boolean = false,
     val editEventError: String? = null,
     val isActionInProgress: Boolean = false
 )
@@ -141,6 +162,12 @@ class MapViewModel(
     private val _selectedEventBanner = MutableStateFlow<Bitmap?>(null)
     private val _selectedPersonAvatar = MutableStateFlow<Bitmap?>(null)
 
+    private var eventsStreamJob: Job? = null
+    private var activitiesStreamJob: Job? = null
+    private var peopleStreamJob: Job? = null
+    private var blockedStreamJob: Job? = null
+    private var lastFilterLogSignature: String = ""
+
     private var myAttendanceJob: Job? = null
     private var attendeesListJob: Job? = null
     private var invitationsJob: Job? = null
@@ -187,7 +214,17 @@ class MapViewModel(
         _loadFlags,
         _detailState
     ) { ctrl, streams, flags, detail ->
-        val events = streams.events.filter { it.hostId !in streams.blockedUserIds }
+        val eventFilterResult = EventDiscoveryFilter.filterEvents(
+            rawEvents = streams.events,
+            blockedUserIds = streams.blockedUserIds,
+            centerLat = ctrl.centerLat,
+            centerLng = ctrl.centerLng,
+            radiusKm = ctrl.distanceFilter.km,
+            selectedFilter = ctrl.selectedFilter,
+            selectedCategory = ctrl.selectedCategory,
+            searchQuery = ctrl.searchQuery
+        )
+        val events = eventFilterResult.eligibleEvents
         val activities = streams.activities.filter { act ->
             if (act.creatorId in streams.blockedUserIds) return@filter false
             val expMillis = act.expiresAt?.toDate()?.time
@@ -206,14 +243,36 @@ class MapViewModel(
         val showSampleActivities = ctrl.allowSampleFallback && activities.isEmpty() && (flags.activitiesLoaded || flags.activitiesError)
         val showSamplePeople = ctrl.allowSampleFallback && optedInLivePeople.isEmpty() && (flags.peopleLoaded || flags.peopleError)
 
-        val allEvents = if (showSampleEvents) SaathSampleData.sampleEvents else events
+        val effectiveEventMarkers = if (showSampleEvents) {
+            EventDiscoveryFilter.filterEvents(
+                rawEvents = SaathSampleData.sampleEvents,
+                blockedUserIds = emptySet(),
+                centerLat = ctrl.centerLat,
+                centerLng = ctrl.centerLng,
+                radiusKm = ctrl.distanceFilter.km,
+                selectedFilter = ctrl.selectedFilter,
+                selectedCategory = ctrl.selectedCategory,
+                searchQuery = ctrl.searchQuery
+            ).markers
+        } else {
+            eventFilterResult.markers
+        }
+
+        val stats = eventFilterResult.stats
+        if (flags.eventsLoaded) {
+            val sig = "${stats.totalReceived}|${stats.includedCount}|${stats.excludedNonPublic}|${stats.excludedBlocked}|${stats.excludedInvalidCoords}|${stats.excludedOutsideRadius}|${stats.excludedByLayer}|${stats.excludedByCategory}|${stats.excludedBySearch}|${ctrl.distanceFilter.km}|${ctrl.isUsingFallbackLocation}"
+            if (sig != lastFilterLogSignature) {
+                lastFilterLogSignature = sig
+                Log.i(
+                    DiscoveryRepository.DISCOVERY_LOG_TAG,
+                    "stage=discovery_filter returned=${stats.totalReceived} included=${stats.includedCount} excludedNonPublic=${stats.excludedNonPublic} excludedBlocked=${stats.excludedBlocked} excludedInvalidCoords=${stats.excludedInvalidCoords} excludedOutsideRadius=${stats.excludedOutsideRadius} excludedLayer=${stats.excludedByLayer} excludedCategory=${stats.excludedByCategory} excludedSearch=${stats.excludedBySearch} radiusKm=${ctrl.distanceFilter.km} fallbackCenter=${ctrl.isUsingFallbackLocation}"
+                )
+            }
+        }
+
         val allActivities = if (showSampleActivities) SaathSampleData.sampleActivities else activities
         val allPeople = if (showSamplePeople) SaathSampleData.sampleAvailablePeople else optedInLivePeople
 
-        val eventMarkers = allEvents.map { ev ->
-            val d = if (ev.sampleData) ev.distanceKm else LocationHelper.haversineKm(ctrl.centerLat, ctrl.centerLng, ev.coarseLat, ev.coarseLng)
-            MapMarkerItem.EventMarker(ev.copy(distanceKm = d))
-        }
         val activityMarkers = allActivities.map { act ->
             val d = if (act.sampleData) act.distanceKm else LocationHelper.haversineKm(ctrl.centerLat, ctrl.centerLng, act.coarseLat, act.coarseLng)
             MapMarkerItem.ActivityMarker(act.copy(distanceKm = d))
@@ -225,11 +284,11 @@ class MapViewModel(
                 MapMarkerItem.PersonMarker(p.copy(distanceKm = d))
             }
 
-        val combined = (eventMarkers + activityMarkers + peopleMarkers).filter { item ->
-            val matchesDistance = item.distanceKm <= ctrl.distanceFilter.km
+        val otherCombined = (activityMarkers + peopleMarkers).filter { item ->
+            val matchesDistance = item.distanceKm.isFinite() && item.distanceKm <= ctrl.distanceFilter.km
             val matchesLayer = when (ctrl.selectedFilter) {
                 MapFilterChip.ALL -> true
-                MapFilterChip.EVENTS -> item is MapMarkerItem.EventMarker
+                MapFilterChip.EVENTS -> false
                 MapFilterChip.COMPANY -> item is MapMarkerItem.ActivityMarker
                 MapFilterChip.AVAILABLE -> item is MapMarkerItem.PersonMarker
             }
@@ -238,7 +297,7 @@ class MapViewModel(
             } else {
                 val catName = ctrl.selectedCategory.name
                 when (item) {
-                    is MapMarkerItem.EventMarker -> item.event.category.equals(catName, ignoreCase = true)
+                    is MapMarkerItem.EventMarker -> false
                     is MapMarkerItem.ActivityMarker -> item.activity.category.equals(catName, ignoreCase = true)
                     is MapMarkerItem.PersonMarker -> item.availability.mood.equals(catName, ignoreCase = true) ||
                         item.availability.mood.equals(ctrl.selectedCategory.label, ignoreCase = true)
@@ -249,9 +308,7 @@ class MapViewModel(
                 item.title.contains(q, ignoreCase = true) ||
                 item.categoryName.contains(q, ignoreCase = true) ||
                 when (item) {
-                    is MapMarkerItem.EventMarker -> item.event.areaLabel.contains(q, ignoreCase = true) ||
-                        item.event.description.contains(q, ignoreCase = true) ||
-                        item.event.hostName.contains(q, ignoreCase = true)
+                    is MapMarkerItem.EventMarker -> false
                     is MapMarkerItem.ActivityMarker -> item.activity.areaLabel.contains(q, ignoreCase = true) ||
                         item.activity.description.contains(q, ignoreCase = true) ||
                         item.activity.creatorName.contains(q, ignoreCase = true)
@@ -260,7 +317,10 @@ class MapViewModel(
                         item.availability.note.contains(q, ignoreCase = true)
                 }
             matchesDistance && matchesLayer && matchesCategory && matchesQuery
-        }.sortedBy { it.distanceKm }
+        }
+
+        // Single source of truth: Map view and List view both render this exact filtered list.
+        val combined = (effectiveEventMarkers + otherCombined).sortedBy { it.distanceKm }
 
         val anySampleShown = combined.any {
             when (it) {
@@ -298,12 +358,23 @@ class MapViewModel(
             usingSampleData = anySampleShown,
             centerLat = ctrl.centerLat,
             centerLng = ctrl.centerLng,
+            isUsingFallbackLocation = ctrl.isUsingFallbackLocation,
             locationPermissionGranted = ctrl.locationPermissionGranted,
             locationLabel = ctrl.locationLabel,
             isLoading = flags.isLoading,
+            isRefreshing = ctrl.isRefreshing,
             errorMessage = ctrl.errorMessage,
             statusMessage = ctrl.statusMessage,
             liveEventsCount = events.size,
+            eventsReturnedCount = stats.totalReceived,
+            eventsRawDocCount = ctrl.eventsRawDocCount,
+            eventsSkippedMalformedCount = ctrl.eventsSkippedMalformedCount,
+            eventsFromCache = ctrl.eventsFromCache,
+            eventsOutsideRadiusCount = stats.excludedOutsideRadius,
+            eventsExcludedInvalidCoords = stats.excludedInvalidCoords,
+            eventsExcludedBlocked = stats.excludedBlocked,
+            eventsErrorCode = ctrl.eventsErrorCode,
+            eventsErrorMessage = ctrl.eventsErrorMessage,
             liveActivitiesCount = activities.size,
             livePeopleCount = optedInLivePeople.size,
             markers = combined,
@@ -342,15 +413,28 @@ class MapViewModel(
     }
 
     private fun observeLiveCollections() {
-        viewModelScope.launch {
-            discoveryRepository.observePublicEvents()
+        eventsStreamJob?.cancel()
+        activitiesStreamJob?.cancel()
+        peopleStreamJob?.cancel()
+        blockedStreamJob?.cancel()
+
+        eventsStreamJob = viewModelScope.launch {
+            discoveryRepository.observePublicEventsWithMeta()
                 .catch { error -> handleStreamError("events", error) }
-                .collect {
-                    _liveEvents.value = it
+                .collect { snapshotResult ->
+                    _liveEvents.value = snapshotResult.events
                     _loadFlags.value = _loadFlags.value.copy(eventsLoaded = true, eventsError = false)
+                    _controls.value = _controls.value.copy(
+                        eventsErrorCode = null,
+                        eventsErrorMessage = null,
+                        eventsRawDocCount = snapshotResult.rawDocCount,
+                        eventsSkippedMalformedCount = snapshotResult.skippedMalformedCount,
+                        eventsFromCache = snapshotResult.fromCache,
+                        isRefreshing = false
+                    )
                 }
         }
-        viewModelScope.launch {
+        activitiesStreamJob = viewModelScope.launch {
             discoveryRepository.observeOpenActivities()
                 .catch { error -> handleStreamError("activities", error) }
                 .collect {
@@ -358,7 +442,7 @@ class MapViewModel(
                     _loadFlags.value = _loadFlags.value.copy(activitiesLoaded = true, activitiesError = false)
                 }
         }
-        viewModelScope.launch {
+        peopleStreamJob = viewModelScope.launch {
             discoveryRepository.observeOptedInPeople()
                 .catch { error -> handleStreamError("userAvailability", error) }
                 .collect {
@@ -367,7 +451,7 @@ class MapViewModel(
                 }
         }
         if (currentUserId.isNotBlank()) {
-            viewModelScope.launch {
+            blockedStreamJob = viewModelScope.launch {
                 userRepository.observeBlockedUsers(currentUserId)
                     .catch { error -> Log.w(TAG, "Error observing blocked users", error) }
                     .collect { list ->
@@ -377,21 +461,55 @@ class MapViewModel(
         }
     }
 
+    /**
+     * Cancels and re-subscribes all live Firestore discovery listeners.
+     * Clears prior error state so transient network/permission failures can recover cleanly.
+     */
+    fun refreshDiscovery() {
+        Log.i(DiscoveryRepository.DISCOVERY_LOG_TAG, "stage=discovery_manual_refresh")
+        lastFilterLogSignature = ""
+        _controls.value = _controls.value.copy(
+            isRefreshing = true,
+            errorMessage = null,
+            eventsErrorCode = null,
+            eventsErrorMessage = null,
+            eventsRawDocCount = 0,
+            eventsSkippedMalformedCount = 0,
+            eventsFromCache = false
+        )
+        _loadFlags.value = DiscoveryLoadFlags()
+        observeLiveCollections()
+    }
+
     private fun handleStreamError(collection: String, error: Throwable) {
         val firestoreError = generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
         if (firestoreError == null && error is CancellationException) throw error
         val root = firestoreError ?: error
-        Log.w(TAG, "Stream error on $collection", root)
+        val errorCode = firestoreError?.code?.name ?: "UNKNOWN"
+        Log.e(
+            DiscoveryRepository.DISCOVERY_LOG_TAG,
+            "stage=discovery_stream_error collection=$collection firestoreCode=$errorCode errorClass=${root.javaClass.simpleName}"
+        )
         _loadFlags.value = when (collection) {
             "events" -> _loadFlags.value.copy(eventsError = true)
             "activities" -> _loadFlags.value.copy(activitiesError = true)
             "userAvailability" -> _loadFlags.value.copy(peopleError = true)
             else -> _loadFlags.value
         }
+        val friendly = friendlyFirestoreErrorMessage(
+            root,
+            "Some live discovery data could not be loaded right now ($errorCode)."
+        )
+        if (collection == "events") {
+            _liveEvents.value = emptyList()
+        }
         _controls.value = _controls.value.copy(
-            errorMessage = "Some live discovery data could not be loaded right now."
+            isRefreshing = false,
+            errorMessage = friendly,
+            eventsErrorCode = if (collection == "events") errorCode else _controls.value.eventsErrorCode,
+            eventsErrorMessage = if (collection == "events") friendly else _controls.value.eventsErrorMessage
         )
     }
 
@@ -535,6 +653,7 @@ class MapViewModel(
             locationPermissionGranted = granted,
             centerLat = coarse?.lat ?: _controls.value.centerLat,
             centerLng = coarse?.lng ?: _controls.value.centerLng,
+            isUsingFallbackLocation = if (coarse != null) false else _controls.value.isUsingFallbackLocation,
             locationLabel = coarse?.label ?: if (granted) "Approx. area active" else "Location off • Preview city"
         )
     }

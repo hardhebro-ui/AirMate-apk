@@ -206,6 +206,10 @@ class ProfileViewModel(
                 .catch { error ->
                     val fs = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
                     if (fs == null && error is CancellationException) throw error
+                    Log.e(
+                        DiscoveryRepository.DISCOVERY_LOG_TAG,
+                        "stage=hosted_events_error firestoreCode=${fs?.code?.name ?: "UNKNOWN"} errorClass=${(fs ?: error).javaClass.simpleName}"
+                    )
                     Log.w("ProfileVM", "Error observing hosted events", fs ?: error)
                 }
                 .collect { _hostedEvents.value = it }
