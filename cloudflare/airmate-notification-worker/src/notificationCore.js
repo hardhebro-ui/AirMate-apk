@@ -25,6 +25,8 @@ const TERMINAL_OR_ACTIVE_STATUSES = new Set([
   "IN_FLIGHT",
 ]);
 
+const STALE_IN_FLIGHT_MS = 5 * 60_000;
+
 const ALLOWED_TYPES = new Set([
   "EVENT",
   "MEETUP",
@@ -172,7 +174,16 @@ async function claimDeliverySlot(firestore, dedupeKey, metadata, now) {
   }
   const status = String((existing.data && existing.data.status) || "SENT");
   if (TERMINAL_OR_ACTIVE_STATUSES.has(status)) {
-    return { claimed: false, previousStatus: status };
+    if (status === "IN_FLIGHT") {
+      const updatedAtRaw = existing.data && existing.data.updatedAt;
+      const updatedAtMs = updatedAtRaw ? Date.parse(String(updatedAtRaw)) : NaN;
+      const isStale = Number.isFinite(updatedAtMs) && now.getTime() - updatedAtMs > STALE_IN_FLIGHT_MS;
+      if (!isStale) {
+        return { claimed: false, previousStatus: status };
+      }
+    } else {
+      return { claimed: false, previousStatus: status };
+    }
   }
 
   // Reclaim RETRYABLE_ERROR using optimistic concurrency (updateTime precondition).
@@ -260,75 +271,132 @@ export async function deliverVerifiedNotification({
     };
   }
 
-  const record = buildNotificationRecord({ ...event, dedupeKey }, now);
-  // Atomic create prevents duplicate Notification Center records even on concurrent retries.
-  await firestore.createNotificationAtomic(dedupeKey, record);
+  let notificationWritten = false;
+  try {
+    const record = buildNotificationRecord({ ...event, dedupeKey }, now);
+    // Atomic create prevents duplicate Notification Center records even on concurrent retries.
+    await firestore.createNotificationAtomic(dedupeKey, record);
+    notificationWritten = true;
 
-  const tokenDocs = await firestore.listFcmTokens(recipientId, 10);
-  const seenTokens = new Set();
-  const tokenEntries = [];
-  for (const doc of tokenDocs) {
-    const token = doc.data && typeof doc.data.token === "string" ? doc.data.token.trim() : "";
-    if (token.length >= 10 && !seenTokens.has(token)) {
-      seenTokens.add(token);
-      tokenEntries.push({ docId: doc.id, token });
+    const tokenDocs = await firestore.listFcmTokens(recipientId, 10);
+    const seenTokens = new Set();
+    const tokenEntries = [];
+    for (const doc of tokenDocs) {
+      const token = doc.data && typeof doc.data.token === "string" ? doc.data.token.trim() : "";
+      if (token.length >= 10 && !seenTokens.has(token)) {
+        seenTokens.add(token);
+        tokenEntries.push({ docId: doc.id, token });
+      }
     }
-  }
 
-  if (tokenEntries.length === 0) {
-    await firestore.patchDeliveryLog(dedupeKey, {
-      status: "NO_TOKENS",
-      successCount: 0,
-      failureCount: 0,
-      prunedTokenCount: 0,
-      updatedAt: nowProvider(),
+    if (tokenEntries.length === 0) {
+      await firestore.patchDeliveryLog(dedupeKey, {
+        status: "NO_TOKENS",
+        successCount: 0,
+        failureCount: 0,
+        prunedTokenCount: 0,
+        tokenCount: 0,
+        updatedAt: nowProvider(),
+      });
+      console.warn(
+        JSON.stringify({
+          event: "fcm_no_tokens",
+          type: record.type,
+          category: record.category || "",
+          dedupeKey,
+          notificationWritten: true,
+        })
+      );
+      return {
+        status: "NO_TOKENS",
+        dedupeKey,
+        notificationWritten: true,
+        tokenCount: 0,
+        successCount: 0,
+        failureCount: 0,
+        errorCodes: ["NO_TOKENS"],
+      };
+    }
+
+    const sendResult = await sendFcmMulticast({
+      projectId,
+      accessToken,
+      tokenEntries,
+      record,
+      channelId: channelIdForType(record.type),
+      dedupeKey,
+      fetchFn,
     });
-    return { status: "NO_TOKENS", dedupeKey, notificationWritten: true };
-  }
 
-  const sendResult = await sendFcmMulticast({
-    projectId,
-    accessToken,
-    tokenEntries,
-    record,
-    channelId: channelIdForType(record.type),
-    dedupeKey,
-    fetchFn,
-  });
-
-  if (sendResult.staleDocIds.length > 0) {
-    await Promise.all(
-      sendResult.staleDocIds.map((docId) => firestore.deleteFcmToken(recipientId, docId))
-    );
-  }
-
-  let finalStatus = "SENT";
-  if (sendResult.failureCount > 0) {
-    if (sendResult.successCount > 0) {
-      finalStatus = "PARTIAL_FAILURE";
-    } else if (sendResult.hadRetryableFailure) {
-      finalStatus = "RETRYABLE_ERROR";
-    } else {
-      finalStatus = "FAILED";
+    if (sendResult.staleDocIds.length > 0) {
+      await Promise.all(
+        sendResult.staleDocIds.map((docId) => firestore.deleteFcmToken(recipientId, docId))
+      );
     }
+
+    let finalStatus = "SENT";
+    if (sendResult.failureCount > 0) {
+      if (sendResult.successCount > 0) {
+        finalStatus = "PARTIAL_FAILURE";
+      } else if (sendResult.hadRetryableFailure) {
+        finalStatus = "RETRYABLE_ERROR";
+      } else {
+        finalStatus = "FAILED";
+      }
+    }
+
+    const safeErrorCodes = Array.isArray(sendResult.errorCodes) ? sendResult.errorCodes : [];
+    const logPatch = {
+      status: finalStatus,
+      successCount: sendResult.successCount,
+      failureCount: sendResult.failureCount,
+      prunedTokenCount: sendResult.staleDocIds.length,
+      tokenCount: tokenEntries.length,
+      updatedAt: nowProvider(),
+    };
+    if (safeErrorCodes.length > 0) {
+      logPatch.lastErrorCode = safeErrorCodes[0];
+    }
+    await firestore.patchDeliveryLog(dedupeKey, logPatch);
+
+    console.log(
+      JSON.stringify({
+        event: "fcm_send_result",
+        type: record.type,
+        category: record.category || "",
+        status: finalStatus,
+        tokenCount: tokenEntries.length,
+        successCount: sendResult.successCount,
+        failureCount: sendResult.failureCount,
+        prunedTokenCount: sendResult.staleDocIds.length,
+        errorCodes: safeErrorCodes,
+      })
+    );
+
+    return {
+      status: finalStatus,
+      dedupeKey,
+      notificationWritten: true,
+      tokenCount: tokenEntries.length,
+      successCount: sendResult.successCount,
+      failureCount: sendResult.failureCount,
+      prunedTokenCount: sendResult.staleDocIds.length,
+      ...(safeErrorCodes.length > 0 ? { errorCodes: safeErrorCodes } : {}),
+      retryable: finalStatus === "RETRYABLE_ERROR",
+    };
+  } catch (err) {
+    const safeCode =
+      (err && typeof err.errorCode === "string" && err.errorCode) ||
+      (err && Number.isInteger(err.status) ? `HTTP_${err.status}` : "INTERNAL_ERROR");
+    try {
+      await firestore.patchDeliveryLog(dedupeKey, {
+        status: "RETRYABLE_ERROR",
+        lastErrorCode: safeCode.slice(0, 48),
+        updatedAt: nowProvider(),
+      });
+    } catch {
+      // Do not mask the primary error if rollback patch also fails.
+    }
+    throw err;
   }
-
-  await firestore.patchDeliveryLog(dedupeKey, {
-    status: finalStatus,
-    successCount: sendResult.successCount,
-    failureCount: sendResult.failureCount,
-    prunedTokenCount: sendResult.staleDocIds.length,
-    tokenCount: tokenEntries.length,
-    updatedAt: nowProvider(),
-  });
-
-  return {
-    status: finalStatus,
-    dedupeKey,
-    notificationWritten: true,
-    successCount: sendResult.successCount,
-    failureCount: sendResult.failureCount,
-    prunedTokenCount: sendResult.staleDocIds.length,
-    retryable: finalStatus === "RETRYABLE_ERROR",
-  };
 }

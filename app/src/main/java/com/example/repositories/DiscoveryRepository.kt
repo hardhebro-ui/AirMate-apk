@@ -526,11 +526,28 @@ class DiscoveryRepository(
                 desiredStatus
             }.await()
 
-            notificationDispatcher?.dispatchAsync(
-                eventType = DispatchEventType.EVENT_JOIN,
-                sourceIds = mapOf("eventId" to event.id),
-                idempotencyKey = "join_${event.id}_${uid}_$resultingStatus"
+            val joinKey = com.example.notifications.NotificationDispatchLogic.buildEventJoinIdempotencyKey(
+                eventId = event.id,
+                actorUid = uid,
+                resultingStatus = resultingStatus,
+                attemptMillis = System.currentTimeMillis()
             )
+            if (notificationDispatcher != null) {
+                android.util.Log.i(
+                    "AirMateNotifDispatch",
+                    "stage=event_join_committed status=$resultingStatus invoking_dispatch=true"
+                )
+                notificationDispatcher.dispatchAsync(
+                    eventType = DispatchEventType.EVENT_JOIN,
+                    sourceIds = mapOf("eventId" to event.id),
+                    idempotencyKey = joinKey
+                )
+            } else {
+                android.util.Log.w(
+                    "AirMateNotifDispatch",
+                    "stage=event_join_committed status=$resultingStatus invoking_dispatch=false reason=null_dispatcher"
+                )
+            }
 
             Result.success(resultingStatus)
         } catch (e: CancellationException) {

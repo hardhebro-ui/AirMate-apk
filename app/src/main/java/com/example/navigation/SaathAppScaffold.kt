@@ -284,7 +284,7 @@ fun SaathAppScaffold(
     ) { granted ->
         onMarkNotificationPrompted()
         if (granted) {
-            scope.launch { FcmTokenManager.syncCurrentTokenForUser(context, user.uid) }
+            scope.launch { FcmTokenManager.syncCurrentTokenForUser(context, user.uid, force = true) }
         }
     }
 
@@ -320,6 +320,7 @@ fun SaathAppScaffold(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 updateViewModel.onHostResumed()
+                scope.launch { FcmTokenManager.syncCurrentTokenForUser(context, user.uid) }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

@@ -63,13 +63,14 @@ class NotificationDispatchWorker(
             idempotencyKey = idempotencyKey
         )
 
-        val statusCode = try {
+        val httpResult = try {
             NotificationDispatchHttpClient.postDispatch(
                 endpoint = endpoint,
                 idToken = idToken,
                 jsonPayload = NotificationDispatchLogic.toSafeJsonPayload(request)
             )
         } catch (_: IOException) {
+            Log.w(TAG, "stage=worker_io_error event=${eventType.name} attempt=$runAttemptCount")
             return if (runAttemptCount < NotificationDispatchLogic.MAX_RETRY_ATTEMPTS) {
                 Result.retry()
             } else {
@@ -77,12 +78,26 @@ class NotificationDispatchWorker(
             }
         }
 
+        val summary = NotificationDispatchLogic.parseSafeDispatchSummary(
+            httpResult.statusCode,
+            httpResult.bodyPreview
+        )
         return when {
-            statusCode in 200..299 -> Result.success()
-            NotificationDispatchLogic.shouldRetryHttpStatus(statusCode) &&
-                runAttemptCount < NotificationDispatchLogic.MAX_RETRY_ATTEMPTS -> Result.retry()
+            httpResult.statusCode in 200..299 -> {
+                if (summary.contains("NO_TOKENS") || summary.contains("FAILED") || summary.contains("PARTIAL_FAILURE")) {
+                    Log.w(TAG, "stage=worker_attention event=${eventType.name} attempt=$runAttemptCount $summary")
+                } else {
+                    Log.i(TAG, "stage=worker_ok event=${eventType.name} attempt=$runAttemptCount $summary")
+                }
+                Result.success()
+            }
+            NotificationDispatchLogic.shouldRetryHttpStatus(httpResult.statusCode) &&
+                runAttemptCount < NotificationDispatchLogic.MAX_RETRY_ATTEMPTS -> {
+                Log.w(TAG, "stage=worker_retry event=${eventType.name} attempt=$runAttemptCount $summary")
+                Result.retry()
+            }
             else -> {
-                Log.w(TAG, "Notification dispatch stopped (HTTP $statusCode, event=${eventType.name})")
+                Log.w(TAG, "stage=worker_stopped event=${eventType.name} attempt=$runAttemptCount $summary")
                 Result.failure()
             }
         }

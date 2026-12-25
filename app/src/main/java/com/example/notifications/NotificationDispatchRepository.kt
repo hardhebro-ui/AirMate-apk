@@ -23,11 +23,17 @@ import java.net.URL
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal data class DispatchHttpResult(
+    val statusCode: Int,
+    val bodyPreview: String
+)
+
 internal object NotificationDispatchHttpClient {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 10_000
+    private const val MAX_PREVIEW_BYTES = 1024
 
-    fun postDispatch(endpoint: String, idToken: String, jsonPayload: String): Int {
+    fun postDispatch(endpoint: String, idToken: String, jsonPayload: String): DispatchHttpResult {
         val connection = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = CONNECT_TIMEOUT_MS
@@ -37,6 +43,7 @@ internal object NotificationDispatchHttpClient {
             setRequestProperty("Authorization", "Bearer $idToken")
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "application/json")
+            setRequestProperty("User-Agent", "AirMate-Android")
         }
         return try {
             val bytes = jsonPayload.toByteArray(Charsets.UTF_8)
@@ -45,7 +52,23 @@ internal object NotificationDispatchHttpClient {
                 os.write(bytes)
                 os.flush()
             }
-            connection.responseCode
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val preview = try {
+                stream?.use { input ->
+                    val buffer = ByteArray(MAX_PREVIEW_BYTES)
+                    var total = 0
+                    while (total < MAX_PREVIEW_BYTES) {
+                        val read = input.read(buffer, total, MAX_PREVIEW_BYTES - total)
+                        if (read <= 0) break
+                        total += read
+                    }
+                    if (total > 0) String(buffer, 0, total, Charsets.UTF_8) else ""
+                }.orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            DispatchHttpResult(statusCode = code, bodyPreview = preview)
         } finally {
             connection.disconnect()
         }
@@ -59,8 +82,9 @@ internal object NotificationDispatchHttpClient {
  * - Never blocks or reverts the user's primary Firestore action.
  * - Sends only allowlisted event types, source document IDs, and deterministic idempotency keys.
  * - Enqueues WorkManager retry with exponential backoff only on transient network/5xx/429 failures.
+ * - Refreshes the Firebase ID token once if a cached token returns HTTP 401.
  * - Degrades safely with a single configuration warning when AIRMATE_NOTIFICATION_WORKER_URL is unconfigured or invalid.
- * - Never logs Firebase ID tokens or raw credentials.
+ * - Never logs Firebase ID tokens, FCM registration tokens, or raw credentials.
  */
 class NotificationDispatchRepository(
     context: Context,
@@ -79,17 +103,22 @@ class NotificationDispatchRepository(
         val endpoint = NotificationDispatchLogic.buildDispatchEndpoint(workerBaseUrlProvider())
         if (endpoint == null) {
             if (missingUrlWarningLogged.compareAndSet(false, true)) {
-                Log.w(TAG, "Push notification dispatch disabled: Worker URL is missing or invalid.")
+                Log.w(TAG, "stage=config_missing Push notification dispatch disabled: Worker URL is missing or invalid.")
             }
             return
         }
 
-        val actorUid = auth.currentUser?.uid ?: return
+        val actorUid = auth.currentUser?.uid ?: run {
+            Log.w(TAG, "stage=auth_missing Skipping dispatch (${eventType.name}): no signed-in user.")
+            return
+        }
         val request = NotificationDispatchRequest(
             eventType = eventType,
             sourceIds = sourceIds,
             idempotencyKey = NotificationDispatchLogic.sanitizeIdempotencyKey(idempotencyKey)
         )
+
+        Log.i(TAG, "stage=dispatch_invoked event=${eventType.name}")
 
         scope.launch {
             try {
@@ -97,7 +126,7 @@ class NotificationDispatchRepository(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w(TAG, "Notification dispatch skipped (${eventType.name}): ${e.javaClass.simpleName}")
+                Log.w(TAG, "stage=dispatch_exception event=${eventType.name} err=${e.javaClass.simpleName}")
             }
         }
     }
@@ -113,31 +142,68 @@ class NotificationDispatchRepository(
         val idToken = try {
             user.getIdToken(false).await()?.token
         } catch (_: IOException) {
+            Log.w(TAG, "stage=token_io_error event=${request.eventType.name}; enqueueing retry")
             enqueueRetry(actorUid, request)
             return
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "stage=token_error event=${request.eventType.name} err=${e.javaClass.simpleName}")
             return
         }
-        if (idToken.isNullOrBlank()) return
+        if (idToken.isNullOrBlank()) {
+            Log.w(TAG, "stage=token_empty event=${request.eventType.name}")
+            return
+        }
 
-        val statusCode = try {
+        val jsonPayload = NotificationDispatchLogic.toSafeJsonPayload(request)
+        var result = try {
             NotificationDispatchHttpClient.postDispatch(
                 endpoint = endpoint,
                 idToken = idToken,
-                jsonPayload = NotificationDispatchLogic.toSafeJsonPayload(request)
+                jsonPayload = jsonPayload
             )
         } catch (_: IOException) {
+            Log.w(TAG, "stage=network_io_error event=${request.eventType.name}; enqueueing retry")
             enqueueRetry(actorUid, request)
             return
         }
 
+        // Single forced refresh retry if a cached Firebase ID token was rejected as 401.
+        if (result.statusCode == 401) {
+            val refreshedUser = auth.currentUser
+            if (refreshedUser != null && refreshedUser.uid == actorUid) {
+                val refreshedToken = runCatching { refreshedUser.getIdToken(true).await()?.token }.getOrNull()
+                if (!refreshedToken.isNullOrBlank()) {
+                    Log.i(TAG, "stage=token_refresh_retry event=${request.eventType.name}")
+                    result = try {
+                        NotificationDispatchHttpClient.postDispatch(
+                            endpoint = endpoint,
+                            idToken = refreshedToken,
+                            jsonPayload = jsonPayload
+                        )
+                    } catch (_: IOException) {
+                        Log.w(TAG, "stage=network_io_error_after_refresh event=${request.eventType.name}; enqueueing retry")
+                        enqueueRetry(actorUid, request)
+                        return
+                    }
+                }
+            }
+        }
+
+        val summary = NotificationDispatchLogic.parseSafeDispatchSummary(result.statusCode, result.bodyPreview)
         when {
-            statusCode in 200..299 -> Unit
-            NotificationDispatchLogic.shouldRetryHttpStatus(statusCode) -> {
+            result.statusCode in 200..299 -> {
+                if (summary.contains("NO_TOKENS") || summary.contains("FAILED") || summary.contains("PARTIAL_FAILURE")) {
+                    Log.w(TAG, "stage=worker_attention event=${request.eventType.name} $summary")
+                } else {
+                    Log.i(TAG, "stage=worker_ok event=${request.eventType.name} $summary")
+                }
+            }
+            NotificationDispatchLogic.shouldRetryHttpStatus(result.statusCode) -> {
+                Log.w(TAG, "stage=worker_retryable event=${request.eventType.name} $summary; enqueueing retry")
                 enqueueRetry(actorUid, request)
             }
             else -> {
-                Log.w(TAG, "Permanent dispatch rejection (HTTP $statusCode, event=${request.eventType.name})")
+                Log.w(TAG, "stage=worker_rejected event=${request.eventType.name} $summary")
             }
         }
     }

@@ -105,7 +105,12 @@ function summarizeOutcomes(outcomes) {
     outcomes: outcomes.map((o) => ({
       status: o.status,
       dedupeKey: o.dedupeKey,
+      ...(typeof o.tokenCount === "number" ? { tokenCount: o.tokenCount } : {}),
+      ...(o.notificationWritten === true ? { notificationWritten: true } : {}),
       ...(o.prunedTokenCount ? { prunedTokenCount: o.prunedTokenCount } : {}),
+      ...(Array.isArray(o.errorCodes) && o.errorCodes.length > 0
+        ? { errorCodes: o.errorCodes }
+        : {}),
     })),
   };
 }

@@ -81,6 +81,19 @@ function docIdFromName(name) {
   return idx >= 0 ? name.slice(idx + 1) : name;
 }
 
+async function extractSafeGoogleErrorCode(res) {
+  try {
+    const json = await res.json();
+    const status = json && json.error && typeof json.error.status === "string"
+      ? json.error.status.replace(/[^A-Z0-9_]/gi, "_").slice(0, 48)
+      : "";
+    if (status) return status;
+  } catch {
+    // Non-JSON error body
+  }
+  return `HTTP_${res.status}`;
+}
+
 export class FirestoreRestClient {
   constructor({ projectId, databaseId = "(default)", accessToken, fetchFn = fetch }) {
     if (!projectId) throw new Error("Missing FIREBASE_PROJECT_ID");
@@ -108,8 +121,10 @@ export class FirestoreRestClient {
     });
     if (res.status === 404) return null;
     if (!res.ok) {
-      const err = new Error(`Firestore read failed (HTTP ${res.status})`);
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore read failed (HTTP ${res.status}, ${errorCode})`);
       err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
       throw err;
     }
     const json = await res.json();
@@ -132,8 +147,10 @@ export class FirestoreRestClient {
       return { created: false, conflict: true };
     }
     if (!res.ok) {
-      const err = new Error(`Firestore create failed (HTTP ${res.status})`);
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore create failed (HTTP ${res.status}, ${errorCode})`);
       err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
       throw err;
     }
     const json = await res.json();
@@ -164,8 +181,10 @@ export class FirestoreRestClient {
       }
     }
     if (!res.ok) {
-      const err = new Error(`Firestore patch failed (HTTP ${res.status})`);
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore patch failed (HTTP ${res.status}, ${errorCode})`);
       err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
       throw err;
     }
     return { updated: true, conflict: false };
@@ -178,8 +197,10 @@ export class FirestoreRestClient {
     });
     if (res.status === 404) return false;
     if (!res.ok) {
-      const err = new Error(`Firestore delete failed (HTTP ${res.status})`);
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore delete failed (HTTP ${res.status}, ${errorCode})`);
       err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
       throw err;
     }
     return true;
@@ -243,8 +264,10 @@ export class FirestoreRestClient {
       body: JSON.stringify(body),
     });
     if (!res.ok) {
-      const err = new Error(`Firestore attendee query failed (HTTP ${res.status})`);
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore attendee query failed (HTTP ${res.status}, ${errorCode})`);
       err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
       throw err;
     }
     const rows = await res.json();
@@ -314,8 +337,10 @@ export class FirestoreRestClient {
     );
     if (res.status === 404) return [];
     if (!res.ok) {
-      const err = new Error(`Firestore token list failed (HTTP ${res.status})`);
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore token list failed (HTTP ${res.status}, ${errorCode})`);
       err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
       throw err;
     }
     const json = await res.json();

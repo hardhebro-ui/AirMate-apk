@@ -33,27 +33,39 @@ class AirMateMessagingService : FirebaseMessagingService() {
         super.onMessageReceived(message)
         NotificationChannels.ensureCreated(applicationContext)
 
+        val data = message.data
+        val type = data["type"]
+        val channelId = message.notification?.channelId
+            ?: NotificationLogic.channelIdForType(type)
+
+        Log.i(
+            "AirMateFcm",
+            "stage=fcm_received type=${type ?: "unknown"} channel=$channelId targetType=${data["targetType"] ?: "none"} hasNotification=${message.notification != null}"
+        )
+
+        val manager = NotificationManagerCompat.from(applicationContext)
+        if (!manager.areNotificationsEnabled()) {
+            Log.i("AirMateFcm", "stage=fcm_display_skipped reason=system_notifications_disabled")
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 applicationContext,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                Log.i("AirMateFcm", "Notification skipped: POST_NOTIFICATIONS not granted")
+                Log.i("AirMateFcm", "stage=fcm_display_skipped reason=post_notifications_not_granted")
                 return
             }
         }
 
-        val data = message.data
         val title = message.notification?.title
             ?: data["title"]
             ?: "AirMate"
         val body = message.notification?.body
             ?: data["body"]
             ?: "You have a new update."
-        val type = data["type"]
-        val channelId = message.notification?.channelId
-            ?: NotificationLogic.channelIdForType(type)
 
         val tapPayload = NotificationLogic.payloadFromDataMap(data)
         val intent = Intent(applicationContext, MainActivity::class.java).apply {
@@ -95,9 +107,10 @@ class AirMateMessagingService : FirebaseMessagingService() {
             .build()
 
         try {
-            NotificationManagerCompat.from(applicationContext).notify(notificationId, notification)
+            manager.notify(notificationId, notification)
+            Log.i("AirMateFcm", "stage=fcm_displayed channel=$channelId notificationId=$notificationId")
         } catch (se: SecurityException) {
-            Log.w("AirMateFcm", "SecurityException posting notification", se)
+            Log.w("AirMateFcm", "stage=fcm_display_failed reason=security_exception", se)
         }
     }
 

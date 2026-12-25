@@ -122,4 +122,57 @@ class NotificationDispatchLogicTest {
         val decoded = NotificationDispatchLogic.decodeSourceIds(encoded)
         assertEquals(orig, decoded)
     }
+
+    @Test
+    fun buildEventJoinIdempotencyKey_distinguishesRejoinAndStaysSafeAndBounded() {
+        val k1 = NotificationDispatchLogic.buildEventJoinIdempotencyKey(
+            eventId = "ev_123",
+            actorUid = "uid_bob",
+            resultingStatus = "approved",
+            attemptMillis = 1700000001000L
+        )
+        val k1Retry = NotificationDispatchLogic.buildEventJoinIdempotencyKey(
+            eventId = "ev_123",
+            actorUid = "uid_bob",
+            resultingStatus = "approved",
+            attemptMillis = 1700000001000L
+        )
+        val k2Rejoin = NotificationDispatchLogic.buildEventJoinIdempotencyKey(
+            eventId = "ev_123",
+            actorUid = "uid_bob",
+            resultingStatus = "approved",
+            attemptMillis = 1700000050000L
+        )
+        assertEquals(k1, k1Retry)
+        assertNotEquals(k1, k2Rejoin)
+        assertTrue(k1.length <= 128)
+        assertTrue(k1.matches(Regex("^[a-zA-Z0-9_:-]{1,128}$")))
+    }
+
+    @Test
+    fun parseSafeDispatchSummary_extractsSafeStatusesAndErrorCodesWithoutSecrets() {
+        val okNoTokens = NotificationDispatchLogic.parseSafeDispatchSummary(
+            200,
+            """{"ok":true,"outcomes":[{"status":"NO_TOKENS","tokenCount":0,"errorCodes":["NO_TOKENS"]}]}"""
+        )
+        assertTrue(okNoTokens.contains("http=200"))
+        assertTrue(okNoTokens.contains("outcomes=NO_TOKENS"))
+        assertTrue(okNoTokens.contains("tokens=0"))
+        assertTrue(okNoTokens.contains("errorCodes=NO_TOKENS"))
+
+        val fcmFail = NotificationDispatchLogic.parseSafeDispatchSummary(
+            200,
+            """{"ok":true,"outcomes":[{"status":"FAILED","tokenCount":1,"errorCodes":["PERMISSION_DENIED"]}]}"""
+        )
+        assertTrue(fcmFail.contains("outcomes=FAILED"))
+        assertTrue(fcmFail.contains("errorCodes=PERMISSION_DENIED"))
+
+        val backendErr = NotificationDispatchLogic.parseSafeDispatchSummary(
+            502,
+            """{"ok":false,"error":"Firestore read failed","errorCode":"PERMISSION_DENIED","token":"SUPER_SECRET"}"""
+        )
+        assertTrue(backendErr.contains("http=502"))
+        assertTrue(backendErr.contains("errorCode=PERMISSION_DENIED"))
+        assertFalse(backendErr.contains("SUPER_SECRET"))
+    }
 }

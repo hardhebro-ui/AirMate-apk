@@ -28,6 +28,7 @@ function base64UrlEncodeJson(obj) {
 
 function pemToArrayBuffer(pem) {
   const cleaned = String(pem || "")
+    .replace(/\\n/g, "\n")
     .replace(/-----BEGIN PRIVATE KEY-----/g, "")
     .replace(/-----END PRIVATE KEY-----/g, "")
     .replace(/\s+/g, "");
@@ -127,7 +128,18 @@ export async function getGoogleAccessToken({
   });
 
   if (!res.ok) {
-    throw new Error(`Google OAuth token exchange failed (HTTP ${res.status})`);
+    let oauthCode = `HTTP_${res.status}`;
+    try {
+      const errJson = await res.json();
+      if (errJson && typeof errJson.error === "string") {
+        oauthCode = errJson.error.replace(/[^a-zA-Z0-9_]/g, "_").slice(0, 48);
+      }
+    } catch {
+      // Non-JSON OAuth error response
+    }
+    const err = new Error(`Google OAuth token exchange failed (${oauthCode})`);
+    err.errorCode = oauthCode;
+    throw err;
   }
   const data = await res.json();
   if (!data || typeof data.access_token !== "string" || !data.access_token) {

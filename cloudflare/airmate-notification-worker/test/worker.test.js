@@ -685,3 +685,289 @@ test("FirestoreRestClient maps HTTP 503 cleanly and encodes/decodes typed fields
     (err) => err && err.status === 400
   );
 });
+
+test("EVENT_JOIN notifies host with correct fields, excludes actor, respects event prefs, and supports rejoin keys", async () => {
+  const fs = makeFakeFirestore({
+    "events/ev_test_1": {
+      hostId: "host_a",
+      hostName: "Host A",
+      title: "AirMate Notification Test",
+      status: "ACTIVE",
+    },
+    "events/ev_test_1/attendees/user_b": {
+      eventId: "ev_test_1",
+      userId: "user_b",
+      displayName: "Member B",
+      status: "APPROVED",
+    },
+    "events/ev_test_1/attendees/host_a": {
+      eventId: "ev_test_1",
+      userId: "host_a",
+      displayName: "Host A",
+      status: "APPROVED",
+    },
+    "users/host_a/fcmTokens/tok_phone_a": { token: "token_host_a_phone_1234567890" },
+  });
+
+  const sent = [];
+  const fakeFetch = async (url, init) => {
+    sent.push({ url, payload: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ name: "projects/project-life-1066c/messages/ev1" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  let callerUid = "user_b";
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => ({ uid: callerUid }),
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    fetchFn: fakeFetch,
+  });
+
+  // 1. User B joins -> Host A receives notification & Notification Center doc
+  const res1 = await handler.fetch(
+    makeDispatchRequest({
+      eventType: "EVENT_JOIN",
+      sourceIds: { eventId: "ev_test_1" },
+      idempotencyKey: "join_ev_test_1_user_b_APPROVED_1001",
+    }),
+    makeEnv()
+  );
+  assert.equal(res1.status, 200);
+  const j1 = await res1.json();
+  assert.equal(j1.ok, true);
+  assert.equal(j1.outcomes[0].status, "SENT");
+  assert.equal(j1.outcomes[0].tokenCount, 1);
+  assert.equal(j1.outcomes[0].notificationWritten, true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].payload.message.android.notification.channel_id, "airmate_events_meetups");
+  assert.equal(sent[0].payload.message.data.targetType, "EVENT");
+  assert.equal(sent[0].payload.message.data.targetId, "ev_test_1");
+  assert.equal(sent[0].payload.message.data.secondaryId, "user_b");
+
+  const notifDocs = [...fs._docs.entries()].filter(([k]) => k.startsWith("notifications/"));
+  assert.equal(notifDocs.length, 1);
+  assert.equal(notifDocs[0][1].data.userId, "host_a");
+  assert.equal(notifDocs[0][1].data.type, "EVENT");
+  assert.equal(notifDocs[0][1].data.category, "EVENT_JOIN");
+  assert.equal(notifDocs[0][1].data.actorId, "user_b");
+
+  // 2. Duplicate retry with same idempotencyKey is skipped
+  const dupRes = await (
+    await handler.fetch(
+      makeDispatchRequest({
+        eventType: "EVENT_JOIN",
+        sourceIds: { eventId: "ev_test_1" },
+        idempotencyKey: "join_ev_test_1_user_b_APPROVED_1001",
+      }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(dupRes.outcomes[0].status, "DUPLICATE_SKIPPED");
+  assert.equal(sent.length, 1);
+
+  // 3. Re-join attempt with new idempotencyKey notifies host again
+  const rejoinRes = await (
+    await handler.fetch(
+      makeDispatchRequest({
+        eventType: "EVENT_JOIN",
+        sourceIds: { eventId: "ev_test_1" },
+        idempotencyKey: "join_ev_test_1_user_b_APPROVED_2002",
+      }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(rejoinRes.outcomes[0].status, "SENT");
+  assert.equal(sent.length, 2);
+
+  // 4. Host joining own event never sends self-notification
+  callerUid = "host_a";
+  const selfRes = await (
+    await handler.fetch(
+      makeDispatchRequest({
+        eventType: "EVENT_JOIN",
+        sourceIds: { eventId: "ev_test_1" },
+        idempotencyKey: "join_self_1",
+      }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(selfRes.count, 0);
+  assert.equal(sent.length, 2);
+
+  // 5. Missing attendee record rejected (404)
+  callerUid = "outsider_c";
+  const missingAttRes = await handler.fetch(
+    makeDispatchRequest({
+      eventType: "EVENT_JOIN",
+      sourceIds: { eventId: "ev_test_1" },
+      idempotencyKey: "join_outsider_1",
+    }),
+    makeEnv()
+  );
+  assert.equal(missingAttRes.status, 404);
+
+  // 6. Event preference off suppresses EVENT_JOIN while SAFETY remains enabled
+  fs._docs.set("users/host_a/notificationPreferences/default", {
+    data: {
+      enabled: true,
+      messages: true,
+      events: false,
+      meetups: true,
+      friendships: true,
+      feedActivity: true,
+      accountAndSafety: true,
+    },
+    updateTime: "2026-12-25T00:05:00.000Z",
+  });
+  callerUid = "user_b";
+  const prefOffRes = await (
+    await handler.fetch(
+      makeDispatchRequest({
+        eventType: "EVENT_JOIN",
+        sourceIds: { eventId: "ev_test_1" },
+        idempotencyKey: "join_ev_test_1_user_b_APPROVED_3003",
+      }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(prefOffRes.outcomes[0].status, "SKIPPED_PREF");
+  assert.equal(sent.length, 2);
+});
+
+test("EVENT_JOIN handles NO_TOKENS, invalid ID token, FCM PERMISSION_DENIED error codes, and stale IN_FLIGHT recovery", async () => {
+  const fs = makeFakeFirestore({
+    "events/ev_no_tok": {
+      hostId: "host_no_tok",
+      title: "No Token Event",
+      status: "ACTIVE",
+    },
+    "events/ev_no_tok/attendees/user_b": {
+      eventId: "ev_no_tok",
+      userId: "user_b",
+      displayName: "Member B",
+      status: "APPROVED",
+    },
+    "events/ev_perm_fail": {
+      hostId: "host_perm",
+      title: "Perm Fail Event",
+      status: "ACTIVE",
+    },
+    "events/ev_perm_fail/attendees/user_b": {
+      eventId: "ev_perm_fail",
+      userId: "user_b",
+      displayName: "Member B",
+      status: "APPROVED",
+    },
+    "users/host_perm/fcmTokens/tok_1": { token: "token_host_perm_1234567890" },
+  });
+
+  const invalidAuthHandler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => {
+      const err = new Error("Token has expired");
+      err.status = 401;
+      throw err;
+    },
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+  });
+  const unauthRes = await invalidAuthHandler.fetch(
+    makeDispatchRequest({ eventType: "EVENT_JOIN", sourceIds: { eventId: "ev_no_tok" } }, "bad"),
+    makeEnv()
+  );
+  assert.equal(unauthRes.status, 401);
+
+  let mode = "ok";
+  let nowDate = new Date("2026-12-25T10:00:00.000Z");
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => ({ uid: "user_b" }),
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    nowProvider: () => nowDate,
+    fetchFn: async () => {
+      if (mode === "perm_denied") {
+        return new Response(
+          JSON.stringify({ error: { status: "PERMISSION_DENIED" } }),
+          { status: 403, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ name: "projects/project-life-1066c/messages/ok" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  // Missing FCM token writes Notification Center doc and surfaces NO_TOKENS code safely
+  const noTokRes = await (
+    await handler.fetch(
+      makeDispatchRequest({
+        eventType: "EVENT_JOIN",
+        sourceIds: { eventId: "ev_no_tok" },
+        idempotencyKey: "notok_1",
+      }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(noTokRes.outcomes[0].status, "NO_TOKENS");
+  assert.equal(noTokRes.outcomes[0].notificationWritten, true);
+  assert.equal(noTokRes.outcomes[0].tokenCount, 0);
+  assert.deepEqual(noTokRes.outcomes[0].errorCodes, ["NO_TOKENS"]);
+
+  // Permanent FCM error surfaces safe errorCodes without leaking token
+  mode = "perm_denied";
+  const permRes = await (
+    await handler.fetch(
+      makeDispatchRequest({
+        eventType: "EVENT_JOIN",
+        sourceIds: { eventId: "ev_perm_fail" },
+        idempotencyKey: "perm_1",
+      }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(permRes.outcomes[0].status, "FAILED");
+  assert.deepEqual(permRes.outcomes[0].errorCodes, ["PERMISSION_DENIED"]);
+  assert.ok(!JSON.stringify(permRes).includes("token_host_perm"));
+
+  // Unexpected throw after claiming IN_FLIGHT rolls delivery log back to RETRYABLE_ERROR
+  const origListTokens = fs.listFcmTokens;
+  fs.listFcmTokens = async () => {
+    const err = new Error("Simulated Firestore blip");
+    err.status = 503;
+    err.errorCode = "UNAVAILABLE";
+    throw err;
+  };
+  const crashRes = await handler.fetch(
+    makeDispatchRequest({
+      eventType: "EVENT_JOIN",
+      sourceIds: { eventId: "ev_perm_fail" },
+      idempotencyKey: "recover_1",
+    }),
+    makeEnv()
+  );
+  assert.equal(crashRes.status, 503);
+  const logEntry = [...fs._docs.entries()].find(
+    ([k, v]) => k.startsWith("notificationDeliveryLogs/") && v.data.lastErrorCode === "UNAVAILABLE"
+  );
+  assert.ok(logEntry, "Delivery log should roll back from IN_FLIGHT to RETRYABLE_ERROR");
+  assert.equal(logEntry[1].data.status, "RETRYABLE_ERROR");
+
+  // Retry succeeds cleanly once Firestore recovers
+  fs.listFcmTokens = origListTokens;
+  mode = "ok";
+  nowDate = new Date("2026-12-25T10:06:00.000Z");
+  const retryOk = await (
+    await handler.fetch(
+      makeDispatchRequest({
+        eventType: "EVENT_JOIN",
+        sourceIds: { eventId: "ev_perm_fail" },
+        idempotencyKey: "recover_1",
+      }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(retryOk.outcomes[0].status, "SENT");
+});

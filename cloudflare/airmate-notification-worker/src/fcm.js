@@ -178,11 +178,19 @@ export async function sendFcmMulticast({
   const successCount = results.filter((r) => r.success).length;
   const failureCount = results.length - successCount;
   const hadRetryableFailure = results.some((r) => !r.success && r.isRetryable);
+  const errorCodes = [
+    ...new Set(
+      results
+        .filter((r) => !r.success && typeof r.errorCode === "string" && r.errorCode)
+        .map((r) => r.errorCode.replace(/[^A-Z0-9_]/gi, "_").slice(0, 48))
+    ),
+  ];
 
   return {
     successCount,
     failureCount,
     staleDocIds,
     hadRetryableFailure,
+    errorCodes,
   };
 }

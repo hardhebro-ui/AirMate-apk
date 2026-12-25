@@ -72,6 +72,62 @@ object NotificationDispatchLogic {
     }
 
     /**
+     * Generates a safe, bounded idempotency key for a single event-join attempt.
+     * Ensures leave+rejoin notifies the host again while WorkManager retries reuse the same key.
+     */
+    fun buildEventJoinIdempotencyKey(
+        eventId: String,
+        actorUid: String,
+        resultingStatus: String,
+        attemptMillis: Long
+    ): String {
+        val safeEvent = eventId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(40)
+        val safeUid = actorUid.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(40)
+        val safeStatus = resultingStatus.uppercase().filter { it.isLetter() }.take(12)
+        val safeTs = attemptMillis.coerceAtLeast(0L).toString()
+        return sanitizeIdempotencyKey("join_${safeEvent}_${safeUid}_${safeStatus}_$safeTs")
+    }
+
+    /**
+     * Extracts only safe diagnostic statuses and error codes from a Worker JSON response.
+     * Never returns raw tokens, user IDs, or arbitrary response bodies.
+     */
+    fun parseSafeDispatchSummary(statusCode: Int, rawBody: String?): String {
+        val body = rawBody?.trim().orEmpty()
+        if (body.isEmpty()) return "http=$statusCode"
+        val statusMatches = Regex("\"status\"\\s*:\\s*\"([A-Z0-9_]{1,32})\"")
+            .findAll(body)
+            .map { it.groupValues[1] }
+            .distinct()
+            .take(5)
+            .toList()
+        val errorCode = Regex("\"errorCode\"\\s*:\\s*\"([A-Za-z0-9_]{1,48})\"")
+            .find(body)
+            ?.groupValues
+            ?.getOrNull(1)
+        val errorCodesList = Regex("\"errorCodes\"\\s*:\\s*\\[([^\\]]{0,160})\\]")
+            .findAll(body)
+            .flatMap { m ->
+                Regex("\"([A-Za-z0-9_]{1,48})\"").findAll(m.groupValues[1]).map { it.groupValues[1] }
+            }
+            .distinct()
+            .take(5)
+            .toList()
+        val tokenCounts = Regex("\"tokenCount\"\\s*:\\s*(\\d+)")
+            .findAll(body)
+            .map { it.groupValues[1] }
+            .take(3)
+            .toList()
+
+        val parts = mutableListOf("http=$statusCode")
+        if (statusMatches.isNotEmpty()) parts.add("outcomes=${statusMatches.joinToString(",")}")
+        if (tokenCounts.isNotEmpty()) parts.add("tokens=${tokenCounts.joinToString(",")}")
+        if (errorCode != null) parts.add("errorCode=$errorCode")
+        if (errorCodesList.isNotEmpty()) parts.add("errorCodes=${errorCodesList.joinToString(",")}")
+        return parts.joinToString(" ")
+    }
+
+    /**
      * Produces a deterministic WorkManager unique work name so immediate attempts and retries
      * share the same queue slot and idempotency identity.
      */

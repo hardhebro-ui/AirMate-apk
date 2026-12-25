@@ -88,9 +88,24 @@ export function createWorkerHandler(deps = {}) {
           nowSec: Math.floor(nowProvider().getTime() / 1000),
         });
       } catch (err) {
+        const reason = err && typeof err.message === "string" ? err.message.slice(0, 64) : "auth_error";
         if (err instanceof AuthError || (err && err.status === 401)) {
+          console.warn(
+            JSON.stringify({
+              event: "auth_rejected",
+              projectId,
+              reason,
+            })
+          );
           return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
         }
+        console.error(
+          JSON.stringify({
+            event: "auth_unavailable",
+            projectId,
+            reason,
+          })
+        );
         return jsonResponse({ ok: false, error: "Authentication service unavailable" }, 503);
       }
 
@@ -101,8 +116,11 @@ export function createWorkerHandler(deps = {}) {
           fetchFn,
           nowMs: nowProvider().getTime(),
         });
-      } catch {
-        console.error(JSON.stringify({ event: "oauth_error", projectId }));
+      } catch (err) {
+        const errorCode =
+          (err && typeof err.errorCode === "string" && err.errorCode) ||
+          (err && typeof err.message === "string" ? err.message.slice(0, 64) : "OAUTH_ERROR");
+        console.error(JSON.stringify({ event: "oauth_error", projectId, errorCode }));
         return jsonResponse({ ok: false, error: "Notification backend not configured" }, 503);
       }
 
@@ -125,14 +143,28 @@ export function createWorkerHandler(deps = {}) {
         });
 
         const statusCode = result.retryable ? 503 : 200;
-        console.log(
-          JSON.stringify({
-            event: "dispatch_complete",
-            eventType: String(parsedBody.eventType || "").toUpperCase(),
-            count: result.count,
-            retryable: result.retryable,
-          })
+        const outcomeStatuses = result.outcomes.map((o) => o.status);
+        const hasDeliveryProblem = outcomeStatuses.some(
+          (s) => s === "FAILED" || s === "PARTIAL_FAILURE" || s === "NO_TOKENS" || s === "RETRYABLE_ERROR"
         );
+        const logPayload = {
+          event: hasDeliveryProblem ? "dispatch_delivery_attention" : "dispatch_complete",
+          eventType: String(parsedBody.eventType || "").toUpperCase(),
+          count: result.count,
+          retryable: result.retryable,
+          outcomes: result.outcomes.map((o) => ({
+            status: o.status,
+            ...(typeof o.tokenCount === "number" ? { tokenCount: o.tokenCount } : {}),
+            ...(Array.isArray(o.errorCodes) && o.errorCodes.length > 0
+              ? { errorCodes: o.errorCodes }
+              : {}),
+          })),
+        };
+        if (hasDeliveryProblem) {
+          console.error(JSON.stringify(logPayload));
+        } else {
+          console.log(JSON.stringify(logPayload));
+        }
         return jsonResponse(
           {
             ok: !result.retryable,
@@ -146,6 +178,9 @@ export function createWorkerHandler(deps = {}) {
         const status = err instanceof ValidationError || (err && Number.isInteger(err.status))
           ? err.status
           : 500;
+        const errorCode =
+          (err && typeof err.errorCode === "string" && err.errorCode) ||
+          (status >= 400 && status < 500 ? "VALIDATION_ERROR" : "INTERNAL_ERROR");
         const safeMessage =
           status >= 400 && status < 500
             ? err.message
@@ -155,12 +190,14 @@ export function createWorkerHandler(deps = {}) {
             event: "dispatch_error",
             eventType: String(parsedBody.eventType || "").toUpperCase(),
             status,
+            errorCode,
           })
         );
         return jsonResponse(
           {
             ok: false,
             error: safeMessage,
+            errorCode,
             retryable: status === 429 || status >= 500,
           },
           status
