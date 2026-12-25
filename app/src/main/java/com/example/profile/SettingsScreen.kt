@@ -96,6 +96,7 @@ fun SettingsScreen(
     onSetEventAlerts: (Boolean) -> Unit,
     onEditProfileClick: () -> Unit,
     onPickPhotoClick: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     onOpenAppUpdates: () -> Unit,
     hasUpdateAvailable: Boolean = false,
     onSignOutClick: () -> Unit,
@@ -512,24 +513,12 @@ fun SettingsScreen(
                         }
                     }
                     SettingsDivider()
-                    SettingsSwitchRow(
+                    SettingsActionRow(
                         icon = Icons.Rounded.Notifications,
-                        title = "Meetup alerts",
-                        subtitle = "Show in-app reminders for meetup updates",
-                        checked = preferences.meetupAlertsEnabled,
-                        enabled = true,
-                        onCheckedChange = onSetMeetupAlerts,
-                        tag = "settings_meetup_alerts_switch"
-                    )
-                    SettingsDivider()
-                    SettingsSwitchRow(
-                        icon = Icons.Rounded.Notifications,
-                        title = "Event alerts",
-                        subtitle = "Show in-app reminders for event updates",
-                        checked = preferences.eventAlertsEnabled,
-                        enabled = true,
-                        onCheckedChange = onSetEventAlerts,
-                        tag = "settings_event_alerts_switch"
+                        title = "Notifications",
+                        subtitle = "Push alerts, categories & device permissions",
+                        onClick = onOpenNotificationSettings,
+                        tag = "settings_notifications"
                     )
                     SettingsDivider()
                     SettingsActionRow(

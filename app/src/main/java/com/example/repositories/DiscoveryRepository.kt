@@ -15,6 +15,7 @@ import com.example.models.EventCategory
 import com.example.models.EventComment
 import com.example.models.EventInvitation
 import com.example.models.MediaType
+import com.example.models.PostBookmark
 import com.example.models.SocialEvent
 import com.example.models.SocialPost
 import com.example.models.UserAvailability
@@ -26,10 +27,19 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.Date
+
+data class PostsPage(
+    val posts: List<SocialPost>,
+    val lastSnapshot: DocumentSnapshot?,
+    val hasMore: Boolean
+)
 
 class DiscoveryRepository(
     private val db: FirebaseFirestore,
@@ -37,12 +47,13 @@ class DiscoveryRepository(
 ) {
     private fun requireUserId(): String =
         auth.currentUser?.uid
-            ?: throw IllegalStateException("User must be signed in with Google before writing to Firestore.")
+            ?: throw IllegalStateException("User must be signed in before writing to Firestore.")
 
     // Aligned with firestore.rules: allow list when visibility == 'PUBLIC'
     fun observePublicEvents(): Flow<List<SocialEvent>> =
         db.collection("events")
             .whereEqualTo("visibility", "PUBLIC")
+            .limit(100)
             .snapshots()
             .map { snapshot ->
                 snapshot.toObjects(SocialEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -52,6 +63,7 @@ class DiscoveryRepository(
     fun observeMyHostedEvents(hostUid: String): Flow<List<SocialEvent>> =
         db.collection("events")
             .whereEqualTo("hostId", hostUid)
+            .limit(100)
             .snapshots()
             .map { snapshot ->
                 snapshot.toObjects(SocialEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -82,6 +94,7 @@ class DiscoveryRepository(
     fun observeOpenActivities(): Flow<List<CompanyActivity>> =
         db.collection("activities")
             .whereEqualTo("status", "OPEN")
+            .limit(100)
             .snapshots()
             .map { snapshot ->
                 snapshot.toObjects(CompanyActivity::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -91,19 +104,230 @@ class DiscoveryRepository(
     fun observeOptedInPeople(): Flow<List<UserAvailability>> =
         db.collection("userAvailability")
             .whereEqualTo("optedIn", true)
+            .limit(100)
             .snapshots()
             .map { snapshot ->
                 snapshot.toObjects(UserAvailability::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
             }
 
     // Aligned with firestore.rules: allow list when visibility == 'PUBLIC'
-    fun observePublicPosts(): Flow<List<SocialPost>> =
+    // Ordered newest-first (composite index declared in firestore.indexes.json)
+    fun observePublicPosts(pageSize: Long = 20L): Flow<PostsPage> =
         db.collection("posts")
             .whereEqualTo("visibility", "PUBLIC")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(pageSize)
             .snapshots()
             .map { snapshot ->
-                snapshot.toObjects(SocialPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                val posts = snapshot.toObjects(SocialPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                PostsPage(
+                    posts = posts,
+                    lastSnapshot = snapshot.documents.lastOrNull(),
+                    hasMore = snapshot.documents.size >= pageSize
+                )
             }
+
+    suspend fun loadMorePublicPosts(
+        afterSnapshot: DocumentSnapshot,
+        pageSize: Long = 20L
+    ): Result<PostsPage> {
+        val path = "posts"
+        return try {
+            requireUserId()
+            val snapshot = db.collection("posts")
+                .whereEqualTo("visibility", "PUBLIC")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .startAfter(afterSnapshot)
+                .limit(pageSize)
+                .get()
+                .await()
+            val posts = snapshot.toObjects(SocialPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            Result.success(
+                PostsPage(
+                    posts = posts,
+                    lastSnapshot = snapshot.documents.lastOrNull(),
+                    hasMore = snapshot.documents.size >= pageSize
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Checks which of the provided post IDs are liked by the current user via bounded one-shot reads
+     * (avoids opening N real-time listeners per feed page).
+     */
+    suspend fun fetchLikedPostIds(postIds: List<String>): Result<Set<String>> {
+        return try {
+            val uid = requireUserId()
+            val uniqueIds = postIds.filter { it.isNotBlank() }.distinct().take(50)
+            if (uniqueIds.isEmpty()) return Result.success(emptySet())
+            val liked = coroutineScope {
+                uniqueIds.map { postId ->
+                    async {
+                        runCatching {
+                            val snap = db.collection("posts")
+                                .document(postId)
+                                .collection("likes")
+                                .document(uid)
+                                .get()
+                                .await()
+                            if (snap.exists()) postId else null
+                        }.getOrNull()
+                    }
+                }.awaitAll().filterNotNull().toSet()
+            }
+            Result.success(liked)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "posts/likes")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Atomically toggles a single user's like on an eligible post and updates likesCount.
+     * Prevents duplicate likes, negative counts, and liking deleted/unavailable posts.
+     */
+    suspend fun togglePostLike(postId: String): Result<Boolean> {
+        val path = "posts/$postId/likes"
+        return try {
+            val uid = requireUserId()
+            require(postId.isNotBlank()) { "Invalid post." }
+            val postRef = db.collection("posts").document(postId)
+            val likeRef = postRef.collection("likes").document(uid)
+
+            val nowLiked = db.runTransaction { tx ->
+                val postSnap = tx.get(postRef)
+                if (!postSnap.exists()) {
+                    throw IllegalStateException("This post is no longer available.")
+                }
+                val visibility = postSnap.getString("visibility") ?: "PUBLIC"
+                val authorId = postSnap.getString("authorId") ?: ""
+                if (visibility != "PUBLIC" && authorId != uid) {
+                    throw IllegalStateException("You cannot like this post.")
+                }
+                val currentCount = (postSnap.getLong("likesCount") ?: 0L).coerceAtLeast(0L)
+                val likeSnap = tx.get(likeRef)
+                if (likeSnap.exists()) {
+                    tx.delete(likeRef)
+                    tx.update(
+                        postRef,
+                        mapOf(
+                            "likesCount" to (currentCount - 1L).coerceAtLeast(0L),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    false
+                } else {
+                    tx.set(
+                        likeRef,
+                        mapOf(
+                            "postId" to postId,
+                            "userId" to uid,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    tx.update(
+                        postRef,
+                        mapOf(
+                            "likesCount" to (currentCount + 1L),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    true
+                }
+            }.await()
+
+            Result.success(nowLiked)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    // --- Owner-only private post bookmarks (users/{uid}/bookmarks/{postId}) ---
+
+    fun observeBookmarks(userId: String, limitCount: Long = 50L): Flow<List<PostBookmark>> =
+        db.collection("users")
+            .document(userId)
+            .collection("bookmarks")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(limitCount)
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObjects(PostBookmark::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+
+    suspend fun setPostBookmarked(postId: String, bookmarked: Boolean): Result<Unit> {
+        var path = "users/unknown/bookmarks/$postId"
+        return try {
+            val uid = requireUserId()
+            require(postId.isNotBlank()) { "Invalid post." }
+            val ref = db.collection("users").document(uid).collection("bookmarks").document(postId)
+            path = ref.path
+            if (bookmarked) {
+                val postSnap = db.collection("posts").document(postId).get().await()
+                if (!postSnap.exists()) {
+                    throw IllegalStateException("This post is no longer available.")
+                }
+                ref.set(
+                    mapOf(
+                        "userId" to uid,
+                        "postId" to postId,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                ref.delete().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetches saved posts by ID cleanly, returning a map of postId -> SocialPost? (null if deleted/inaccessible).
+     */
+    suspend fun fetchPostsByIds(postIds: List<String>): Result<Map<String, SocialPost?>> {
+        return try {
+            requireUserId()
+            val unique = postIds.filter { it.isNotBlank() }.distinct().take(50)
+            if (unique.isEmpty()) return Result.success(emptyMap())
+            val results = coroutineScope {
+                unique.map { postId ->
+                    async {
+                        val post = runCatching {
+                            val snap = db.collection("posts").document(postId).get().await()
+                            if (snap.exists()) {
+                                snap.toObject(SocialPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            } else {
+                                null
+                            }
+                        }.getOrNull()
+                        postId to post
+                    }
+                }.awaitAll().toMap()
+            }
+            Result.success(results)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "posts")
+            Result.failure(e)
+        }
+    }
 
     fun observeMyEventAttendance(eventId: String, userId: String): Flow<EventAttendee?> =
         db.collection("events")
@@ -479,13 +703,30 @@ class DiscoveryRepository(
             if (bannerImage != null) {
                 val bannerRes = saveEventBanner(docRef.id, bannerImage)
                 if (bannerRes.isSuccess) {
-                    runCatching {
+                    val flagUpdate = runCatching {
                         docRef.update(
                             mapOf(
                                 "hasBanner" to true,
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
                         ).await()
+                    }
+                    if (flagUpdate.isFailure) {
+                        val retry = runCatching {
+                            docRef.update(
+                                mapOf(
+                                    "hasBanner" to true,
+                                    "updatedAt" to FieldValue.serverTimestamp()
+                                )
+                            ).await()
+                        }
+                        if (retry.isFailure) {
+                            // Avoid leaving an orphaned banner doc with hasBanner == false
+                            deleteEventBanner(docRef.id)
+                            retry.exceptionOrNull()?.let { err ->
+                                handleFirestoreError(err, OperationType.UPDATE, docRef.path)
+                            }
+                        }
                     }
                 }
             }
@@ -739,6 +980,7 @@ class DiscoveryRepository(
             .document(eventId)
             .collection("comments")
             .orderBy("createdAt", Query.Direction.ASCENDING)
+            .limit(100)
             .snapshots()
             .map { snap ->
                 snap.toObjects(EventComment::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)

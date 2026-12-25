@@ -35,21 +35,25 @@ import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.PeopleOutline
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,7 +79,6 @@ import com.example.models.SocialPost
 import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SaathNavy
 import com.example.ui.theme.SaathTeal
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,9 +89,15 @@ fun FeedScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var activeCommentPost by remember { mutableStateOf<SocialPost?>(null) }
+
+    LaunchedEffect(state.statusMessage) {
+        state.statusMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearStatusMessage()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -188,6 +197,8 @@ fun FeedScreen(
                                 post = post,
                                 liked = isLiked,
                                 saved = isSaved,
+                                likeBusy = post.id in state.busyLikeIds,
+                                bookmarkBusy = post.id in state.busyBookmarkIds,
                                 onLikeClick = { viewModel.toggleLike(post.id) },
                                 onCommentClick = { activeCommentPost = post },
                                 onShareClick = {
@@ -198,15 +209,113 @@ fun FeedScreen(
                                     }
                                     context.startActivity(Intent.createChooser(sendIntent, "Share AirMate post"))
                                 },
-                                onSaveClick = {
-                                    viewModel.toggleSave(post.id)
-                                    scope.launch {
-                                        snackbarHostState.showSnackbar(
-                                            if (!isSaved) "Saved to bookmarks" else "Removed from bookmarks"
-                                        )
+                                onSaveClick = { viewModel.toggleSave(post.id) }
+                            )
+                        }
+                        if (state.hasMorePosts) {
+                            item(key = "feed_load_more") {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    OutlinedButton(
+                                        enabled = !state.isLoadingMore,
+                                        onClick = { viewModel.loadMorePosts() },
+                                        modifier = Modifier.testTag("feed_load_more_button")
+                                    ) {
+                                        if (state.isLoadingMore) {
+                                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Loading…")
+                                        } else {
+                                            Text("Load more posts")
+                                        }
                                     }
                                 }
-                            )
+                            }
+                        }
+                    }
+                }
+            }
+            FeedTab.SAVED -> {
+                if (state.savedEntries.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 20.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        EmptyStateCard(
+                            icon = Icons.Outlined.BookmarkBorder,
+                            title = "No saved posts yet",
+                            description = "Tap the bookmark icon on any post in Explore to keep it here privately across restarts.",
+                            actionLabel = "Browse Explore",
+                            onActionClick = { viewModel.selectTab(FeedTab.EXPLORE) }
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().testTag("feed_saved_list"),
+                        contentPadding = PaddingValues(top = 12.dp, bottom = 104.dp, start = 14.dp, end = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        items(state.savedEntries, key = { "saved_${it.postId}" }) { entry ->
+                            val post = entry.post
+                            if (post == null) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.large,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.fillMaxWidth().testTag("saved_deleted_${entry.postId}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "Post no longer available",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = "This post may have been removed or made private.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        TextButton(
+                                            enabled = entry.postId !in state.busyBookmarkIds,
+                                            onClick = { viewModel.removeDeletedBookmark(entry.postId) },
+                                            modifier = Modifier.testTag("saved_remove_${entry.postId}")
+                                        ) {
+                                            Text("Remove")
+                                        }
+                                    }
+                                }
+                            } else {
+                                val isLiked = post.id in state.likedPostIds
+                                val isSaved = post.id in state.savedPostIds
+                                PostCard(
+                                    post = post,
+                                    liked = isLiked,
+                                    saved = isSaved,
+                                    likeBusy = post.id in state.busyLikeIds,
+                                    bookmarkBusy = post.id in state.busyBookmarkIds,
+                                    onLikeClick = { viewModel.toggleLike(post.id) },
+                                    onCommentClick = { activeCommentPost = post },
+                                    onShareClick = {
+                                        val sendIntent = Intent().apply {
+                                            action = Intent.ACTION_SEND
+                                            putExtra(Intent.EXTRA_TEXT, "${post.authorName} on AirMate: ${post.caption}")
+                                            type = "text/plain"
+                                        }
+                                        context.startActivity(Intent.createChooser(sendIntent, "Share AirMate post"))
+                                    },
+                                    onSaveClick = { viewModel.toggleSave(post.id) }
+                                )
+                            }
                         }
                     }
                 }
@@ -239,12 +348,14 @@ private fun PostCard(
     post: SocialPost,
     liked: Boolean,
     saved: Boolean,
+    likeBusy: Boolean,
+    bookmarkBusy: Boolean,
     onLikeClick: () -> Unit,
     onCommentClick: () -> Unit,
     onShareClick: () -> Unit,
     onSaveClick: () -> Unit
 ) {
-    val displayLikes = post.likesCount + if (liked) 1L else 0L
+    val displayLikes = post.likesCount.coerceAtLeast(0L)
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -390,7 +501,11 @@ private fun PostCard(
                     .padding(horizontal = 4.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onLikeClick, modifier = Modifier.testTag("like_button_${post.id}")) {
+                IconButton(
+                    enabled = !likeBusy,
+                    onClick = onLikeClick,
+                    modifier = Modifier.testTag("like_button_${post.id}")
+                ) {
                     Icon(
                         imageVector = if (liked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
                         contentDescription = if (liked) "Unlike post" else "Like post",
@@ -412,7 +527,11 @@ private fun PostCard(
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
-                IconButton(onClick = onSaveClick, modifier = Modifier.testTag("save_button_${post.id}")) {
+                IconButton(
+                    enabled = !bookmarkBusy,
+                    onClick = onSaveClick,
+                    modifier = Modifier.testTag("save_button_${post.id}")
+                ) {
                     Icon(
                         imageVector = if (saved) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
                         contentDescription = if (saved) "Unsave post" else "Save post",

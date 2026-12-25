@@ -225,6 +225,7 @@ class InboxViewModel(
             _statusMessage.value = "Only the invited guest can respond to pending invitations."
             return
         }
+        if (_busyInvitationId.value != null) return
         viewModelScope.launch {
             _busyInvitationId.value = invitation.id.ifBlank { invitation.eventId }
             val result = discoveryRepository.respondToEventInvitation(invitation.eventId, accept)
@@ -246,6 +247,7 @@ class InboxViewModel(
             _statusMessage.value = "Only the recipient host can respond to pending requests."
             return
         }
+        if (_busyMeetingId.value != null) return
         viewModelScope.launch {
             _busyMeetingId.value = meeting.id
             val result = inboxRepository.respondToMeetingRequest(meeting.id, accept)
@@ -261,7 +263,7 @@ class InboxViewModel(
     }
 
     fun startMeeting(meeting: MeetingRequest) {
-        if (meeting.id.isBlank()) return
+        if (meeting.id.isBlank() || _busyMeetingId.value != null) return
         viewModelScope.launch {
             _busyMeetingId.value = meeting.id
             val result = inboxRepository.startMeeting(meeting.id)
@@ -277,7 +279,7 @@ class InboxViewModel(
     }
 
     fun confirmMeetingCompletion(meeting: MeetingRequest) {
-        if (meeting.id.isBlank()) return
+        if (meeting.id.isBlank() || _busyMeetingId.value != null) return
         viewModelScope.launch {
             _busyMeetingId.value = meeting.id
             val result = inboxRepository.confirmMeetingCompletion(
@@ -299,7 +301,7 @@ class InboxViewModel(
     }
 
     fun expireMeeting(meeting: MeetingRequest) {
-        if (meeting.id.isBlank()) return
+        if (meeting.id.isBlank() || _busyMeetingId.value != null) return
         viewModelScope.launch {
             _busyMeetingId.value = meeting.id
             val result = inboxRepository.expireMeeting(meeting.id)
@@ -321,6 +323,7 @@ class InboxViewModel(
             _statusMessage.value = "Only the requester can cancel a pending request."
             return
         }
+        if (_busyMeetingId.value != null) return
         viewModelScope.launch {
             _busyMeetingId.value = meeting.id
             val result = inboxRepository.cancelMeetingRequest(meeting.id)
@@ -332,6 +335,32 @@ class InboxViewModel(
                     friendlyFirestoreErrorMessage(it, "Could not cancel meetup right now.")
                 } ?: "Could not cancel meetup right now."
             }
+        }
+    }
+
+    fun openDirectConversation(
+        otherUid: String,
+        displayName: String,
+        onReady: (Conversation, String) -> Unit
+    ) {
+        if (otherUid.isBlank() || otherUid == currentUserId) return
+        val isBlocked = _blockedUsers.value.any { it.blockedUserId == otherUid || it.id == otherUid }
+        if (isBlocked) {
+            _statusMessage.value = "Unblock this user in Settings before starting a chat."
+            return
+        }
+        val title = displayName.trim().ifBlank { "AirMate Member" }
+        viewModelScope.launch {
+            val res = inboxRepository.getOrCreateDirectConversation(otherUid, title)
+            res.fold(
+                onSuccess = { conv -> onReady(conv, title) },
+                onFailure = { err ->
+                    _statusMessage.value = friendlyFirestoreErrorMessage(
+                        err,
+                        "Could not open conversation right now."
+                    )
+                }
+            )
         }
     }
 

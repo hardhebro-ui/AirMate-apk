@@ -1,0 +1,18 @@
+{
+  "name": "airmate-functions",
+  "version": "1.0.0",
+  "description": "Trusted Firebase Cloud Functions for AirMate push notifications and delivery orchestration.",
+  "main": "index.js",
+  "private": true,
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "test": "node --test notifications.test.js",
+    "check": "node --check index.js && node --check notificationCore.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.2.0",
+    "firebase-functions": "^6.3.2"
+  }
+}

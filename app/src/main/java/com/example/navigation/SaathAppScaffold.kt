@@ -1,10 +1,14 @@
 package com.example.navigation
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -44,6 +48,8 @@ import androidx.compose.material.icons.rounded.DynamicFeed
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -55,6 +61,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -89,14 +96,24 @@ import com.example.common.SaathAvatar
 import com.example.common.sanitizePublicPhotoUrl
 import com.example.events.CreateWorkflowSheet
 import com.example.feed.FeedScreen
+import com.example.feed.FeedTab
 import com.example.feed.FeedViewModel
 import com.example.map.MapHomeScreen
 import com.example.map.MapViewModel
+import com.example.messaging.ChatScreen
+import com.example.messaging.ChatViewModel
 import com.example.messaging.InboxScreen
 import com.example.messaging.InboxSection
 import com.example.messaging.InboxViewModel
+import com.example.models.Conversation
 import com.example.models.DistanceFilter
 import com.example.models.MapMarkerItem
+import com.example.notifications.FcmTokenManager
+import com.example.notifications.NotificationCenterViewModel
+import com.example.notifications.NotificationLogic
+import com.example.notifications.NotificationSettingsScreen
+import com.example.notifications.NotificationTapPayload
+import com.example.notifications.NotificationTargetType
 import com.example.preferences.AppPreferences
 import com.example.preferences.AppPreferencesRepository
 import com.example.preferences.AppThemeMode
@@ -106,8 +123,10 @@ import com.example.profile.ProfileViewModel
 import com.example.profile.SettingsScreen
 import com.example.repositories.DiscoveryRepository
 import com.example.repositories.InboxRepository
+import com.example.repositories.NotificationRepository
 import com.example.repositories.SaathFirestoreProvider
 import com.example.repositories.UserRepository
+import kotlinx.coroutines.tasks.await
 import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SaathTeal
@@ -133,10 +152,13 @@ fun SaathAppScaffold(
     user: FirebaseUser,
     isDarkTheme: Boolean,
     preferences: AppPreferences,
+    pendingNotificationTap: NotificationTapPayload?,
+    onConsumeNotificationTap: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit,
     onSetDefaultRadiusKm: (Int) -> Unit,
     onSetMeetupAlerts: (Boolean) -> Unit,
-    onSetEventAlerts: (Boolean) -> Unit
+    onSetEventAlerts: (Boolean) -> Unit,
+    onMarkNotificationPrompted: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -146,8 +168,11 @@ fun SaathAppScaffold(
 
     var showCreateSheet by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showNotificationSettings by remember { mutableStateOf(false) }
+    var showNotificationRationale by remember { mutableStateOf(false) }
     var showAppUpdates by remember { mutableStateOf(false) }
     var showEditProfile by remember { mutableStateOf(false) }
+    var activeChat by remember { mutableStateOf<Pair<Conversation, String>?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val db = remember(context) { SaathFirestoreProvider.getInstance(context) }
@@ -175,7 +200,10 @@ fun SaathAppScaffold(
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
-                FeedViewModel(DiscoveryRepository(SaathFirestoreProvider.getInstance(app), Firebase.auth))
+                FeedViewModel(
+                    DiscoveryRepository(SaathFirestoreProvider.getInstance(app), Firebase.auth),
+                    user.uid
+                )
             }
         }
     )
@@ -223,10 +251,52 @@ fun SaathAppScaffold(
         }
     )
 
+    val notificationViewModel: NotificationCenterViewModel = viewModel(
+        key = "notif_center_${user.uid}",
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY])
+                NotificationCenterViewModel(
+                    notificationRepository = NotificationRepository(
+                        SaathFirestoreProvider.getInstance(app),
+                        Firebase.auth
+                    ),
+                    currentUserId = user.uid
+                )
+            }
+        }
+    )
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        onMarkNotificationPrompted()
+        if (granted) {
+            scope.launch { FcmTokenManager.syncCurrentTokenForUser(context, user.uid) }
+        }
+    }
+
     val mapState by mapViewModel.uiState.collectAsStateWithLifecycle()
     val inboxState by inboxViewModel.uiState.collectAsStateWithLifecycle()
+    val notifState by notificationViewModel.uiState.collectAsStateWithLifecycle()
     val profileState by profileViewModel.uiState.collectAsStateWithLifecycle()
     val updateState by updateViewModel.uiState.collectAsStateWithLifecycle()
+
+    // Register FCM token after sign-in and prompt for POST_NOTIFICATIONS at most once on Android 13+.
+    LaunchedEffect(user.uid) {
+        FcmTokenManager.syncCurrentTokenForUser(context, user.uid)
+    }
+    LaunchedEffect(user.uid, preferences.notificationPermissionPrompted) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !preferences.notificationPermissionPrompted) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                showNotificationRationale = true
+            }
+        }
+    }
 
     // Lightweight 24h-throttled automatic update check (never auto-downloads or auto-installs).
     LaunchedEffect(preferences.lastUpdateCheckMillis) {
@@ -269,7 +339,13 @@ fun SaathAppScaffold(
                 res.fold(
                     onSuccess = { encoded ->
                         profileViewModel.stageProfileImagePreview(encoded)
-                        if (showSettings) showSettings = false
+                        if (showSettings) {
+                            showSettings = false
+                            val profileIdx = TOP_LEVEL_ROUTES.indexOf(SaathRoutes.PROFILE).takeIf { it >= 0 } ?: 3
+                            if (pagerState.currentPage != profileIdx) {
+                                pagerState.scrollToPage(profileIdx)
+                            }
+                        }
                     },
                     onFailure = { err ->
                         profileViewModel.setPhotoError(
@@ -296,8 +372,85 @@ fun SaathAppScaffold(
         }
     }
 
+    fun handleNotificationTap(payload: NotificationTapPayload) {
+        payload.notificationId?.let { notificationViewModel.markRead(it) }
+        showSettings = false
+        showNotificationSettings = false
+        showAppUpdates = false
+
+        when (payload.targetType) {
+            NotificationTargetType.CONVERSATION -> {
+                if (payload.targetId.isBlank()) {
+                    inboxViewModel.selectSection(InboxSection.CHATS)
+                    navigateTo(SaathRoutes.INBOX)
+                    return
+                }
+                scope.launch {
+                    runCatching {
+                        val snap = db.collection("conversations").document(payload.targetId).get().await()
+                        if (!snap.exists()) null
+                        else {
+                            val conv = snap.toObject(Conversation::class.java)?.copy(id = snap.id)
+                            if (conv != null && user.uid in conv.participantUids) conv else null
+                        }
+                    }.onSuccess { conv ->
+                        if (conv != null) {
+                            activeChat = conv to (payload.titleHint?.takeIf { it.isNotBlank() } ?: conv.title.ifBlank { "AirMate Chat" })
+                        } else {
+                            inboxViewModel.selectSection(InboxSection.CHATS)
+                            navigateTo(SaathRoutes.INBOX)
+                            snackbarHostState.showSnackbar("This conversation is no longer available.")
+                        }
+                    }.onFailure {
+                        inboxViewModel.selectSection(InboxSection.CHATS)
+                        navigateTo(SaathRoutes.INBOX)
+                        snackbarHostState.showSnackbar("Unable to open this conversation right now.")
+                    }
+                }
+            }
+            NotificationTargetType.EVENT -> {
+                if (payload.targetId.isNotBlank()) {
+                    navigateTo(SaathRoutes.MAP)
+                    mapViewModel.openEventById(payload.targetId)
+                } else {
+                    navigateTo(SaathRoutes.MAP)
+                }
+            }
+            NotificationTargetType.MEETING -> {
+                inboxViewModel.selectSection(InboxSection.MEETUPS)
+                navigateTo(SaathRoutes.INBOX)
+            }
+            NotificationTargetType.FRIENDSHIP -> {
+                inboxViewModel.selectSection(InboxSection.FRIENDS)
+                navigateTo(SaathRoutes.INBOX)
+            }
+            NotificationTargetType.POST -> {
+                feedViewModel.selectTab(FeedTab.EXPLORE)
+                navigateTo(SaathRoutes.FEED)
+            }
+            NotificationTargetType.PROFILE -> {
+                navigateTo(SaathRoutes.PROFILE)
+            }
+            NotificationTargetType.SETTINGS -> {
+                showSettings = true
+                showNotificationSettings = true
+            }
+            NotificationTargetType.INBOX_ALERTS -> {
+                inboxViewModel.selectSection(InboxSection.NOTIFICATIONS)
+                navigateTo(SaathRoutes.INBOX)
+            }
+        }
+    }
+
+    LaunchedEffect(pendingNotificationTap) {
+        pendingNotificationTap?.let { payload ->
+            onConsumeNotificationTap()
+            handleNotificationTap(payload)
+        }
+    }
+
     // Back from Feed/Inbox/Profile returns cleanly to Map (page 0).
-    BackHandler(enabled = pagerState.currentPage != 0 && !showSettings && !showAppUpdates && !showEditProfile) {
+    BackHandler(enabled = pagerState.currentPage != 0 && !showSettings && !showNotificationSettings && !showAppUpdates && !showEditProfile && activeChat == null) {
         navigateTo(SaathRoutes.MAP)
     }
 
@@ -332,7 +485,7 @@ fun SaathAppScaffold(
                         RailItem(SaathRoutes.FEED, currentRoute, Icons.Rounded.DynamicFeed, Icons.Outlined.DynamicFeed, "Feed", 0) {
                             navigateTo(SaathRoutes.FEED)
                         }
-                        RailItem(SaathRoutes.INBOX, currentRoute, Icons.Rounded.Inbox, Icons.Outlined.Inbox, "Inbox", inboxState.unreadCount) {
+                        RailItem(SaathRoutes.INBOX, currentRoute, Icons.Rounded.Inbox, Icons.Outlined.Inbox, "Inbox", notifState.unreadCount) {
                             navigateTo(SaathRoutes.INBOX)
                         }
                         RailItem(SaathRoutes.PROFILE, currentRoute, Icons.Rounded.Person, Icons.Outlined.PersonOutline, "Profile", 0) {
@@ -349,7 +502,7 @@ fun SaathAppScaffold(
                         if (!useRail) {
                             SaathBottomNavBar(
                                 currentRoute = currentRoute,
-                                unreadCount = inboxState.unreadCount,
+                                unreadCount = notifState.unreadCount,
                                 profileInitials = displayName.take(2),
                                 profilePhotoUrl = photoUrl,
                                 profileBitmap = profileState.profileBitmap,
@@ -373,8 +526,8 @@ fun SaathAppScaffold(
                                 viewModel = mapViewModel,
                                 currentUserDisplayName = displayName,
                                 currentUserPhotoUrl = photoUrl,
-                                unreadNotificationsCount = if (preferences.meetupAlertsEnabled || preferences.eventAlertsEnabled) {
-                                    inboxState.unreadCount
+                                unreadNotificationsCount = if (notifState.preferences.enabled) {
+                                    notifState.unreadCount
                                 } else {
                                     0
                                 },
@@ -393,11 +546,18 @@ fun SaathAppScaffold(
 
                             SaathRoutes.INBOX -> InboxScreen(
                                 viewModel = inboxViewModel,
+                                notificationViewModel = notificationViewModel,
                                 snackbarHostState = snackbarHostState,
                                 onExploreClick = { navigateTo(SaathRoutes.MAP) },
                                 onOpenEventId = { eventId ->
                                     navigateTo(SaathRoutes.MAP)
                                     mapViewModel.openEventById(eventId)
+                                },
+                                onOpenConversation = { conversation, title ->
+                                    activeChat = conversation to title
+                                },
+                                onNotificationClick = { notification ->
+                                    handleNotificationTap(NotificationLogic.payloadFromNotification(notification))
                                 }
                             )
 
@@ -446,14 +606,36 @@ fun SaathAppScaffold(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     )
                 },
+                onOpenNotificationSettings = { showNotificationSettings = true },
                 onOpenAppUpdates = { showAppUpdates = true },
                 hasUpdateAvailable = updateState.hasUpdateBadge,
                 onSignOutClick = {
                     showSettings = false
+                    showNotificationSettings = false
                     showAppUpdates = false
-                    signOutFromSaath(credentialManager, scope)
+                    scope.launch {
+                        FcmTokenManager.removeCurrentTokenBeforeSignOut(context)
+                        signOutFromSaath(credentialManager, scope)
+                    }
                 },
                 onBack = { showSettings = false }
+            )
+        }
+
+        // Full-screen Notification Preferences overlay launched from Settings
+        AnimatedVisibility(
+            visible = showNotificationSettings,
+            enter = slideInHorizontally(tween(170)) { it / 4 } + fadeIn(tween(150)),
+            exit = slideOutHorizontally(tween(140)) { it / 4 } + fadeOut(tween(120))
+        ) {
+            NotificationSettingsScreen(
+                viewModel = notificationViewModel,
+                onRequestPermission = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                },
+                onBack = { showNotificationSettings = false }
             )
         }
 
@@ -467,6 +649,38 @@ fun SaathAppScaffold(
                 viewModel = updateViewModel,
                 onBack = { showAppUpdates = false }
             )
+        }
+
+        // Full-screen Real-Time One-to-One Chat overlay (ChatScreen DisposableEffect detaches listeners on close)
+        AnimatedVisibility(
+            visible = activeChat != null,
+            enter = slideInHorizontally(tween(170)) { it / 4 } + fadeIn(tween(150)),
+            exit = slideOutHorizontally(tween(140)) { it / 4 } + fadeOut(tween(120))
+        ) {
+            val chatTarget = activeChat
+            if (chatTarget != null) {
+                val (conversation, title) = chatTarget
+                val chatViewModel: ChatViewModel = viewModel(
+                    key = "chat_${user.uid}_${conversation.id}",
+                    factory = viewModelFactory {
+                        initializer {
+                            val app = checkNotNull(this[APPLICATION_KEY])
+                            val fs = SaathFirestoreProvider.getInstance(app)
+                            ChatViewModel(
+                                inboxRepository = InboxRepository(fs, Firebase.auth),
+                                userRepository = UserRepository(fs, Firebase.auth),
+                                currentUserId = user.uid,
+                                initialConversation = conversation,
+                                displayTitle = title
+                            )
+                        }
+                    }
+                )
+                ChatScreen(
+                    viewModel = chatViewModel,
+                    onBack = { activeChat = null }
+                )
+            }
         }
     }
 
@@ -509,6 +723,45 @@ fun SaathAppScaffold(
             onDismiss = { showCreateSheet = false },
             onSuccessMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
+            }
+        )
+    }
+
+    if (showNotificationRationale) {
+        AlertDialog(
+            onDismissRequest = {
+                showNotificationRationale = false
+                onMarkNotificationPrompted()
+            },
+            title = { Text("Stay updated with AirMate") },
+            text = {
+                Text("Allow notifications to get real-time alerts for new chat messages, event RSVPs, meetup requests, verified friendships, and important safety updates.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showNotificationRationale = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            onMarkNotificationPrompted()
+                        }
+                    },
+                    modifier = Modifier.testTag("notification_rationale_allow_button")
+                ) {
+                    Text("Allow Notifications")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showNotificationRationale = false
+                        onMarkNotificationPrompted()
+                    },
+                    modifier = Modifier.testTag("notification_rationale_not_now_button")
+                ) {
+                    Text("Not now")
+                }
             }
         )
     }

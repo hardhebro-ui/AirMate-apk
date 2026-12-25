@@ -1773,3 +1773,824 @@ test("Build 03A: expired pending meetup can transition to EXPIRED but not ACCEPT
     })
   );
 });
+
+test("Build 03E: posts update keeps posts strictly text-only (no mediaUrl or non-TEXT mediaType)", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_text_only_03e").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorUsername: "alice",
+      caption: "Hello AirMate!",
+      mediaType: "TEXT",
+      visibility: "PUBLIC",
+      likesCount: 0,
+      commentsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Caption update stays text-only -> allowed
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_text_only_03e").update({
+      caption: "Updated text update!",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Injecting mediaUrl on update -> rejected
+  await assertFails(
+    aliceDb.collection("posts").doc("post_text_only_03e").update({
+      mediaUrl: "https://example.com/photo.jpg",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Flipping mediaType to PHOTO on update -> rejected
+  await assertFails(
+    aliceDb.collection("posts").doc("post_text_only_03e").update({
+      mediaType: "PHOTO",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+});
+
+test("Build 03E: host attendee approval enforces ACTIVE event status and capacity limits", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("events").doc("evt_cap_03e").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Full Event",
+      description: "Capacity check",
+      category: "COFFEE",
+      areaLabel: "Downtown",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      visibility: "PUBLIC",
+      attendeeCount: 2,
+      maxAttendees: 2,
+      scheduledLabel: "Tonight",
+      requiresApproval: true,
+      status: "ACTIVE",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("events").doc("evt_cap_03e").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_cap_03e",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "REQUESTED",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("events").doc("evt_cancelled_03e").set({
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      title: "Cancelled Event",
+      description: "Inactive check",
+      category: "COFFEE",
+      areaLabel: "Downtown",
+      coarseLat: 37.76,
+      coarseLng: -122.42,
+      visibility: "PUBLIC",
+      attendeeCount: 1,
+      maxAttendees: 5,
+      scheduledLabel: "Tonight",
+      requiresApproval: true,
+      status: "CANCELLED",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("events").doc("evt_cancelled_03e").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_cancelled_03e",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "REQUESTED",
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  // Approving on cancelled event -> rejected
+  await assertFails(
+    aliceDb.collection("events").doc("evt_cancelled_03e").collection("attendees").doc(BOB_UID).update({
+      status: "APPROVED",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Declining on cancelled event -> still allowed
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_cancelled_03e").collection("attendees").doc(BOB_UID).update({
+      status: "DECLINED",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Approving over maxAttendees without increasing maxAttendees -> rejected
+  await assertFails(
+    aliceDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 500);
+      tx.update(aliceDb.collection("events").doc("evt_cap_03e"), {
+        attendeeCount: 3,
+        updatedAt: ts,
+      });
+      tx.update(aliceDb.collection("events").doc("evt_cap_03e").collection("attendees").doc(BOB_UID), {
+        status: "APPROVED",
+        updatedAt: ts,
+      });
+    })
+  );
+
+  // Raising capacity and approving atomically -> allowed
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 500);
+      tx.update(aliceDb.collection("events").doc("evt_cap_03e"), {
+        maxAttendees: 3,
+        attendeeCount: 3,
+        updatedAt: ts,
+      });
+      tx.update(aliceDb.collection("events").doc("evt_cap_03e").collection("attendees").doc(BOB_UID), {
+        status: "APPROVED",
+        updatedAt: ts,
+      });
+    })
+  );
+});
+
+// --- Build 03F Security Rules Tests: Real-Time Chat & Persistent Feed ---
+
+test("Build 03F: canonical 1:1 conversations allow participants and block outsiders, duplicates, and spoofed lastSenderId", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+  const pair = [ALICE_UID, BOB_UID].sort();
+  const dmId = `dm_${pair[0]}_${pair[1]}`;
+  const reverseDmId = `dm_${pair[1]}_${pair[0]}`;
+
+  // Non-canonical unsorted dm_ ID -> rejected
+  await assertFails(
+    aliceDb.collection("conversations").doc(reverseDmId).set({
+      participantUids: [pair[1], pair[0]],
+      title: "Bad order",
+      lastMessage: "",
+      lastSenderId: ALICE_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Spoofed lastSenderId on create -> rejected
+  await assertFails(
+    aliceDb.collection("conversations").doc(dmId).set({
+      participantUids: pair,
+      title: "Spoofed",
+      lastMessage: "Hi",
+      lastSenderId: BOB_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Valid canonical 1:1 conversation create -> allowed
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc(dmId).set({
+      participantUids: pair,
+      title: "Alice & Bob",
+      lastMessage: "",
+      lastSenderId: ALICE_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Overwriting existing canonical conversation (changing createdAt) -> rejected
+  await assertFails(
+    bobDb.collection("conversations").doc(dmId).set({
+      participantUids: pair,
+      title: "Duplicate attempt",
+      lastMessage: "",
+      lastSenderId: BOB_UID,
+      createdAt: new Date(Date.now() - 5000),
+      updatedAt: now,
+    })
+  );
+
+  // Both participants can read/list; outsider Charlie denied
+  await assertSucceeds(aliceDb.collection("conversations").doc(dmId).get());
+  await assertSucceeds(bobDb.collection("conversations").doc(dmId).get());
+  await assertSucceeds(bobDb.collection("conversations").where("participantUids", "array-contains", BOB_UID).get());
+  await assertFails(charlieDb.collection("conversations").doc(dmId).get());
+
+  // Spoofed lastSenderId on update -> rejected
+  await assertFails(
+    aliceDb.collection("conversations").doc(dmId).update({
+      lastMessage: "Spoofed update",
+      lastSenderId: BOB_UID,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Mutating participantUids on update -> rejected
+  await assertFails(
+    aliceDb.collection("conversations").doc(dmId).update({
+      participantUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Valid message send + preview update in atomic transaction -> allowed
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 1000);
+      tx.set(aliceDb.collection("conversations").doc(dmId).collection("messages").doc("msg_1"), {
+        conversationId: dmId,
+        senderId: ALICE_UID,
+        participantUids: pair,
+        text: "Hey Bob! Ready for coffee?",
+        createdAt: ts,
+      });
+      tx.update(aliceDb.collection("conversations").doc(dmId), {
+        lastMessage: "Hey Bob! Ready for coffee?",
+        lastSenderId: ALICE_UID,
+        updatedAt: ts,
+      });
+    })
+  );
+
+  // Participants can read/list messages; outsider Charlie denied
+  await assertSucceeds(bobDb.collection("conversations").doc(dmId).collection("messages").get());
+  await assertFails(charlieDb.collection("conversations").doc(dmId).collection("messages").get());
+  await assertFails(charlieDb.collection("conversations").doc(dmId).collection("messages").doc("msg_1").get());
+});
+
+test("Build 03F: messages validate sender, participant match, text bounds, and immutability", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+  const pair = [ALICE_UID, BOB_UID].sort();
+  const dmId = `dm_${pair[0]}_${pair[1]}`;
+
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc(dmId).set({
+      participantUids: pair,
+      title: "Alice & Bob",
+      lastMessage: "",
+      lastSenderId: ALICE_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Sender impersonation -> rejected
+  await assertFails(
+    bobDb.collection("conversations").doc(dmId).collection("messages").doc("msg_imp").set({
+      conversationId: dmId,
+      senderId: ALICE_UID,
+      participantUids: pair,
+      text: "Pretending to be Alice",
+      createdAt: now,
+    })
+  );
+
+  // Outsider sending -> rejected
+  await assertFails(
+    charlieDb.collection("conversations").doc(dmId).collection("messages").doc("msg_out").set({
+      conversationId: dmId,
+      senderId: CHARLIE_UID,
+      participantUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      text: "Injecting myself",
+      createdAt: now,
+    })
+  );
+
+  // Mismatched participantUids (adding Charlie even as Alice) -> rejected
+  await assertFails(
+    aliceDb.collection("conversations").doc(dmId).collection("messages").doc("msg_bad_p").set({
+      conversationId: dmId,
+      senderId: ALICE_UID,
+      participantUids: [ALICE_UID, BOB_UID, CHARLIE_UID],
+      text: "Leaking chat to Charlie",
+      createdAt: now,
+    })
+  );
+
+  // Empty, whitespace-only, and oversized (> 1000 chars) messages -> rejected
+  await assertFails(
+    aliceDb.collection("conversations").doc(dmId).collection("messages").doc("msg_empty").set({
+      conversationId: dmId,
+      senderId: ALICE_UID,
+      participantUids: pair,
+      text: "",
+      createdAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("conversations").doc(dmId).collection("messages").doc("msg_ws").set({
+      conversationId: dmId,
+      senderId: ALICE_UID,
+      participantUids: pair,
+      text: "   \n\t  ",
+      createdAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("conversations").doc(dmId).collection("messages").doc("msg_big").set({
+      conversationId: dmId,
+      senderId: ALICE_UID,
+      participantUids: pair,
+      text: "a".repeat(1001),
+      createdAt: now,
+    })
+  );
+
+  // Exactly 1000 chars -> allowed
+  await assertSucceeds(
+    bobDb.collection("conversations").doc(dmId).collection("messages").doc("msg_ok").set({
+      conversationId: dmId,
+      senderId: BOB_UID,
+      participantUids: pair,
+      text: "b".repeat(1000),
+      createdAt: now,
+    })
+  );
+
+  // Messages are immutable (update & delete rejected)
+  await assertFails(
+    bobDb.collection("conversations").doc(dmId).collection("messages").doc("msg_ok").update({
+      text: "Edited",
+    })
+  );
+  await assertFails(
+    bobDb.collection("conversations").doc(dmId).collection("messages").doc("msg_ok").delete()
+  );
+});
+
+test("Build 03F: blocked users cannot create conversations, update previews, or send messages", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+  const pair = [ALICE_UID, BOB_UID].sort();
+  const dmId = `dm_${pair[0]}_${pair[1]}`;
+
+  // Seed existing conversation before block
+  await assertSucceeds(
+    aliceDb.collection("conversations").doc(dmId).set({
+      participantUids: pair,
+      title: "Alice & Bob",
+      lastMessage: "Initial",
+      lastSenderId: ALICE_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Alice blocks Bob
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("blockedUsers").doc(BOB_UID).set({
+      blockerId: ALICE_UID,
+      blockedUserId: BOB_UID,
+      createdAt: now,
+    })
+  );
+
+  // Blocked Bob cannot send message or update conversation
+  await assertFails(
+    bobDb.collection("conversations").doc(dmId).collection("messages").doc("msg_blocked").set({
+      conversationId: dmId,
+      senderId: BOB_UID,
+      participantUids: pair,
+      text: "Are you there?",
+      createdAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    bobDb.collection("conversations").doc(dmId).update({
+      lastMessage: "Blocked update",
+      lastSenderId: BOB_UID,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Creating a brand-new conversation between blocked pair -> rejected
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  await assertSucceeds(
+    charlieDb.collection("users").doc(CHARLIE_UID).collection("blockedUsers").doc(BOB_UID).set({
+      blockerId: CHARLIE_UID,
+      blockedUserId: BOB_UID,
+      createdAt: now,
+    })
+  );
+  const pairBC = [BOB_UID, CHARLIE_UID].sort();
+  await assertFails(
+    bobDb.collection("conversations").doc(`dm_${pairBC[0]}_${pairBC[1]}`).set({
+      participantUids: pairBC,
+      title: "Blocked DM",
+      lastMessage: "",
+      lastSenderId: BOB_UID,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Build 03F: persistent feed likes enforce atomic count updates, uniqueness, and post accessibility", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  // Public post & private post by Alice
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_like_pub").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorUsername: "alice",
+      caption: "Public hangout note",
+      mediaType: "TEXT",
+      visibility: "PUBLIC",
+      likesCount: 0,
+      commentsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_like_priv").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorUsername: "alice",
+      caption: "Private note",
+      mediaType: "TEXT",
+      visibility: "FRIENDS",
+      likesCount: 0,
+      commentsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Forged likesCount bump without like doc -> rejected
+  await assertFails(
+    bobDb.collection("posts").doc("post_like_pub").update({
+      likesCount: 1,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Standalone like doc without atomic likesCount +1 -> rejected
+  await assertFails(
+    bobDb.collection("posts").doc("post_like_pub").collection("likes").doc(BOB_UID).set({
+      postId: "post_like_pub",
+      userId: BOB_UID,
+      createdAt: now,
+    })
+  );
+
+  // Valid atomic like by Bob -> allowed
+  await assertSucceeds(
+    bobDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 1000);
+      const postRef = bobDb.collection("posts").doc("post_like_pub");
+      const likeRef = postRef.collection("likes").doc(BOB_UID);
+      tx.set(likeRef, { postId: "post_like_pub", userId: BOB_UID, createdAt: ts });
+      tx.update(postRef, { likesCount: 1, updatedAt: ts });
+    })
+  );
+
+  // Duplicate like by Bob -> rejected
+  await assertFails(
+    bobDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 800);
+      const postRef = bobDb.collection("posts").doc("post_like_pub");
+      const likeRef = postRef.collection("likes").doc(BOB_UID);
+      tx.set(likeRef, { postId: "post_like_pub", userId: BOB_UID, createdAt: ts });
+      tx.update(postRef, { likesCount: 2, updatedAt: ts });
+    })
+  );
+
+  // Liking non-existent or non-public post -> rejected
+  await assertFails(
+    bobDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 800);
+      const postRef = bobDb.collection("posts").doc("post_missing");
+      tx.set(postRef.collection("likes").doc(BOB_UID), {
+        postId: "post_missing",
+        userId: BOB_UID,
+        createdAt: ts,
+      });
+    })
+  );
+  await assertFails(
+    bobDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 800);
+      const postRef = bobDb.collection("posts").doc("post_like_priv");
+      tx.set(postRef.collection("likes").doc(BOB_UID), {
+        postId: "post_like_priv",
+        userId: BOB_UID,
+        createdAt: ts,
+      });
+      tx.update(postRef, { likesCount: 1, updatedAt: ts });
+    })
+  );
+
+  // Valid atomic unlike by Bob -> allowed
+  await assertSucceeds(
+    bobDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 500);
+      const postRef = bobDb.collection("posts").doc("post_like_pub");
+      const likeRef = postRef.collection("likes").doc(BOB_UID);
+      tx.delete(likeRef);
+      tx.update(postRef, { likesCount: 0, updatedAt: ts });
+    })
+  );
+
+  // Orphan like cleanup after author deletes post -> allowed
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const ts = new Date(Date.now() - 400);
+      const postRef = aliceDb.collection("posts").doc("post_like_pub");
+      tx.set(postRef.collection("likes").doc(ALICE_UID), {
+        postId: "post_like_pub",
+        userId: ALICE_UID,
+        createdAt: ts,
+      });
+      tx.update(postRef, { likesCount: 1, updatedAt: ts });
+    })
+  );
+  await assertSucceeds(aliceDb.collection("posts").doc("post_like_pub").delete());
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_like_pub").collection("likes").doc(ALICE_UID).delete()
+  );
+});
+
+test("Build 03F: private feed bookmarks are strictly owner-only and reject missing/private posts", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_bm_pub").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorUsername: "alice",
+      caption: "Great brunch spot",
+      mediaType: "TEXT",
+      visibility: "PUBLIC",
+      likesCount: 0,
+      commentsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_bm_priv").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorUsername: "alice",
+      caption: "Draft note",
+      mediaType: "TEXT",
+      visibility: "FRIENDS",
+      likesCount: 0,
+      commentsCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob bookmarks Alice's public post -> allowed
+  const bobBmRef = bobDb.collection("users").doc(BOB_UID).collection("bookmarks").doc("post_bm_pub");
+  await assertSucceeds(
+    bobBmRef.set({
+      userId: BOB_UID,
+      postId: "post_bm_pub",
+      createdAt: now,
+    })
+  );
+
+  // Owner read & list -> allowed; update -> denied
+  await assertSucceeds(bobBmRef.get());
+  await assertSucceeds(bobDb.collection("users").doc(BOB_UID).collection("bookmarks").get());
+  await assertFails(bobBmRef.update({ createdAt: new Date(Date.now() - 1000) }));
+
+  // Other user (Alice) cannot read, list, create, or delete Bob's bookmarks
+  await assertFails(aliceDb.collection("users").doc(BOB_UID).collection("bookmarks").doc("post_bm_pub").get());
+  await assertFails(aliceDb.collection("users").doc(BOB_UID).collection("bookmarks").get());
+  await assertFails(aliceDb.collection("users").doc(BOB_UID).collection("bookmarks").doc("post_bm_pub").delete());
+
+  // Bookmarking missing or non-public post -> rejected
+  await assertFails(
+    bobDb.collection("users").doc(BOB_UID).collection("bookmarks").doc("post_missing").set({
+      userId: BOB_UID,
+      postId: "post_missing",
+      createdAt: now,
+    })
+  );
+  await assertFails(
+    bobDb.collection("users").doc(BOB_UID).collection("bookmarks").doc("post_bm_priv").set({
+      userId: BOB_UID,
+      postId: "post_bm_priv",
+      createdAt: now,
+    })
+  );
+
+  // Owner can remove bookmark even after post is deleted
+  await assertSucceeds(aliceDb.collection("posts").doc("post_bm_pub").delete());
+  await assertSucceeds(bobBmRef.delete());
+});
+
+test("Build 03G: fcmTokens support owner-only multi-device CRUD and block outsiders/invalid payloads", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+
+  const tok1Ref = aliceDb.collection("users").doc(ALICE_UID).collection("fcmTokens").doc("tok_device_one");
+  const tok2Ref = aliceDb.collection("users").doc(ALICE_UID).collection("fcmTokens").doc("tok_device_two");
+
+  // Multi-device registration -> allowed
+  await assertSucceeds(
+    tok1Ref.set({
+      userId: ALICE_UID,
+      token: "fcm_token_device_one_valid_123456",
+      platform: "ANDROID",
+      appVersion: "1.0.0",
+      deviceLabel: "Pixel 8",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    tok2Ref.set({
+      userId: ALICE_UID,
+      token: "fcm_token_device_two_valid_789012",
+      platform: "ANDROID",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Owner read, list, update (rotation), delete -> allowed
+  await assertSucceeds(tok1Ref.get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("fcmTokens").get());
+  await assertSucceeds(
+    tok1Ref.update({
+      token: "fcm_token_device_one_rotated_99999",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertSucceeds(tok2Ref.delete());
+
+  // Outsider (Bob) cannot read, list, create, update, or delete Alice's tokens
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("fcmTokens").doc("tok_device_one").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("fcmTokens").get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("fcmTokens").doc("tok_bob_inject").set({
+      userId: ALICE_UID,
+      token: "fcm_token_injected_by_bob_123456",
+      platform: "ANDROID",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("fcmTokens").doc("tok_device_one").delete());
+
+  // Invalid platform or short token -> rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("fcmTokens").doc("tok_bad_platform").set({
+      userId: ALICE_UID,
+      token: "fcm_token_valid_length_123456789",
+      platform: "WEB",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("fcmTokens").doc("tok_short").set({
+      userId: ALICE_UID,
+      token: "short",
+      platform: "ANDROID",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Build 03G: notificationPreferences are strictly owner-only default doc and non-deletable", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+
+  const prefRef = aliceDb.collection("users").doc(ALICE_UID).collection("notificationPreferences").doc("default");
+
+  await assertSucceeds(
+    prefRef.set({
+      userId: ALICE_UID,
+      enabled: true,
+      messages: true,
+      events: true,
+      meetups: false,
+      friendships: true,
+      feedActivity: true,
+      accountAndSafety: true,
+      updatedAt: now,
+    })
+  );
+
+  // Owner read & update -> allowed
+  await assertSucceeds(prefRef.get());
+  await assertSucceeds(prefRef.update({ messages: false, updatedAt: new Date(Date.now() - 500) }));
+
+  // Non-default doc ID -> rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("notificationPreferences").doc("other").set({
+      userId: ALICE_UID,
+      enabled: true,
+      messages: true,
+      events: true,
+      meetups: true,
+      friendships: true,
+      feedActivity: true,
+      accountAndSafety: true,
+      updatedAt: now,
+    })
+  );
+
+  // Delete -> denied
+  await assertFails(prefRef.delete());
+
+  // Outsider read & write -> denied
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("notificationPreferences").doc("default").get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("notificationPreferences").doc("default").update({ enabled: false, updatedAt: now })
+  );
+});
+
+test("Build 03G: notifications enforce extended schema, owner-only access, and block cross-user spoofing", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+
+  // Extended routing fields & new types (MESSAGE, FEED, SAFETY) for self -> allowed
+  await assertSucceeds(
+    aliceDb.collection("notifications").doc("notif_self_msg").set({
+      userId: ALICE_UID,
+      type: "MESSAGE",
+      category: "CHAT_MESSAGE",
+      title: "Reminder",
+      body: "Sent you a message",
+      read: false,
+      actorId: BOB_UID,
+      actorName: "Bob",
+      targetType: "CONVERSATION",
+      targetId: `dm_${[ALICE_UID, BOB_UID].sort().join("_")}`,
+      secondaryId: "msg_1",
+      dedupeKey: "notif_self_msg",
+      createdAt: now,
+    })
+  );
+
+  // Client cannot forge a notification addressed to another user
+  await assertFails(
+    aliceDb.collection("notifications").doc("notif_spoof_bob").set({
+      userId: BOB_UID,
+      type: "SAFETY",
+      title: "Fake Alert",
+      body: "Spoofed notification",
+      read: false,
+      createdAt: now,
+    })
+  );
+
+  // Owner can mark read only; mutating body/title/type -> rejected
+  await assertSucceeds(aliceDb.collection("notifications").doc("notif_self_msg").update({ read: true }));
+  await assertFails(
+    aliceDb.collection("notifications").doc("notif_self_msg").update({ body: "Tampered", read: true })
+  );
+
+  // Outsider cannot read, list, update, or delete Alice's notification
+  await assertFails(bobDb.collection("notifications").doc("notif_self_msg").get());
+  await assertFails(bobDb.collection("notifications").where("userId", "==", ALICE_UID).get());
+  await assertFails(bobDb.collection("notifications").doc("notif_self_msg").update({ read: true }));
+  await assertFails(bobDb.collection("notifications").doc("notif_self_msg").delete());
+});
+
+test("Build 03G: notificationDeliveryLogs are strictly server-only (no client read/write)", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  await assertFails(aliceDb.collection("notificationDeliveryLogs").doc("log_1").get());
+  await assertFails(aliceDb.collection("notificationDeliveryLogs").get());
+  await assertFails(
+    aliceDb.collection("notificationDeliveryLogs").doc("log_1").set({
+      status: "SENT",
+      dedupeKey: "log_1",
+    })
+  );
+});

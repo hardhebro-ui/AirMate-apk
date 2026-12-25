@@ -4,7 +4,9 @@ import com.example.common.OperationType
 import com.example.common.handleFirestoreError
 import com.example.domain.MeetingStatus
 import com.example.domain.MeetupLifecycle
+import com.example.messaging.ChatLogic
 import com.example.models.AppNotification
+import com.example.models.ChatMessage
 import com.example.models.Conversation
 import com.example.models.Friendship
 import com.example.models.MeetingRequest
@@ -13,6 +15,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -20,35 +23,227 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.Date
 
+data class MessagesPage(
+    val messages: List<ChatMessage>,
+    val oldestSnapshot: DocumentSnapshot?,
+    val hasMore: Boolean
+)
+
 class InboxRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth
 ) {
     private fun requireUserId(): String =
         auth.currentUser?.uid
-            ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
+            ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
 
     fun observeConversations(userId: String): Flow<List<Conversation>> =
         db.collection("conversations")
             .whereArrayContains("participantUids", userId)
+            .limit(50)
             .snapshots()
-            .map { it.toObjects(Conversation::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+            .map { snapshot ->
+                snapshot.toObjects(Conversation::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .sortedByDescending { it.updatedAt?.toDate()?.time ?: it.createdAt?.toDate()?.time ?: 0L }
+            }
+
+    /**
+     * Reuses an existing canonical 1:1 conversation or creates one atomically.
+     * Does not auto-create friendships and enforces canonical sorted IDs to prevent duplicates.
+     */
+    suspend fun getOrCreateDirectConversation(
+        otherUid: String,
+        title: String
+    ): Result<Conversation> {
+        var path = "conversations"
+        return try {
+            val uid = requireUserId()
+            require(otherUid.isNotBlank() && otherUid != uid) { "Cannot start a conversation with this user." }
+            val conversationId = ChatLogic.canonicalDirectConversationId(uid, otherUid)
+            val pair = ChatLogic.canonicalParticipantPair(uid, otherUid)
+            val safeTitle = title.trim().ifBlank { "AirMate Chat" }.take(ChatLogic.MAX_TITLE_LENGTH)
+            val convRef = db.collection("conversations").document(conversationId)
+            path = convRef.path
+
+            val existing = convRef.get().await()
+            if (existing.exists()) {
+                val conv = existing.toObject(Conversation::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("Conversation could not be loaded.")
+                check(uid in conv.participantUids) { "You do not have access to this conversation." }
+                return Result.success(conv.copy(id = conversationId))
+            }
+
+            db.runTransaction { tx ->
+                val snap = tx.get(convRef)
+                if (!snap.exists()) {
+                    tx.set(
+                        convRef,
+                        mapOf(
+                            "participantUids" to pair,
+                            "title" to safeTitle,
+                            "lastMessage" to "",
+                            "lastSenderId" to uid,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }.await()
+
+            Result.success(
+                Conversation(
+                    id = conversationId,
+                    participantUids = pair,
+                    title = safeTitle,
+                    lastMessage = "",
+                    lastSenderId = uid
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeLatestMessages(
+        conversationId: String,
+        pageSize: Long = ChatLogic.PAGE_SIZE
+    ): Flow<MessagesPage> =
+        db.collection("conversations")
+            .document(conversationId)
+            .collection("messages")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(pageSize)
+            .snapshots()
+            .map { snapshot ->
+                val messages = snapshot.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                MessagesPage(
+                    messages = messages,
+                    oldestSnapshot = snapshot.documents.lastOrNull(),
+                    hasMore = snapshot.documents.size >= pageSize
+                )
+            }
+
+    suspend fun loadOlderMessages(
+        conversationId: String,
+        afterSnapshot: DocumentSnapshot,
+        pageSize: Long = ChatLogic.PAGE_SIZE
+    ): Result<MessagesPage> {
+        val path = "conversations/$conversationId/messages"
+        return try {
+            requireUserId()
+            require(conversationId.isNotBlank()) { "Invalid conversation." }
+            val snapshot = db.collection("conversations")
+                .document(conversationId)
+                .collection("messages")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .startAfter(afterSnapshot)
+                .limit(pageSize)
+                .get()
+                .await()
+            val messages = snapshot.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            Result.success(
+                MessagesPage(
+                    messages = messages,
+                    oldestSnapshot = snapshot.documents.lastOrNull(),
+                    hasMore = snapshot.documents.size >= pageSize
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Atomically writes a chat message using a stable clientMessageId (idempotent retries)
+     * and updates parent conversation preview metadata.
+     */
+    suspend fun sendMessage(
+        conversationId: String,
+        clientMessageId: String,
+        rawText: String
+    ): Result<Unit> {
+        val path = "conversations/$conversationId/messages/$clientMessageId"
+        return try {
+            val uid = requireUserId()
+            require(conversationId.isNotBlank() && clientMessageId.isNotBlank()) { "Invalid message reference." }
+            val validationError = ChatLogic.validateMessageText(rawText)
+            if (validationError != null) {
+                return Result.failure(IllegalArgumentException(validationError))
+            }
+            val cleanText = rawText.trim()
+            val preview = ChatLogic.normalizeLastMessagePreview(cleanText)
+
+            val convRef = db.collection("conversations").document(conversationId)
+            val msgRef = convRef.collection("messages").document(clientMessageId)
+
+            db.runTransaction { tx ->
+                val convSnap = tx.get(convRef)
+                if (!convSnap.exists()) {
+                    throw IllegalStateException("This conversation is no longer available.")
+                }
+                @Suppress("UNCHECKED_CAST")
+                val participants = (convSnap.get("participantUids") as? List<String>).orEmpty()
+                if (uid !in participants) {
+                    throw IllegalStateException("You are not a participant in this conversation.")
+                }
+                val existingMsg = tx.get(msgRef)
+                if (existingMsg.exists()) {
+                    // Idempotent retry: already persisted.
+                    return@runTransaction
+                }
+                tx.set(
+                    msgRef,
+                    mapOf(
+                        "conversationId" to conversationId,
+                        "senderId" to uid,
+                        "participantUids" to participants,
+                        "text" to cleanText,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                tx.update(
+                    convRef,
+                    mapOf(
+                        "lastMessage" to preview,
+                        "lastSenderId" to uid,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
 
     fun observeMeetingRequests(userId: String): Flow<List<MeetingRequest>> =
         db.collection("meetings")
             .whereArrayContains("participantUids", userId)
+            .limit(100)
             .snapshots()
             .map { it.toObjects(MeetingRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
 
     fun observeFriendships(userId: String): Flow<List<Friendship>> =
         db.collection("friendships")
             .whereArrayContains("participantUids", userId)
+            .limit(100)
             .snapshots()
             .map { it.toObjects(Friendship::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
 
     fun observeNotifications(userId: String): Flow<List<AppNotification>> =
         db.collection("notifications")
             .whereEqualTo("userId", userId)
+            .limit(50)
             .snapshots()
             .map { it.toObjects(AppNotification::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
 

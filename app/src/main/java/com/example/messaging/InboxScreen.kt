@@ -26,13 +26,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Event
 import androidx.compose.material.icons.rounded.EventAvailable
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.PersonAddAlt
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -57,10 +63,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.common.EmptyStateCard
+import com.example.common.ErrorBanner
 import com.example.common.SaathAvatar
 import com.example.domain.MeetingStatus
 import com.example.domain.MeetupLifecycle
+import com.example.models.AppNotification
+import com.example.models.Conversation
 import com.example.models.MeetingRequest
+import com.example.notifications.NotificationCenterViewModel
+import com.example.notifications.NotificationLogic
 import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SaathTealDark
@@ -68,12 +79,16 @@ import com.example.ui.theme.SaathTealDark
 @Composable
 fun InboxScreen(
     viewModel: InboxViewModel,
+    notificationViewModel: NotificationCenterViewModel,
     snackbarHostState: SnackbarHostState,
     onExploreClick: () -> Unit,
     onOpenEventId: (String) -> Unit,
+    onOpenConversation: (Conversation, String) -> Unit,
+    onNotificationClick: (AppNotification) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val notifState by notificationViewModel.uiState.collectAsStateWithLifecycle()
     val extended = LocalSaathColors.current
     var pendingCancelMeeting by remember { mutableStateOf<MeetingRequest?>(null) }
 
@@ -81,6 +96,12 @@ fun InboxScreen(
         state.statusMessage?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.clearStatusMessage()
+        }
+    }
+    LaunchedEffect(notifState.statusMessage) {
+        notifState.statusMessage?.let {
+            snackbarHostState.showSnackbar(it)
+            notificationViewModel.clearStatusMessage()
         }
     }
 
@@ -140,22 +161,59 @@ fun InboxScreen(
                                 shape = MaterialTheme.shapes.large,
                                 color = MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                tonalElevation = 0.dp
+                                tonalElevation = 0.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onOpenConversation(conv, conv.title.ifBlank { "AirMate Chat" })
+                                    }
+                                    .testTag("conversation_row_${conv.id}")
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(14.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     SaathAvatar(
-                                        initials = conv.title.take(2),
+                                        initials = conv.title.ifBlank { "AM" }.take(2),
                                         size = 46.dp,
                                         accentColor = SaathTealDark
                                     )
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(conv.title, style = MaterialTheme.typography.titleSmall, maxLines = 1)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = conv.title.ifBlank { "AirMate Chat" },
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            val ts = conv.updatedAt?.toDate()?.time
+                                                ?: conv.createdAt?.toDate()?.time
+                                            if (ts != null && ts > 0L) {
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text(
+                                                    text = ChatLogic.formatMessageTimestamp(ts, state.nowMillis),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
                                         Spacer(modifier = Modifier.height(3.dp))
-                                        Text(conv.lastMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                        val preview = when {
+                                            conv.lastMessage.isBlank() -> "Tap to start chatting"
+                                            conv.lastSenderId == state.currentUserId -> "You: ${conv.lastMessage}"
+                                            else -> conv.lastMessage
+                                        }
+                                        Text(
+                                            text = preview,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
                                     }
                                 }
                             }
@@ -324,7 +382,16 @@ fun InboxScreen(
                                     onStart = { viewModel.startMeeting(req) },
                                     onConfirmComplete = { viewModel.confirmMeetingCompletion(req) },
                                     onMarkExpired = { viewModel.expireMeeting(req) },
-                                    onCancelClick = { pendingCancelMeeting = req }
+                                    onCancelClick = { pendingCancelMeeting = req },
+                                    onMessageClick = {
+                                        val otherUid = if (req.requesterId == state.currentUserId) req.hostId else req.requesterId
+                                        val otherName = if (req.requesterId == state.currentUserId) {
+                                            req.hostName?.takeIf { it.isNotBlank() } ?: "AirMate Member"
+                                        } else {
+                                            req.requesterName?.takeIf { it.isNotBlank() } ?: "AirMate Member"
+                                        }
+                                        viewModel.openDirectConversation(otherUid, otherName, onOpenConversation)
+                                    }
                                 )
                             }
                         }
@@ -348,7 +415,18 @@ fun InboxScreen(
                                     onStart = {},
                                     onConfirmComplete = {},
                                     onMarkExpired = {},
-                                    onCancelClick = {}
+                                    onCancelClick = {},
+                                    onMessageClick = if (MeetingStatus.fromRaw(req.status) == MeetingStatus.COMPLETED) {
+                                        {
+                                            val otherUid = if (req.requesterId == state.currentUserId) req.hostId else req.requesterId
+                                            val otherName = if (req.requesterId == state.currentUserId) {
+                                                req.hostName?.takeIf { it.isNotBlank() } ?: "AirMate Member"
+                                            } else {
+                                                req.requesterName?.takeIf { it.isNotBlank() } ?: "AirMate Member"
+                                            }
+                                            viewModel.openDirectConversation(otherUid, otherName, onOpenConversation)
+                                        }
+                                    } else null
                                 )
                             }
                         }
@@ -397,12 +475,18 @@ fun InboxScreen(
                             } else {
                                 fr.requesterName?.takeIf { it.isNotBlank() } ?: "Verified AirMate"
                             }
+                            val otherUid = if (fr.requesterId == state.currentUserId) fr.recipientId else fr.requesterId
                             Surface(
                                 shape = MaterialTheme.shapes.large,
                                 color = MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                 tonalElevation = 0.dp,
-                                modifier = Modifier.fillMaxWidth().testTag("verified_friend_card_${fr.id}")
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        viewModel.openDirectConversation(otherUid, counterpartName, onOpenConversation)
+                                    }
+                                    .testTag("verified_friend_card_${fr.id}")
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -417,7 +501,7 @@ fun InboxScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(counterpartName, style = MaterialTheme.typography.titleSmall)
                                         Text(
-                                            text = "Confirmed via mutual meetup completion",
+                                            text = "Verified • Tap to message",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -440,22 +524,86 @@ fun InboxScreen(
                 }
 
                 InboxSection.NOTIFICATIONS -> {
-                    if (state.notifications.isEmpty()) {
-                        item {
+                    notifState.errorMessage?.let { err ->
+                        item(key = "notif_error") {
+                            ErrorBanner(message = err, onDismiss = { notificationViewModel.clearError() })
+                        }
+                    }
+
+                    if (notifState.notifications.isNotEmpty() || notifState.unreadCount > 0) {
+                        item(key = "notif_header_bar") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (notifState.unreadCount > 0) {
+                                        "${notifState.unreadCount} unread"
+                                    } else {
+                                        "All caught up"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                if (notifState.unreadCount > 0) {
+                                    TextButton(
+                                        enabled = !notifState.isMarkingAllRead,
+                                        onClick = { notificationViewModel.markAllRead() },
+                                        modifier = Modifier.testTag("notifications_mark_all_read")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DoneAll,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(if (notifState.isMarkingAllRead) "Updating…" else "Mark all read")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (notifState.isLoading && notifState.notifications.isEmpty()) {
+                        item(key = "notif_loading") {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 36.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                    } else if (notifState.notifications.isEmpty()) {
+                        item(key = "notif_empty") {
                             EmptyStateCard(
                                 icon = Icons.Rounded.NotificationsNone,
                                 title = "All caught up",
-                                description = "Event reminders, saved spots, and meetup updates will appear here."
+                                description = "Messages, event updates, meetup requests, verified friendships, and post reactions will appear here."
                             )
                         }
                     } else {
-                        items(state.notifications, key = { it.id.ifBlank { it.title } }) { notif ->
+                        items(notifState.notifications, key = { it.id.ifBlank { "${it.type}_${it.title}" } }) { notif ->
+                            val categoryIcon = when (notif.type.uppercase()) {
+                                "MESSAGE" -> Icons.Rounded.ChatBubbleOutline
+                                "EVENT" -> Icons.Rounded.Event
+                                "MEETUP" -> Icons.Rounded.Group
+                                "FRIEND" -> Icons.Rounded.VerifiedUser
+                                "FEED" -> Icons.Rounded.FavoriteBorder
+                                "SAFETY" -> Icons.Rounded.Security
+                                else -> Icons.Rounded.NotificationsNone
+                            }
+                            val tsMillis = notif.createdAt?.toDate()?.time ?: 0L
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { viewModel.markRead(notif) },
+                                    .clickable {
+                                        notificationViewModel.markRead(notif.id)
+                                        onNotificationClick(notif)
+                                    }
+                                    .testTag("notification_row_${notif.id}"),
                                 shape = MaterialTheme.shapes.large,
-                                color = if (!notif.read) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                color = if (!notif.read) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
                                 else MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(
                                     1.dp,
@@ -470,20 +618,60 @@ fun InboxScreen(
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(38.dp)
+                                            .size(40.dp)
                                             .clip(CircleShape)
                                             .background(MaterialTheme.colorScheme.primaryContainer),
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Icon(Icons.Rounded.NotificationsNone, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                                        Icon(
+                                            imageVector = categoryIcon,
+                                            contentDescription = NotificationLogic.typeLabel(notif.type),
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
                                     }
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(notif.title, style = MaterialTheme.typography.titleSmall, fontWeight = if (!notif.read) FontWeight.Bold else FontWeight.Medium)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = NotificationLogic.typeLabel(notif.type).uppercase(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = NotificationLogic.formatRelativeTime(tsMillis, state.nowMillis),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                         Spacer(modifier = Modifier.height(3.dp))
-                                        Text(notif.body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Text(
+                                            text = notif.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = if (!notif.read) FontWeight.Bold else FontWeight.Medium
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = notif.body,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        if (!notif.actorName.isNullOrBlank()) {
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Text(
+                                                text = "From ${notif.actorName}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
                                     }
                                     if (!notif.read) {
+                                        Spacer(modifier = Modifier.width(8.dp))
                                         Box(
                                             modifier = Modifier
                                                 .padding(top = 6.dp)
@@ -491,6 +679,29 @@ fun InboxScreen(
                                                 .clip(CircleShape)
                                                 .background(SaathCoral)
                                         )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (notifState.hasMoreOlder) {
+                            item(key = "notif_load_more") {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    OutlinedButton(
+                                        enabled = !notifState.isLoadingOlder,
+                                        onClick = { notificationViewModel.loadOlderNotifications() },
+                                        modifier = Modifier.testTag("notifications_load_more")
+                                    ) {
+                                        if (notifState.isLoadingOlder) {
+                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("Loading…")
+                                        } else {
+                                            Text("Load older alerts")
+                                        }
                                     }
                                 }
                             }
@@ -536,7 +747,8 @@ private fun MeetupRequestCard(
     onStart: () -> Unit,
     onConfirmComplete: () -> Unit,
     onMarkExpired: () -> Unit,
-    onCancelClick: () -> Unit
+    onCancelClick: () -> Unit,
+    onMessageClick: (() -> Unit)? = null
 ) {
     val extended = LocalSaathColors.current
     val isIncoming = req.hostId == currentUserId
@@ -687,6 +899,13 @@ private fun MeetupRequestCard(
                     }
                     val canCancel = (status == MeetingStatus.PENDING && isOutgoing) ||
                         status in setOf(MeetingStatus.ACCEPTED, MeetingStatus.IN_PROGRESS)
+                    if (status in setOf(MeetingStatus.ACCEPTED, MeetingStatus.IN_PROGRESS) && onMessageClick != null) {
+                        OutlinedButton(
+                            enabled = !isBusy,
+                            onClick = onMessageClick,
+                            modifier = Modifier.testTag("meeting_message_${req.id}")
+                        ) { Text("Message") }
+                    }
                     if (canCancel) {
                         OutlinedButton(
                             enabled = !isBusy,
@@ -695,6 +914,12 @@ private fun MeetupRequestCard(
                         ) { Text("Cancel") }
                     }
                 }
+            } else if (status == MeetingStatus.COMPLETED && onMessageClick != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onMessageClick,
+                    modifier = Modifier.testTag("meeting_message_${req.id}")
+                ) { Text("Message") }
             }
         }
     }

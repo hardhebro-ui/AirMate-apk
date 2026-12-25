@@ -552,6 +552,7 @@ class MapViewModel(
             _controls.value = _controls.value.copy(statusMessage = "This event is no longer accepting RSVPs.")
             return
         }
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val result = discoveryRepository.joinOrRequestEvent(event, displayName, photoUrl)
@@ -568,7 +569,7 @@ class MapViewModel(
     }
 
     fun leaveEvent(event: SocialEvent) {
-        if (event.sampleData || event.id.isBlank()) return
+        if (event.sampleData || event.id.isBlank() || _controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val result = discoveryRepository.leaveEvent(event.id)
@@ -581,6 +582,7 @@ class MapViewModel(
     }
 
     fun respondToEventAttendee(eventId: String, attendeeUid: String, approve: Boolean) {
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val result = discoveryRepository.respondToEventAttendee(eventId, attendeeUid, approve)
@@ -596,6 +598,7 @@ class MapViewModel(
     }
 
     fun saveEditedEvent(event: SocialEvent, form: EventFormState, onSuccess: () -> Unit) {
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true, editEventError = null)
             val result = discoveryRepository.updateEvent(
@@ -658,6 +661,7 @@ class MapViewModel(
     }
 
     fun cancelEvent(event: SocialEvent) {
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val result = discoveryRepository.cancelEvent(event.id)
@@ -680,6 +684,7 @@ class MapViewModel(
     }
 
     fun completeEvent(event: SocialEvent) {
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val result = discoveryRepository.completeEvent(event.id)
@@ -702,6 +707,7 @@ class MapViewModel(
     }
 
     fun cancelActivity(activity: CompanyActivity) {
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val result = discoveryRepository.cancelActivity(activity.id)
@@ -723,6 +729,7 @@ class MapViewModel(
     }
 
     fun inviteUserByUsername(event: SocialEvent, hostName: String, rawUsername: String) {
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val clean = rawUsername.trim().removePrefix("@").lowercase()
@@ -768,6 +775,7 @@ class MapViewModel(
     }
 
     fun revokeEventInvitation(eventId: String, inviteeUid: String) {
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val res = discoveryRepository.revokeEventInvitation(eventId, inviteeUid)
@@ -797,6 +805,7 @@ class MapViewModel(
     }
 
     fun updateEventComment(eventId: String, commentId: String, text: String) {
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val res = discoveryRepository.updateEventComment(eventId, commentId, text)
@@ -811,6 +820,7 @@ class MapViewModel(
     }
 
     fun deleteEventComment(eventId: String, commentId: String) {
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val res = discoveryRepository.deleteEventComment(eventId, commentId)
@@ -833,6 +843,7 @@ class MapViewModel(
             _controls.value = _controls.value.copy(statusMessage = "You posted this activity.")
             return
         }
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val result = inboxRepository.createMeetingRequest(
@@ -863,6 +874,7 @@ class MapViewModel(
             _controls.value = _controls.value.copy(statusMessage = "This is your own availability card.")
             return
         }
+        if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val result = inboxRepository.createMeetingRequest(
@@ -885,7 +897,7 @@ class MapViewModel(
     }
 
     fun blockUser(targetUid: String, displayName: String?, reason: String? = null) {
-        if (targetUid.isBlank() || targetUid == currentUserId) return
+        if (targetUid.isBlank() || targetUid == currentUserId || _controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
             val result = userRepository.blockUser(targetUid, displayName, reason)

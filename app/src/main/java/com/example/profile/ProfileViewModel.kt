@@ -278,6 +278,7 @@ class ProfileViewModel(
     }
 
     fun uploadProfileImage(encoded: EncodedImage) {
+        if (_isUpdatingPhoto.value) return
         viewModelScope.launch {
             _isUpdatingPhoto.value = true
             _photoError.value = null
@@ -310,6 +311,7 @@ class ProfileViewModel(
     }
 
     fun deleteProfileImage() {
+        if (_isUpdatingPhoto.value) return
         viewModelScope.launch {
             _isUpdatingPhoto.value = true
             _photoError.value = null
@@ -339,6 +341,7 @@ class ProfileViewModel(
         interests: List<String>,
         onSuccess: () -> Unit = {}
     ) {
+        if (_isSavingProfile.value) return
         viewModelScope.launch {
             _isSavingProfile.value = true
             _photoError.value = null
@@ -366,6 +369,7 @@ class ProfileViewModel(
     }
 
     fun setDiscoverable(discoverable: Boolean) {
+        if (_isUpdatingPrivacy.value) return
         viewModelScope.launch {
             _isUpdatingPrivacy.value = true
             _photoError.value = null

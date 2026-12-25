@@ -428,12 +428,11 @@ class ProfileSetupViewModel(
                                         generalError = imgResult.exceptionOrNull()?.let { err ->
                                             friendlyFirestoreErrorMessage(
                                                 err,
-                                                "Profile saved, but your photo couldn't be uploaded. You can retry on your Profile tab."
+                                                "Your profile was saved, but your photo couldn't be uploaded. Tap Finish to retry or remove the photo to continue."
                                             )
-                                        } ?: "Profile saved, but your photo couldn't be uploaded."
+                                        } ?: "Your profile was saved, but your photo couldn't be uploaded. Tap Finish to retry or remove the photo to continue."
                                     )
                                 }
-                                onCompleted(saved)
                                 return@fold
                             }
                         }

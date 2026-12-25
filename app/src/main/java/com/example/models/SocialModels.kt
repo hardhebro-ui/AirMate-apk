@@ -116,6 +116,7 @@ data class Conversation(
     val participantUids: List<String> = emptyList(),
     val title: String = "",
     val lastMessage: String = "",
+    val lastSenderId: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     val sampleData: Boolean = false,
@@ -136,16 +137,68 @@ data class ChatMessage(
 
 @Keep
 @IgnoreExtraProperties
+data class PostLike(
+    @DocumentId val id: String = "",
+    val postId: String = "",
+    val userId: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class PostBookmark(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val postId: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
 data class AppNotification(
     @DocumentId val id: String = "",
     val userId: String = "",
     val type: String = "EVENT",
+    val category: String? = null,
     val title: String = "",
     val body: String = "",
+    val actorId: String? = null,
+    val actorName: String? = null,
+    val targetType: String? = null,
+    val targetId: String? = null,
+    val secondaryId: String? = null,
+    val dedupeKey: String? = null,
     val read: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     val sampleData: Boolean = false,
     val sampleTimeLabel: String = ""
+)
+
+@Keep
+@IgnoreExtraProperties
+data class FcmTokenRecord(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val token: String = "",
+    val platform: String = "ANDROID",
+    val appVersion: String? = null,
+    val deviceLabel: String? = null,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class NotificationPreferences(
+    val userId: String = "",
+    val enabled: Boolean = true,
+    val messages: Boolean = true,
+    val events: Boolean = true,
+    val meetups: Boolean = true,
+    val friendships: Boolean = true,
+    val feedActivity: Boolean = true,
+    val accountAndSafety: Boolean = true,
+    @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
 @Keep

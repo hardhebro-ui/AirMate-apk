@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -58,12 +59,16 @@ import com.example.onboarding.OnboardingValidator
 import com.example.onboarding.ProfileSetupScreen
 import com.example.onboarding.ProfileSetupViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.notifications.NotificationChannels
+import com.example.notifications.NotificationLogic
+import com.example.notifications.NotificationTapPayload
 import com.example.preferences.AppPreferences
 import com.example.preferences.AppPreferencesRepository
 import com.example.preferences.AppThemeMode
 import com.example.repositories.SaathFirestoreProvider
 import com.example.repositories.UserRepository
 import com.example.ui.theme.SaathTheme
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -78,13 +83,18 @@ private sealed interface OnboardingGateState {
 }
 
 class MainActivity : ComponentActivity() {
+    private val pendingNotificationTap = MutableStateFlow<NotificationTapPayload?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NotificationChannels.ensureCreated(applicationContext)
+        parseNotificationIntent(intent)
         enableEdgeToEdge()
         setContent {
             val context = LocalContext.current
             val prefsRepo = remember(context) { AppPreferencesRepository(context.applicationContext) }
             val prefs by prefsRepo.preferences.collectAsStateWithLifecycle(initialValue = AppPreferences())
+            val pendingTap by pendingNotificationTap.collectAsStateWithLifecycle()
             val scope = rememberCoroutineScope()
             val systemDark = isSystemInDarkTheme()
             val isDark = when (prefs.themeMode) {
@@ -97,12 +107,50 @@ class MainActivity : ComponentActivity() {
                 SaathRoot(
                     isDarkTheme = isDark,
                     preferences = prefs,
+                    pendingNotificationTap = pendingTap,
+                    onConsumeNotificationTap = { pendingNotificationTap.value = null },
                     onSetThemeMode = { mode -> scope.launch { prefsRepo.setThemeMode(mode) } },
                     onSetDefaultRadiusKm = { km -> scope.launch { prefsRepo.setDefaultRadiusKm(km) } },
                     onSetMeetupAlerts = { enabled -> scope.launch { prefsRepo.setMeetupAlertsEnabled(enabled) } },
-                    onSetEventAlerts = { enabled -> scope.launch { prefsRepo.setEventAlertsEnabled(enabled) } }
+                    onSetEventAlerts = { enabled -> scope.launch { prefsRepo.setEventAlertsEnabled(enabled) } },
+                    onMarkNotificationPrompted = { scope.launch { prefsRepo.setNotificationPermissionPrompted(true) } }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        parseNotificationIntent(intent)
+    }
+
+    private fun parseNotificationIntent(intent: Intent?) {
+        val extras = intent?.extras ?: return
+        val data = mutableMapOf<String, String>()
+        // Support both AirMate foreground extras and FCM background notification data keys.
+        extras.getString(NotificationLogic.EXTRA_TARGET_TYPE)?.let { data["targetType"] = it }
+        extras.getString(NotificationLogic.EXTRA_TARGET_ID)?.let { data["targetId"] = it }
+        extras.getString(NotificationLogic.EXTRA_SECONDARY_ID)?.let { data["secondaryId"] = it }
+        extras.getString(NotificationLogic.EXTRA_NOTIFICATION_ID)?.let { data["notificationId"] = it }
+        extras.getString(NotificationLogic.EXTRA_TITLE_HINT)?.let { data["actorName"] = it }
+        if (data.isEmpty()) {
+            listOf("targetType", "targetId", "secondaryId", "notificationId", "actorName", "type").forEach { k ->
+                extras.getString(k)?.let { data[k] = it }
+            }
+        }
+        val payload = NotificationLogic.payloadFromDataMap(data)
+        if (payload != null) {
+            pendingNotificationTap.value = payload
+            // Clear consumed extras so configuration changes do not re-trigger navigation.
+            listOf(
+                NotificationLogic.EXTRA_TARGET_TYPE,
+                NotificationLogic.EXTRA_TARGET_ID,
+                NotificationLogic.EXTRA_SECONDARY_ID,
+                NotificationLogic.EXTRA_NOTIFICATION_ID,
+                NotificationLogic.EXTRA_TITLE_HINT,
+                "targetType", "targetId", "secondaryId", "notificationId", "actorName", "type"
+            ).forEach { intent.removeExtra(it) }
         }
     }
 }
@@ -111,10 +159,13 @@ class MainActivity : ComponentActivity() {
 private fun SaathRoot(
     isDarkTheme: Boolean,
     preferences: AppPreferences,
+    pendingNotificationTap: NotificationTapPayload?,
+    onConsumeNotificationTap: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit,
     onSetDefaultRadiusKm: (Int) -> Unit,
     onSetMeetupAlerts: (Boolean) -> Unit,
-    onSetEventAlerts: (Boolean) -> Unit
+    onSetEventAlerts: (Boolean) -> Unit,
+    onMarkNotificationPrompted: () -> Unit
 ) {
     var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
 
@@ -147,10 +198,13 @@ private fun SaathRoot(
                 user = user,
                 isDarkTheme = isDarkTheme,
                 preferences = preferences,
+                pendingNotificationTap = pendingNotificationTap,
+                onConsumeNotificationTap = onConsumeNotificationTap,
                 onSetThemeMode = onSetThemeMode,
                 onSetDefaultRadiusKm = onSetDefaultRadiusKm,
                 onSetMeetupAlerts = onSetMeetupAlerts,
-                onSetEventAlerts = onSetEventAlerts
+                onSetEventAlerts = onSetEventAlerts,
+                onMarkNotificationPrompted = onMarkNotificationPrompted
             )
         }
     }
@@ -161,10 +215,13 @@ private fun AuthenticatedOnboardingGate(
     user: FirebaseUser,
     isDarkTheme: Boolean,
     preferences: AppPreferences,
+    pendingNotificationTap: NotificationTapPayload?,
+    onConsumeNotificationTap: () -> Unit,
     onSetThemeMode: (AppThemeMode) -> Unit,
     onSetDefaultRadiusKm: (Int) -> Unit,
     onSetMeetupAlerts: (Boolean) -> Unit,
-    onSetEventAlerts: (Boolean) -> Unit
+    onSetEventAlerts: (Boolean) -> Unit,
+    onMarkNotificationPrompted: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -245,10 +302,13 @@ private fun AuthenticatedOnboardingGate(
                 user = user,
                 isDarkTheme = isDarkTheme,
                 preferences = preferences,
+                pendingNotificationTap = pendingNotificationTap,
+                onConsumeNotificationTap = onConsumeNotificationTap,
                 onSetThemeMode = onSetThemeMode,
                 onSetDefaultRadiusKm = onSetDefaultRadiusKm,
                 onSetMeetupAlerts = onSetMeetupAlerts,
-                onSetEventAlerts = onSetEventAlerts
+                onSetEventAlerts = onSetEventAlerts,
+                onMarkNotificationPrompted = onMarkNotificationPrompted
             )
         }
     }

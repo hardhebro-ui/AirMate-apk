@@ -33,7 +33,8 @@ data class AppPreferences(
     val eventAlertsEnabled: Boolean = true,
     val lastUpdateCheckMillis: Long = 0L,
     val lastKnownLatestVersionCode: Long = 0L,
-    val lastKnownLatestTag: String = ""
+    val lastKnownLatestTag: String = "",
+    val notificationPermissionPrompted: Boolean = false
 )
 
 private val Context.airMatePrefsDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -50,6 +51,7 @@ class AppPreferencesRepository(private val context: Context) {
         val LAST_UPDATE_CHECK_MILLIS = longPreferencesKey("last_update_check_millis")
         val LAST_KNOWN_LATEST_VERSION_CODE = longPreferencesKey("last_known_latest_version_code")
         val LAST_KNOWN_LATEST_TAG = stringPreferencesKey("last_known_latest_tag")
+        val NOTIFICATION_PERMISSION_PROMPTED = booleanPreferencesKey("notification_permission_prompted")
     }
 
     val preferences: Flow<AppPreferences> = context.airMatePrefsDataStore.data
@@ -71,7 +73,8 @@ class AppPreferencesRepository(private val context: Context) {
                 eventAlertsEnabled = prefs[Keys.EVENT_ALERTS] ?: true,
                 lastUpdateCheckMillis = prefs[Keys.LAST_UPDATE_CHECK_MILLIS] ?: 0L,
                 lastKnownLatestVersionCode = prefs[Keys.LAST_KNOWN_LATEST_VERSION_CODE] ?: 0L,
-                lastKnownLatestTag = prefs[Keys.LAST_KNOWN_LATEST_TAG] ?: ""
+                lastKnownLatestTag = prefs[Keys.LAST_KNOWN_LATEST_TAG] ?: "",
+                notificationPermissionPrompted = prefs[Keys.NOTIFICATION_PERMISSION_PROMPTED] ?: false
             )
         }
 
@@ -90,6 +93,10 @@ class AppPreferencesRepository(private val context: Context) {
 
     suspend fun setEventAlertsEnabled(enabled: Boolean) {
         context.airMatePrefsDataStore.edit { it[Keys.EVENT_ALERTS] = enabled }
+    }
+
+    suspend fun setNotificationPermissionPrompted(prompted: Boolean) {
+        context.airMatePrefsDataStore.edit { it[Keys.NOTIFICATION_PERMISSION_PROMPTED] = prompted }
     }
 
     suspend fun recordUpdateCheck(
