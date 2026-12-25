@@ -1,0 +1,173 @@
+/**
+ * AirMate Spark-compatible push notification backend on Cloudflare Workers Free.
+ *
+ * Routes:
+ *   GET  /health                     -> Lightweight health check (no secrets or Firestore reads)
+ *   POST /v1/notifications/dispatch  -> Authenticated event dispatch with full Firestore verification
+ */
+
+import { AuthError, verifyFirebaseIdToken } from "./firebaseAuth.js";
+import { getGoogleAccessToken } from "./googleOAuth.js";
+import { FirestoreRestClient } from "./firestoreRest.js";
+import { handleDispatchEvent, ValidationError } from "./eventHandlers.js";
+
+const MAX_REQUEST_BODY_BYTES = 4096;
+
+function jsonResponse(payload, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+export function createWorkerHandler(deps = {}) {
+  const verifyIdTokenFn = deps.verifyFirebaseIdToken || verifyFirebaseIdToken;
+  const getAccessTokenFn = deps.getGoogleAccessToken || getGoogleAccessToken;
+  const createFirestoreFn =
+    deps.createFirestore || ((cfg) => new FirestoreRestClient(cfg));
+  const fetchFn = deps.fetchFn || fetch;
+  const nowProvider = deps.nowProvider || (() => new Date());
+
+  return {
+    async fetch(request, env) {
+      const url = new URL(request.url);
+      const projectId = (env && env.FIREBASE_PROJECT_ID) || "project-life-1066c";
+      const databaseId = (env && env.FIRESTORE_DATABASE_ID) || "(default)";
+
+      if (url.pathname === "/health") {
+        if (request.method !== "GET") {
+          return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+        }
+        return jsonResponse({
+          ok: true,
+          service: "airmate-notification-worker",
+          project: projectId,
+        });
+      }
+
+      if (url.pathname !== "/v1/notifications/dispatch") {
+        return jsonResponse({ ok: false, error: "Not found" }, 404);
+      }
+
+      if (request.method !== "POST") {
+        return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+      }
+
+      const contentType = request.headers.get("content-type") || "";
+      if (!contentType.toLowerCase().includes("application/json")) {
+        return jsonResponse({ ok: false, error: "Content-Type must be application/json" }, 415);
+      }
+
+      let rawBody;
+      try {
+        rawBody = await request.text();
+      } catch {
+        return jsonResponse({ ok: false, error: "Failed to read request body" }, 400);
+      }
+      if (new TextEncoder().encode(rawBody).byteLength > MAX_REQUEST_BODY_BYTES) {
+        return jsonResponse({ ok: false, error: "Request body too large" }, 413);
+      }
+
+      let parsedBody;
+      try {
+        parsedBody = JSON.parse(rawBody);
+      } catch {
+        return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      let authClaims;
+      try {
+        authClaims = await verifyIdTokenFn({
+          authorizationHeader: request.headers.get("authorization"),
+          projectId,
+          fetchFn,
+          nowSec: Math.floor(nowProvider().getTime() / 1000),
+        });
+      } catch (err) {
+        if (err instanceof AuthError || (err && err.status === 401)) {
+          return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
+        }
+        return jsonResponse({ ok: false, error: "Authentication service unavailable" }, 503);
+      }
+
+      let accessToken;
+      try {
+        accessToken = await getAccessTokenFn({
+          serviceAccountJson: env && env.AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON,
+          fetchFn,
+          nowMs: nowProvider().getTime(),
+        });
+      } catch {
+        console.error(JSON.stringify({ event: "oauth_error", projectId }));
+        return jsonResponse({ ok: false, error: "Notification backend not configured" }, 503);
+      }
+
+      const firestore = createFirestoreFn({
+        projectId,
+        databaseId,
+        accessToken,
+        fetchFn,
+      });
+
+      try {
+        const result = await handleDispatchEvent({
+          authUid: authClaims.uid,
+          body: parsedBody,
+          firestore,
+          projectId,
+          accessToken,
+          fetchFn,
+          nowProvider,
+        });
+
+        const statusCode = result.retryable ? 503 : 200;
+        console.log(
+          JSON.stringify({
+            event: "dispatch_complete",
+            eventType: String(parsedBody.eventType || "").toUpperCase(),
+            count: result.count,
+            retryable: result.retryable,
+          })
+        );
+        return jsonResponse(
+          {
+            ok: !result.retryable,
+            retryable: result.retryable,
+            count: result.count,
+            outcomes: result.outcomes,
+          },
+          statusCode
+        );
+      } catch (err) {
+        const status = err instanceof ValidationError || (err && Number.isInteger(err.status))
+          ? err.status
+          : 500;
+        const safeMessage =
+          status >= 400 && status < 500
+            ? err.message
+            : "Temporary notification delivery failure";
+        console.error(
+          JSON.stringify({
+            event: "dispatch_error",
+            eventType: String(parsedBody.eventType || "").toUpperCase(),
+            status,
+          })
+        );
+        return jsonResponse(
+          {
+            ok: false,
+            error: safeMessage,
+            retryable: status === 429 || status >= 500,
+          },
+          status
+        );
+      }
+    },
+  };
+}
+
+export default createWorkerHandler();

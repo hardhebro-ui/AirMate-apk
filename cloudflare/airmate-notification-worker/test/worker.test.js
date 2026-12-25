@@ -1,0 +1,687 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  verifyFirebaseIdToken,
+  resetFirebaseKeyCacheForTests,
+} from "../src/firebaseAuth.js";
+import {
+  getGoogleAccessToken,
+  resetOAuthCacheForTests,
+} from "../src/googleOAuth.js";
+import {
+  FirestoreRestClient,
+  encodeFirestoreFields,
+  decodeFirestoreFields,
+} from "../src/firestoreRest.js";
+import { createWorkerHandler } from "../src/index.js";
+
+const PROJECT_ID = "project-life-1066c";
+
+function b64url(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function b64urlJson(obj) {
+  return b64url(new TextEncoder().encode(JSON.stringify(obj)));
+}
+
+async function generateRsaKeyPair() {
+  return crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  );
+}
+
+async function exportPrivateKeyPem(privateKey) {
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", privateKey));
+  let binary = "";
+  for (let i = 0; i < pkcs8.length; i += 1) {
+    binary += String.fromCharCode(pkcs8[i]);
+  }
+  const b64 = btoa(binary);
+  const lines = b64.match(/.{1,64}/g) || [];
+  return `-----BEGIN PRIVATE KEY-----\n${lines.join("\n")}\n-----END PRIVATE KEY-----`;
+}
+
+async function signJwt(privateKey, kid, payload) {
+  const headerB64 = b64urlJson({ alg: "RS256", typ: "JWT", kid });
+  const payloadB64 = b64urlJson(payload);
+  const input = `${headerB64}.${payloadB64}`;
+  const sig = new Uint8Array(
+    await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      privateKey,
+      new TextEncoder().encode(input)
+    )
+  );
+  return `${input}.${b64url(sig)}`;
+}
+
+function makeFakeFirestore(seed = {}) {
+  const docs = new Map();
+  let versionCounter = 1;
+  for (const [path, data] of Object.entries(seed)) {
+    docs.set(path, { data: { ...data }, updateTime: `2026-12-25T00:00:0${versionCounter}.000Z` });
+    versionCounter += 1;
+  }
+
+  function nextTime() {
+    versionCounter += 1;
+    return `2026-12-25T00:01:${String(versionCounter % 60).padStart(2, "0")}.000Z`;
+  }
+
+  function getDocSync(path) {
+    const entry = docs.get(path);
+    if (!entry) return null;
+    return {
+      id: path.split("/").pop(),
+      data: { ...entry.data },
+      updateTime: entry.updateTime,
+    };
+  }
+
+  function createAtomic(collectionPath, docId, payload) {
+    const path = `${collectionPath}/${docId}`;
+    if (docs.has(path)) return { created: false, conflict: true };
+    const ut = nextTime();
+    docs.set(path, { data: { ...payload }, updateTime: ut });
+    return { created: true, conflict: false, id: docId, updateTime: ut };
+  }
+
+  function patch(path, fields, precondition) {
+    const entry = docs.get(path);
+    if (!entry) return { updated: false, conflict: true };
+    if (precondition && entry.updateTime !== precondition) {
+      return { updated: false, conflict: true };
+    }
+    docs.set(path, { data: { ...entry.data, ...fields }, updateTime: nextTime() });
+    return { updated: true, conflict: false };
+  }
+
+  return {
+    _docs: docs,
+    async getConversation(id) { return getDocSync(`conversations/${id}`); },
+    async getMessage(cid, mid) { return getDocSync(`conversations/${cid}/messages/${mid}`); },
+    async getEvent(id) { return getDocSync(`events/${id}`); },
+    async getEventAttendee(eid, uid) { return getDocSync(`events/${eid}/attendees/${uid}`); },
+    async getEventComment(eid, cid) { return getDocSync(`events/${eid}/comments/${cid}`); },
+    async getEventInvitation(id) { return getDocSync(`eventInvitations/${id}`); },
+    async listApprovedEventAttendees(eid, limit = 15) {
+      const prefix = `events/${eid}/attendees/`;
+      const out = [];
+      for (const [path, entry] of docs.entries()) {
+        if (path.startsWith(prefix) && entry.data.status === "APPROVED") {
+          out.push({ id: path.slice(prefix.length), data: { ...entry.data } });
+        }
+      }
+      return out.slice(0, limit);
+    },
+    async getMeeting(id) { return getDocSync(`meetings/${id}`); },
+    async getFriendship(id) { return getDocSync(`friendships/${id}`); },
+    async getPost(id) { return getDocSync(`posts/${id}`); },
+    async getPostLike(pid, uid) { return getDocSync(`posts/${pid}/likes/${uid}`); },
+    async getReport(id) { return getDocSync(`reports/${id}`); },
+    async getPublicProfile(uid) { return getDocSync(`publicProfiles/${uid}`); },
+    async getUserBlock(a, b) { return getDocSync(`users/${a}/blockedUsers/${b}`); },
+    async getNotificationPreferences(uid) { return getDocSync(`users/${uid}/notificationPreferences/default`); },
+    async listFcmTokens(uid) {
+      const prefix = `users/${uid}/fcmTokens/`;
+      const out = [];
+      for (const [path, entry] of docs.entries()) {
+        if (path.startsWith(prefix)) {
+          out.push({ id: path.slice(prefix.length), data: { ...entry.data } });
+        }
+      }
+      return out;
+    },
+    async deleteFcmToken(uid, docId) {
+      return docs.delete(`users/${uid}/fcmTokens/${docId}`);
+    },
+    async getDeliveryLog(key) { return getDocSync(`notificationDeliveryLogs/${key}`); },
+    async createDeliveryLogAtomic(key, payload) { return createAtomic("notificationDeliveryLogs", key, payload); },
+    async patchDeliveryLog(key, fields, pre) { return patch(`notificationDeliveryLogs/${key}`, fields, pre); },
+    async createNotificationAtomic(key, record) { return createAtomic("notifications", key, record); },
+  };
+}
+
+function makeEnv(serviceAccountJson = "{}") {
+  return {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: "(default)",
+    AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON: serviceAccountJson,
+  };
+}
+
+function makeDispatchRequest(body, token = "valid-test-token") {
+  return new Request("https://worker.example.com/v1/notifications/dispatch", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+test("Firebase ID token verification accepts valid RS256 token and rejects bad iss/aud/exp/signature", async () => {
+  resetFirebaseKeyCacheForTests();
+  const keys = await generateRsaKeyPair();
+  const otherKeys = await generateRsaKeyPair();
+  const pubJwk = await crypto.subtle.exportKey("jwk", keys.publicKey);
+  pubJwk.kid = "kid-1";
+  pubJwk.alg = "RS256";
+  pubJwk.use = "sig";
+
+  let jwkFetches = 0;
+  const fakeFetch = async (url) => {
+    assert.ok(url.includes("securetoken@system.gserviceaccount.com"));
+    jwkFetches += 1;
+    return new Response(JSON.stringify({ keys: [pubJwk] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json", "Cache-Control": "max-age=3600" },
+    });
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const validToken = await signJwt(keys.privateKey, "kid-1", {
+    iss: `https://securetoken.google.com/${PROJECT_ID}`,
+    aud: PROJECT_ID,
+    sub: "alice_uid_1",
+    iat: nowSec - 10,
+    exp: nowSec + 300,
+    auth_time: nowSec - 20,
+  });
+
+  const claims = await verifyFirebaseIdToken({
+    authorizationHeader: `Bearer ${validToken}`,
+    projectId: PROJECT_ID,
+    fetchFn: fakeFetch,
+    nowSec,
+  });
+  assert.equal(claims.uid, "alice_uid_1");
+  assert.equal(jwkFetches, 1);
+
+  // Cached JWK reused
+  await verifyFirebaseIdToken({
+    authorizationHeader: `Bearer ${validToken}`,
+    projectId: PROJECT_ID,
+    fetchFn: fakeFetch,
+    nowSec,
+  });
+  assert.equal(jwkFetches, 1);
+
+  // Invalid signature rejected
+  const badSigToken = await signJwt(otherKeys.privateKey, "kid-1", {
+    iss: `https://securetoken.google.com/${PROJECT_ID}`,
+    aud: PROJECT_ID,
+    sub: "alice_uid_1",
+    iat: nowSec - 10,
+    exp: nowSec + 300,
+  });
+  await assert.rejects(() =>
+    verifyFirebaseIdToken({
+      authorizationHeader: `Bearer ${badSigToken}`,
+      projectId: PROJECT_ID,
+      fetchFn: fakeFetch,
+      nowSec,
+    })
+  );
+
+  // Wrong issuer rejected
+  const badIss = await signJwt(keys.privateKey, "kid-1", {
+    iss: "https://securetoken.google.com/other-project",
+    aud: PROJECT_ID,
+    sub: "alice_uid_1",
+    iat: nowSec - 10,
+    exp: nowSec + 300,
+  });
+  await assert.rejects(() =>
+    verifyFirebaseIdToken({
+      authorizationHeader: `Bearer ${badIss}`,
+      projectId: PROJECT_ID,
+      fetchFn: fakeFetch,
+      nowSec,
+    })
+  );
+
+  // Wrong audience rejected
+  const badAud = await signJwt(keys.privateKey, "kid-1", {
+    iss: `https://securetoken.google.com/${PROJECT_ID}`,
+    aud: "wrong-project",
+    sub: "alice_uid_1",
+    iat: nowSec - 10,
+    exp: nowSec + 300,
+  });
+  await assert.rejects(() =>
+    verifyFirebaseIdToken({
+      authorizationHeader: `Bearer ${badAud}`,
+      projectId: PROJECT_ID,
+      fetchFn: fakeFetch,
+      nowSec,
+    })
+  );
+
+  // Expired token rejected
+  const expired = await signJwt(keys.privateKey, "kid-1", {
+    iss: `https://securetoken.google.com/${PROJECT_ID}`,
+    aud: PROJECT_ID,
+    sub: "alice_uid_1",
+    iat: nowSec - 600,
+    exp: nowSec - 5,
+  });
+  await assert.rejects(() =>
+    verifyFirebaseIdToken({
+      authorizationHeader: `Bearer ${expired}`,
+      projectId: PROJECT_ID,
+      fetchFn: fakeFetch,
+      nowSec,
+    })
+  );
+
+  // Missing header rejected
+  await assert.rejects(() =>
+    verifyFirebaseIdToken({
+      authorizationHeader: null,
+      projectId: PROJECT_ID,
+      fetchFn: fakeFetch,
+      nowSec,
+    })
+  );
+});
+
+test("OAuth 2.0 service account token exchange caches and refreshes on expiry", async () => {
+  resetOAuthCacheForTests();
+  const keys = await generateRsaKeyPair();
+  const pem = await exportPrivateKeyPem(keys.privateKey);
+  const saJson = JSON.stringify({
+    client_email: "airmate-worker-test@project-life-1066c.iam.gserviceaccount.com",
+    private_key: pem,
+    token_uri: "https://oauth2.googleapis.com/token",
+  });
+
+  let exchangeCount = 0;
+  const fakeFetch = async (url, init) => {
+    assert.equal(url, "https://oauth2.googleapis.com/token");
+    assert.equal(init.method, "POST");
+    assert.ok(String(init.body).includes("jwt-bearer"));
+    exchangeCount += 1;
+    return new Response(
+      JSON.stringify({ access_token: `oauth_tok_${exchangeCount}`, expires_in: 3600 }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  const t0 = 1_700_000_000_000;
+  const tok1 = await getGoogleAccessToken({ serviceAccountJson: saJson, fetchFn: fakeFetch, nowMs: t0 });
+  const tok2 = await getGoogleAccessToken({ serviceAccountJson: saJson, fetchFn: fakeFetch, nowMs: t0 + 60_000 });
+  assert.equal(tok1, "oauth_tok_1");
+  assert.equal(tok2, "oauth_tok_1");
+  assert.equal(exchangeCount, 1);
+
+  // Past refresh window -> refreshes automatically
+  const tok3 = await getGoogleAccessToken({ serviceAccountJson: saJson, fetchFn: fakeFetch, nowMs: t0 + 3_550_000 });
+  assert.equal(tok3, "oauth_tok_2");
+  assert.equal(exchangeCount, 2);
+
+  // Disallowed token_uri rejected
+  const badSa = JSON.stringify({
+    client_email: "bad@example.com",
+    private_key: pem,
+    token_uri: "https://evil.example.com/token",
+  });
+  await assert.rejects(() =>
+    getGoogleAccessToken({ serviceAccountJson: badSa, fetchFn: fakeFetch, nowMs: t0 })
+  );
+});
+
+test("Worker guards health, methods, content-type, size limit, forbidden fields, and invalid eventType", async () => {
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => ({ uid: "alice" }),
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => makeFakeFirestore(),
+  });
+
+  const health = await handler.fetch(new Request("https://w.example.com/health"), makeEnv());
+  assert.equal(health.status, 200);
+  const healthJson = await health.json();
+  assert.equal(healthJson.ok, true);
+
+  assert.equal(
+    (await handler.fetch(new Request("https://w.example.com/unknown"), makeEnv())).status,
+    404
+  );
+  assert.equal(
+    (await handler.fetch(new Request("https://w.example.com/v1/notifications/dispatch", { method: "GET" }), makeEnv())).status,
+    405
+  );
+  assert.equal(
+    (
+      await handler.fetch(
+        new Request("https://w.example.com/v1/notifications/dispatch", {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: "hi",
+        }),
+        makeEnv()
+      )
+    ).status,
+    415
+  );
+  assert.equal(
+    (await handler.fetch(makeDispatchRequest("x".repeat(5000)), makeEnv())).status,
+    413
+  );
+  assert.equal(
+    (await handler.fetch(makeDispatchRequest({ eventType: "CHAT_MESSAGE", recipientUid: "bob" }), makeEnv())).status,
+    400
+  );
+  assert.equal(
+    (await handler.fetch(makeDispatchRequest({ eventType: "CHAT_MESSAGE", title: "spoof" }), makeEnv())).status,
+    400
+  );
+  assert.equal(
+    (await handler.fetch(makeDispatchRequest({ eventType: "UNKNOWN_EVENT" }), makeEnv())).status,
+    400
+  );
+});
+
+test("CHAT_MESSAGE validates sender, excludes sender, enforces privacy-safe preview, deduplicates concurrent calls, and cleans stale FCM tokens", async () => {
+  const fs = makeFakeFirestore({
+    "conversations/dm_alice_bob": {
+      participantUids: ["alice", "bob"],
+      title: "Alice & Bob",
+    },
+    "conversations/dm_alice_bob/messages/msg_1": {
+      conversationId: "dm_alice_bob",
+      senderId: "alice",
+      participantUids: ["alice", "bob"],
+      text: "My private address is 123 Secret St",
+    },
+    "publicProfiles/alice": { displayName: "Alice" },
+    "users/bob/fcmTokens/tok_good": { token: "token_bob_good_1234567890" },
+    "users/bob/fcmTokens/tok_stale": { token: "token_bob_stale_0987654321" },
+  });
+
+  const fcmPayloads = [];
+  const fakeFetch = async (url, init) => {
+    if (url.includes("/messages:send")) {
+      const payload = JSON.parse(init.body);
+      fcmPayloads.push(payload);
+      if (payload.message.token === "token_bob_stale_0987654321") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              status: "NOT_FOUND",
+              details: [{ errorCode: "UNREGISTERED" }],
+            },
+          }),
+          { status: 404, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ name: "projects/project-life-1066c/messages/1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  let callerUid = "bob";
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => ({ uid: callerUid }),
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    fetchFn: fakeFetch,
+  });
+
+  // Spoof attempt: Bob tries to dispatch Alice's message -> 403
+  const spoofRes = await handler.fetch(
+    makeDispatchRequest({
+      eventType: "CHAT_MESSAGE",
+      sourceIds: { conversationId: "dm_alice_bob", messageId: "msg_1" },
+    }),
+    makeEnv()
+  );
+  assert.equal(spoofRes.status, 403);
+  assert.equal(fcmPayloads.length, 0);
+
+  // Concurrent legitimate dispatch from Alice -> only ONE actually sends
+  callerUid = "alice";
+  const reqBody = {
+    eventType: "CHAT_MESSAGE",
+    sourceIds: { conversationId: "dm_alice_bob", messageId: "msg_1" },
+  };
+  const [res1, res2] = await Promise.all([
+    handler.fetch(makeDispatchRequest(reqBody), makeEnv()),
+    handler.fetch(makeDispatchRequest(reqBody), makeEnv()),
+  ]);
+  const j1 = await res1.json();
+  const j2 = await res2.json();
+  const allStatuses = [...j1.outcomes, ...j2.outcomes].map((o) => o.status).sort();
+  assert.deepEqual(allStatuses, ["DUPLICATE_SKIPPED", "PARTIAL_FAILURE"]);
+  assert.equal(fcmPayloads.length, 2); // 1 good + 1 stale device for single send
+
+  // Verify privacy-safe body and zero raw token leakage in response
+  assert.equal(fcmPayloads[0].message.notification.body, "Sent you a message");
+  assert.equal(fcmPayloads[0].message.android.notification.channel_id, "airmate_messages");
+  assert.ok(!JSON.stringify(j1).includes("token_bob_"));
+  assert.ok(!JSON.stringify(j2).includes("token_bob_"));
+
+  // Verify stale token deleted and good token preserved
+  assert.equal(fs._docs.has("users/bob/fcmTokens/tok_good"), true);
+  assert.equal(fs._docs.has("users/bob/fcmTokens/tok_stale"), false);
+});
+
+test("Blocked users and disabled preferences suppress delivery while SAFETY still delivers", async () => {
+  const fs = makeFakeFirestore({
+    "users/bob/blockedUsers/alice": { blockerId: "bob", blockedUserId: "alice" },
+    "posts/post_1": { authorId: "bob" },
+    "posts/post_1/likes/alice": { postId: "post_1", userId: "alice" },
+    "users/bob/fcmTokens/tok_1": { token: "token_bob_valid_123456" },
+    "users/charlie/notificationPreferences/default": {
+      enabled: false,
+      messages: false,
+      events: false,
+      meetups: false,
+      friendships: false,
+      feedActivity: false,
+      accountAndSafety: false,
+    },
+    "users/charlie/fcmTokens/tok_c": { token: "token_charlie_valid_12345" },
+    "meetings/meet_c": {
+      requesterId: "alice",
+      hostId: "charlie",
+      title: "Coffee",
+      status: "PENDING",
+      requesterName: "Alice",
+    },
+    "reports/rep_c": {
+      reporterId: "charlie",
+      targetType: "USER",
+      targetId: "bad_user",
+      reason: "CONFIDENTIAL HARASSMENT DETAILS",
+    },
+  });
+
+  const sent = [];
+  const fakeFetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return new Response("{}", { status: 200 });
+  };
+
+  let callerUid = "alice";
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => ({ uid: callerUid }),
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    fetchFn: fakeFetch,
+  });
+
+  // Blocked user post like suppressed
+  const likeRes = await (
+    await handler.fetch(
+      makeDispatchRequest({ eventType: "POST_LIKE", sourceIds: { postId: "post_1" } }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(likeRes.outcomes[0].status, "SKIPPED_BLOCKED");
+
+  // Master-off preferences suppress meetup request
+  const meetRes = await (
+    await handler.fetch(
+      makeDispatchRequest({ eventType: "MEETUP_REQUEST", sourceIds: { meetingId: "meet_c" } }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(meetRes.outcomes[0].status, "SKIPPED_PREF");
+  assert.equal(sent.length, 0);
+
+  // Safety report confirmation ALWAYS delivers & never leaks confidential reason
+  callerUid = "charlie";
+  const safetyRes = await (
+    await handler.fetch(
+      makeDispatchRequest({ eventType: "SAFETY_REPORT_ACK", sourceIds: { reportId: "rep_c" } }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(safetyRes.outcomes[0].status, "SENT");
+  assert.equal(sent.length, 1);
+  assert.ok(!sent[0].message.notification.body.includes("CONFIDENTIAL"));
+  assert.ok(!sent[0].message.notification.body.includes("bad_user"));
+});
+
+test("FRIENDSHIP_VERIFIED requires mutual completion and transient FCM 503 marks retryable then succeeds", async () => {
+  const fs = makeFakeFirestore({
+    "meetings/meet_incomplete": {
+      requesterId: "alice",
+      hostId: "bob",
+      status: "IN_PROGRESS",
+      requesterConfirmedCompleted: true,
+      hostConfirmedCompleted: false,
+    },
+    "friendships/alice_bob_bad": {
+      requesterId: "alice",
+      recipientId: "bob",
+      participantUids: ["alice", "bob"],
+      status: "VERIFIED",
+      sourceMeetingId: "meet_incomplete",
+    },
+    "meetings/meet_done": {
+      requesterId: "alice",
+      hostId: "bob",
+      status: "COMPLETED",
+      requesterConfirmedCompleted: true,
+      hostConfirmedCompleted: true,
+    },
+    "friendships/alice_bob": {
+      requesterId: "alice",
+      recipientId: "bob",
+      participantUids: ["alice", "bob"],
+      status: "VERIFIED",
+      sourceMeetingId: "meet_done",
+      requesterName: "Alice",
+      recipientName: "Bob",
+    },
+    "users/alice/fcmTokens/tok_a": { token: "token_alice_valid_12345" },
+    "users/bob/fcmTokens/tok_b": { token: "token_bob_valid_123456" },
+  });
+
+  let fcmCallCount = 0;
+  let failTransient = true;
+  const fakeFetch = async () => {
+    fcmCallCount += 1;
+    if (failTransient) {
+      return new Response(
+        JSON.stringify({ error: { status: "UNAVAILABLE" } }),
+        { status: 503, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => ({ uid: "alice" }),
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    fetchFn: fakeFetch,
+  });
+
+  // Incomplete source meeting rejected (409)
+  const badRes = await handler.fetch(
+    makeDispatchRequest({
+      eventType: "FRIENDSHIP_VERIFIED",
+      sourceIds: { friendshipId: "alice_bob_bad" },
+    }),
+    makeEnv()
+  );
+  assert.equal(badRes.status, 409);
+
+  // Transient 503 returns 503 + retryable: true
+  const retryableRes = await handler.fetch(
+    makeDispatchRequest({
+      eventType: "FRIENDSHIP_VERIFIED",
+      sourceIds: { friendshipId: "alice_bob" },
+    }),
+    makeEnv()
+  );
+  assert.equal(retryableRes.status, 503);
+  const retryableJson = await retryableRes.json();
+  assert.equal(retryableJson.retryable, true);
+
+  // Recovery retry succeeds cleanly
+  failTransient = false;
+  const okRes = await handler.fetch(
+    makeDispatchRequest({
+      eventType: "FRIENDSHIP_VERIFIED",
+      sourceIds: { friendshipId: "alice_bob" },
+    }),
+    makeEnv()
+  );
+  assert.equal(okRes.status, 200);
+  const okJson = await okRes.json();
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.count, 2);
+  assert.ok(fcmCallCount >= 2);
+});
+
+test("FirestoreRestClient maps HTTP 503 cleanly and encodes/decodes typed fields accurately", async () => {
+  const sample = {
+    str: "hello",
+    intVal: 42,
+    boolVal: true,
+    arr: ["a", "b"],
+    ts: new Date("2026-12-25T00:00:00.000Z"),
+  };
+  const encoded = encodeFirestoreFields(sample);
+  const decoded = decodeFirestoreFields(encoded);
+  assert.equal(decoded.str, "hello");
+  assert.equal(decoded.intVal, 42);
+  assert.equal(decoded.boolVal, true);
+  assert.deepEqual(decoded.arr, ["a", "b"]);
+  assert.equal(decoded.ts, "2026-12-25T00:00:00.000Z");
+
+  const rest = new FirestoreRestClient({
+    projectId: PROJECT_ID,
+    accessToken: "fake",
+    fetchFn: async () => new Response("unavailable", { status: 503 }),
+  });
+  await assert.rejects(
+    () => rest.getEvent("ev_1"),
+    (err) => err && err.status === 503
+  );
+  assert.throws(
+    () => rest.getEvent("../secret/path"),
+    (err) => err && err.status === 400
+  );
+});

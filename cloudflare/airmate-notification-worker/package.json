@@ -1,0 +1,14 @@
+{
+  "name": "airmate-notification-worker",
+  "version": "1.0.0",
+  "description": "Spark-compatible push notification backend for AirMate running on Cloudflare Workers Free.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "check": "node --check src/index.js && node --check src/firebaseAuth.js && node --check src/googleOAuth.js && node --check src/firestoreRest.js && node --check src/fcm.js && node --check src/notificationCore.js && node --check src/eventHandlers.js",
+    "test": "node --test test/worker.test.js"
+  }
+}

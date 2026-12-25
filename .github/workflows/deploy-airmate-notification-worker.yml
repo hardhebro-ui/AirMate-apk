@@ -1,0 +1,107 @@
+name: Deploy AirMate Notification Worker (Cloudflare Free)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "cloudflare/airmate-notification-worker/**"
+      - ".github/workflows/deploy-airmate-notification-worker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airmate-notification-worker-deploy
+  cancel-in-progress: false
+
+jobs:
+  verify-and-deploy:
+    name: Test & Deploy Cloudflare Worker
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check Worker syntax & run unit tests
+        run: |
+          set -euo pipefail
+          npm --prefix cloudflare/airmate-notification-worker run check
+          npm --prefix cloudflare/airmate-notification-worker test
+
+      - name: Verify required Cloudflare & Firebase secrets
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          MISSING=0
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
+            echo "::error::Missing required GitHub Secret: CLOUDFLARE_ACCOUNT_ID"
+            MISSING=1
+          fi
+          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "::error::Missing required GitHub Secret: CLOUDFLARE_API_TOKEN"
+            MISSING=1
+          fi
+          if [ -z "${AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON:-}" ]; then
+            echo "::error::Missing required GitHub Secret: AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON"
+            MISSING=1
+          fi
+          if [ "$MISSING" -ne 0 ]; then
+            echo "Deployment aborted safely. See CLOUDFLARE_SETUP.md for one-time setup instructions."
+            exit 1
+          fi
+          # Validate JSON shape safely without printing any secret fields
+          python3 - <<'PY'
+          import json, os
+          raw = os.environ["AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON"]
+          try:
+              data = json.loads(raw)
+          except Exception:
+              raise SystemExit("ERROR: AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.")
+          if not data.get("client_email") or not data.get("private_key"):
+              raise SystemExit("ERROR: Service account JSON is missing client_email or private_key.")
+          if data.get("project_id") and data.get("project_id") != "project-life-1066c":
+              raise SystemExit("ERROR: Service account project_id does not match 'project-life-1066c'.")
+          print("Required secrets verified (values not printed).")
+          PY
+
+      - name: Deploy Worker using Wrangler Action
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: cloudflare/airmate-notification-worker
+          command: deploy
+
+      - name: Upload Firebase service account secret to Worker
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          cd cloudflare/airmate-notification-worker
+          printf '%s' "$AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON" | npx --yes wrangler@4 secret put AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON
+          echo "Worker secret updated securely (value never logged)."
+
+      - name: Output deployment URL guidance
+        run: |
+          {
+            echo "### AirMate Notification Worker Deployed"
+            echo ""
+            echo "Next step (one-time):"
+            echo "1. Copy your public Worker URL (https://airmate-notification-worker.<your-subdomain>.workers.dev)."
+            echo "2. Test health check: GET <worker-url>/health"
+            echo "3. Save it as the non-secret GitHub Actions variable \`AIRMATE_NOTIFICATION_WORKER_URL\` (see CLOUDFLARE_SETUP.md)."
+          } >> "$GITHUB_STEP_SUMMARY"

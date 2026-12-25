@@ -1,0 +1,104 @@
+package com.example.notifications
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NotificationDispatchLogicTest {
+
+    @Test
+    fun normalizeWorkerBaseUrl_acceptsHttpsAndRejectsBlankPlaceholderOrHttp() {
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl(null))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl(""))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("   "))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("YOUR_WORKER_URL"))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("http://insecure.workers.dev"))
+        assertNull(NotificationDispatchLogic.normalizeWorkerBaseUrl("https://evil.dev?foo=bar"))
+
+        assertEquals(
+            "https://airmate-notification-worker.demo.workers.dev",
+            NotificationDispatchLogic.normalizeWorkerBaseUrl("  https://airmate-notification-worker.demo.workers.dev/// ")
+        )
+        assertEquals(
+            "https://airmate-notification-worker.demo.workers.dev/v1/notifications/dispatch",
+            NotificationDispatchLogic.buildDispatchEndpoint("https://airmate-notification-worker.demo.workers.dev/")
+        )
+    }
+
+    @Test
+    fun shouldRetryHttpStatus_retriesOnlyTransientErrors() {
+        assertTrue(NotificationDispatchLogic.shouldRetryHttpStatus(408))
+        assertTrue(NotificationDispatchLogic.shouldRetryHttpStatus(429))
+        assertTrue(NotificationDispatchLogic.shouldRetryHttpStatus(500))
+        assertTrue(NotificationDispatchLogic.shouldRetryHttpStatus(503))
+
+        assertFalse(NotificationDispatchLogic.shouldRetryHttpStatus(400))
+        assertFalse(NotificationDispatchLogic.shouldRetryHttpStatus(401))
+        assertFalse(NotificationDispatchLogic.shouldRetryHttpStatus(403))
+        assertFalse(NotificationDispatchLogic.shouldRetryHttpStatus(404))
+        assertFalse(NotificationDispatchLogic.shouldRetryHttpStatus(409))
+
+        assertTrue(NotificationDispatchLogic.isPermanentFailureStatus(401))
+        assertTrue(NotificationDispatchLogic.isPermanentFailureStatus(403))
+        assertFalse(NotificationDispatchLogic.isPermanentFailureStatus(429))
+    }
+
+    @Test
+    fun buildUniqueWorkName_isDeterministicRegardlessOfMapOrder() {
+        val req1 = NotificationDispatchRequest(
+            eventType = DispatchEventType.CHAT_MESSAGE,
+            sourceIds = linkedMapOf("conversationId" to "dm_1", "messageId" to "msg_9"),
+            idempotencyKey = "msg_9"
+        )
+        val req2 = NotificationDispatchRequest(
+            eventType = DispatchEventType.CHAT_MESSAGE,
+            sourceIds = linkedMapOf("messageId" to "msg_9", "conversationId" to "dm_1"),
+            idempotencyKey = "msg_9"
+        )
+        val req3 = req1.copy(sourceIds = mapOf("conversationId" to "dm_1", "messageId" to "msg_10"))
+
+        val name1 = NotificationDispatchLogic.buildUniqueWorkName(req1)
+        val name2 = NotificationDispatchLogic.buildUniqueWorkName(req2)
+        val name3 = NotificationDispatchLogic.buildUniqueWorkName(req3)
+
+        assertEquals(name1, name2)
+        assertNotEquals(name1, name3)
+        assertTrue(name1.startsWith("airmate_notif_"))
+    }
+
+    @Test
+    fun toSafeJsonPayload_stripsForbiddenKeysAndEscapesSpecialChars() {
+        val req = NotificationDispatchRequest(
+            eventType = DispatchEventType.CHAT_MESSAGE,
+            sourceIds = mapOf(
+                "conversationId" to "dm_alice_bob",
+                "messageId" to "msg_1",
+                "recipientUid" to "should_be_stripped",
+                "token" to "should_be_stripped",
+                "title" to "spoof",
+                "body" to "spoof"
+            ),
+            idempotencyKey = "msg_1"
+        )
+        val json = NotificationDispatchLogic.toSafeJsonPayload(req)
+        assertTrue(json.contains("\"eventType\":\"CHAT_MESSAGE\""))
+        assertTrue(json.contains("\"conversationId\":\"dm_alice_bob\""))
+        assertTrue(json.contains("\"messageId\":\"msg_1\""))
+        assertTrue(json.contains("\"idempotencyKey\":\"msg_1\""))
+        assertFalse(json.contains("recipientUid"))
+        assertFalse(json.contains("token"))
+        assertFalse(json.contains("title"))
+        assertFalse(json.contains("body"))
+    }
+
+    @Test
+    fun encodeAndDecodeSourceIds_roundTripsCleanly() {
+        val orig = mapOf("eventId" to "ev_123", "attendeeUid" to "bob_456")
+        val encoded = NotificationDispatchLogic.encodeSourceIdsJson(orig)
+        val decoded = NotificationDispatchLogic.decodeSourceIds(encoded)
+        assertEquals(orig, decoded)
+    }
+}

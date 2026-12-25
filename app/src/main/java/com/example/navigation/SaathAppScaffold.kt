@@ -110,6 +110,7 @@ import com.example.models.DistanceFilter
 import com.example.models.MapMarkerItem
 import com.example.notifications.FcmTokenManager
 import com.example.notifications.NotificationCenterViewModel
+import com.example.notifications.NotificationDispatchRepository
 import com.example.notifications.NotificationLogic
 import com.example.notifications.NotificationSettingsScreen
 import com.example.notifications.NotificationTapPayload
@@ -176,9 +177,16 @@ fun SaathAppScaffold(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val db = remember(context) { SaathFirestoreProvider.getInstance(context) }
+    val notificationDispatcher = remember(context) {
+        NotificationDispatchRepository(context.applicationContext, Firebase.auth)
+    }
     val userRepo = remember(db) { UserRepository(db, Firebase.auth) }
-    val discoveryRepo = remember(db) { DiscoveryRepository(db, Firebase.auth) }
-    val inboxRepo = remember(db) { InboxRepository(db, Firebase.auth) }
+    val discoveryRepo = remember(db, notificationDispatcher) {
+        DiscoveryRepository(db, Firebase.auth, notificationDispatcher)
+    }
+    val inboxRepo = remember(db, notificationDispatcher) {
+        InboxRepository(db, Firebase.auth, notificationDispatcher)
+    }
 
     val mapViewModel: MapViewModel = viewModel(
         key = "map_${user.uid}",
@@ -186,9 +194,10 @@ fun SaathAppScaffold(
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val fs = SaathFirestoreProvider.getInstance(app)
+                val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
                 MapViewModel(
-                    DiscoveryRepository(fs, Firebase.auth),
-                    InboxRepository(fs, Firebase.auth),
+                    DiscoveryRepository(fs, Firebase.auth, dispatcher),
+                    InboxRepository(fs, Firebase.auth, dispatcher),
                     UserRepository(fs, Firebase.auth),
                     user.uid
                 )
@@ -200,8 +209,9 @@ fun SaathAppScaffold(
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
+                val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
                 FeedViewModel(
-                    DiscoveryRepository(SaathFirestoreProvider.getInstance(app), Firebase.auth),
+                    DiscoveryRepository(SaathFirestoreProvider.getInstance(app), Firebase.auth, dispatcher),
                     user.uid
                 )
             }
@@ -213,9 +223,10 @@ fun SaathAppScaffold(
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val fs = SaathFirestoreProvider.getInstance(app)
+                val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
                 InboxViewModel(
-                    InboxRepository(fs, Firebase.auth),
-                    DiscoveryRepository(fs, Firebase.auth),
+                    InboxRepository(fs, Firebase.auth, dispatcher),
+                    DiscoveryRepository(fs, Firebase.auth, dispatcher),
                     UserRepository(fs, Firebase.auth),
                     user.uid
                 )
@@ -228,10 +239,11 @@ fun SaathAppScaffold(
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val fs = SaathFirestoreProvider.getInstance(app)
+                val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
                 ProfileViewModel(
                     UserRepository(fs, Firebase.auth),
-                    DiscoveryRepository(fs, Firebase.auth),
-                    InboxRepository(fs, Firebase.auth),
+                    DiscoveryRepository(fs, Firebase.auth, dispatcher),
+                    InboxRepository(fs, Firebase.auth, dispatcher),
                     user.uid
                 )
             }
@@ -666,8 +678,9 @@ fun SaathAppScaffold(
                         initializer {
                             val app = checkNotNull(this[APPLICATION_KEY])
                             val fs = SaathFirestoreProvider.getInstance(app)
+                            val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
                             ChatViewModel(
-                                inboxRepository = InboxRepository(fs, Firebase.auth),
+                                inboxRepository = InboxRepository(fs, Firebase.auth, dispatcher),
                                 userRepository = UserRepository(fs, Firebase.auth),
                                 currentUserId = user.uid,
                                 initialConversation = conversation,

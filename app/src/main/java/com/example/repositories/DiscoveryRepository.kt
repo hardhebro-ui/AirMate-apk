@@ -19,6 +19,8 @@ import com.example.models.PostBookmark
 import com.example.models.SocialEvent
 import com.example.models.SocialPost
 import com.example.models.UserAvailability
+import com.example.notifications.DispatchEventType
+import com.example.notifications.NotificationDispatchRepository
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -43,7 +45,8 @@ data class PostsPage(
 
 class DiscoveryRepository(
     private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth
+    private val auth: FirebaseAuth,
+    private val notificationDispatcher: NotificationDispatchRepository? = null
 ) {
     private fun requireUserId(): String =
         auth.currentUser?.uid
@@ -243,6 +246,14 @@ class DiscoveryRepository(
                     true
                 }
             }.await()
+
+            if (nowLiked) {
+                notificationDispatcher?.dispatchAsync(
+                    eventType = DispatchEventType.POST_LIKE,
+                    sourceIds = mapOf("postId" to postId),
+                    idempotencyKey = "like_${postId}_$uid"
+                )
+            }
 
             Result.success(nowLiked)
         } catch (e: CancellationException) {
@@ -515,6 +526,12 @@ class DiscoveryRepository(
                 desiredStatus
             }.await()
 
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_JOIN,
+                sourceIds = mapOf("eventId" to event.id),
+                idempotencyKey = "join_${event.id}_${uid}_$resultingStatus"
+            )
+
             Result.success(resultingStatus)
         } catch (e: CancellationException) {
             throw e
@@ -552,6 +569,11 @@ class DiscoveryRepository(
                     }
                 }
             }.await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_LEAVE,
+                sourceIds = mapOf("eventId" to eventId),
+                idempotencyKey = "leave_${eventId}_${System.currentTimeMillis() / 60_000L}"
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -623,6 +645,14 @@ class DiscoveryRepository(
                     )
                 }
             }.await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_RSVP_STATUS,
+                sourceIds = mapOf(
+                    "eventId" to eventId,
+                    "attendeeUid" to attendeeUid
+                ),
+                idempotencyKey = "rsvp_${eventId}_${attendeeUid}_$newStatus"
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -806,6 +836,11 @@ class DiscoveryRepository(
                 }
                 tx.update(eventRef, updates)
             }.await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_UPDATED,
+                sourceIds = mapOf("eventId" to eventId),
+                idempotencyKey = "upd_${eventId}_${System.currentTimeMillis() / 60_000L}"
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -834,6 +869,11 @@ class DiscoveryRepository(
                     )
                 )
             }.await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_CANCELLED,
+                sourceIds = mapOf("eventId" to eventId),
+                idempotencyKey = "cancel_$eventId"
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -925,6 +965,14 @@ class DiscoveryRepository(
             )
             @Suppress("UNCHECKED_CAST")
             invRef.set(raw.filterValues { it != null } as Map<String, Any>).await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_INVITATION,
+                sourceIds = mapOf(
+                    "eventId" to event.id,
+                    "inviteeUid" to inviteeUid
+                ),
+                idempotencyKey = "inv_${docId}"
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -949,6 +997,11 @@ class DiscoveryRepository(
                     )
                 )
                 .await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_INVITATION_RESPONSE,
+                sourceIds = mapOf("eventId" to eventId),
+                idempotencyKey = "inv_res_${docId}_$newStatus"
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1008,6 +1061,14 @@ class DiscoveryRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             docRef.set(payload).await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_COMMENT,
+                sourceIds = mapOf(
+                    "eventId" to eventId,
+                    "commentId" to docRef.id
+                ),
+                idempotencyKey = "cmt_${docRef.id}"
+            )
             Result.success(docRef.id)
         } catch (e: CancellationException) {
             throw e

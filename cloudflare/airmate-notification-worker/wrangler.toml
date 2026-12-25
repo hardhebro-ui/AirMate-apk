@@ -1,0 +1,14 @@
+name = "airmate-notification-worker"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+FIREBASE_PROJECT_ID = "project-life-1066c"
+FIRESTORE_DATABASE_ID = "(default)"
+
+# Required Cloudflare Worker Secret (set via GitHub Actions deploy workflow, NEVER commit):
+#   AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON
+#
+# Free plan constraints:
+#   - No paid bindings (no D1, no Durable Objects, no Queues, no paid Workers plan).
+#   - Workers Free: 100,000 requests/day, 10 ms CPU/invocation, 50 subrequests/invocation.

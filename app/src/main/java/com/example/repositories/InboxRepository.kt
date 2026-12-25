@@ -10,6 +10,8 @@ import com.example.models.ChatMessage
 import com.example.models.Conversation
 import com.example.models.Friendship
 import com.example.models.MeetingRequest
+import com.example.notifications.DispatchEventType
+import com.example.notifications.NotificationDispatchRepository
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -31,7 +33,8 @@ data class MessagesPage(
 
 class InboxRepository(
     private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth
+    private val auth: FirebaseAuth,
+    private val notificationDispatcher: NotificationDispatchRepository? = null
 ) {
     private fun requireUserId(): String =
         auth.currentUser?.uid
@@ -217,6 +220,15 @@ class InboxRepository(
                 )
             }.await()
 
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.CHAT_MESSAGE,
+                sourceIds = mapOf(
+                    "conversationId" to conversationId,
+                    "messageId" to clientMessageId
+                ),
+                idempotencyKey = clientMessageId
+            )
+
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -375,6 +387,12 @@ class InboxRepository(
                 tx.set(meetingRef, payload.filterValues { it != null } as Map<String, Any>)
             }.await()
 
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.MEETUP_REQUEST,
+                sourceIds = mapOf("meetingId" to meetingId),
+                idempotencyKey = "req_$meetingId"
+            )
+
             Result.success(meetingId)
         } catch (e: CancellationException) {
             throw e
@@ -447,6 +465,11 @@ class InboxRepository(
                     )
                 )
             }.await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.MEETUP_STATUS,
+                sourceIds = mapOf("meetingId" to meetingId),
+                idempotencyKey = targetStatus.name
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -490,6 +513,11 @@ class InboxRepository(
                     )
                 )
             }.await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.MEETUP_STATUS,
+                sourceIds = mapOf("meetingId" to meetingId),
+                idempotencyKey = MeetingStatus.IN_PROGRESS.name
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -510,7 +538,7 @@ class InboxRepository(
             require(meetingId.isNotBlank()) { "Invalid meetup ID." }
             val meetingRef = db.collection("meetings").document(meetingId)
 
-            val becameCompleted = db.runTransaction { tx ->
+            val outcomePair = db.runTransaction { tx ->
                 val snap = tx.get(meetingRef)
                 if (!snap.exists()) throw IllegalStateException("Meetup not found.")
                 val requesterId = snap.getString("requesterId") ?: ""
@@ -573,12 +601,20 @@ class InboxRepository(
                         @Suppress("UNCHECKED_CAST")
                         tx.set(friendshipRef, friendRaw.filterValues { it != null } as Map<String, Any>)
                     }
-                    true
+                    true to friendshipId
                 } else {
                     tx.update(meetingRef, meetingUpdates)
-                    false
+                    false to null
                 }
             }.await()
+            val (becameCompleted, createdFriendshipId) = outcomePair
+            if (becameCompleted && !createdFriendshipId.isNullOrBlank()) {
+                notificationDispatcher?.dispatchAsync(
+                    eventType = DispatchEventType.FRIENDSHIP_VERIFIED,
+                    sourceIds = mapOf("friendshipId" to createdFriendshipId),
+                    idempotencyKey = "friend_$createdFriendshipId"
+                )
+            }
             Result.success(becameCompleted)
         } catch (e: CancellationException) {
             throw e
@@ -622,6 +658,11 @@ class InboxRepository(
                     )
                 )
             }.await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.MEETUP_STATUS,
+                sourceIds = mapOf("meetingId" to meetingId),
+                idempotencyKey = MeetingStatus.EXPIRED.name
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -667,6 +708,11 @@ class InboxRepository(
                     )
                 )
             }.await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.MEETUP_STATUS,
+                sourceIds = mapOf("meetingId" to meetingId),
+                idempotencyKey = MeetingStatus.CANCELLED.name
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -693,6 +739,11 @@ class InboxRepository(
                     "createdAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.SAFETY_REPORT_ACK,
+                sourceIds = mapOf("reportId" to docRef.id),
+                idempotencyKey = "rep_${docRef.id}"
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
