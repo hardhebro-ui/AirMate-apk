@@ -45,8 +45,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.ui.theme.LocalSaathColors
-import com.example.ui.theme.SaathCoral
-import com.example.ui.theme.SaathTeal
+import com.example.ui.theme.SaathGradients
 import com.example.ui.theme.SaathTealDark
 
 @Composable
@@ -63,8 +62,8 @@ fun SaathBrandMark(
             .size(size)
             .clip(shape)
             .border(
-                width = 0.75.dp,
-                color = MaterialTheme.colorScheme.outlineVariant,
+                width = 1.5.dp,
+                brush = SaathGradients.storyRing,
                 shape = shape
             )
     )

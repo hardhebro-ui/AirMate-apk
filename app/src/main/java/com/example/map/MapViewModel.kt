@@ -40,6 +40,7 @@ data class MapUiState(
     val selectedFilter: MapFilterChip = MapFilterChip.ALL,
     val selectedCategory: MapCategorySubFilter = MapCategorySubFilter.ALL,
     val distanceFilter: DistanceFilter = DistanceFilter.KM_10,
+    val showPastAndCancelled: Boolean = false,
     val searchQuery: String = "",
     val isListMode: Boolean = false,
     val allowSampleFallback: Boolean = false,
@@ -54,11 +55,16 @@ data class MapUiState(
     val errorMessage: String? = null,
     val statusMessage: String? = null,
     val liveEventsCount: Int = 0,
+    val eligibleEvents: List<SocialEvent> = emptyList(),
     val eventsReturnedCount: Int = 0,
     val eventsRawDocCount: Int = 0,
     val eventsSkippedMalformedCount: Int = 0,
     val eventsFromCache: Boolean = false,
     val eventsOutsideRadiusCount: Int = 0,
+    val nearestOutsideDistanceKm: Double? = null,
+    val nearestOutsideAreaLabel: String? = null,
+    val nearestOutsideIsFallback: Boolean = false,
+    val eventsExcludedEndedOrCancelled: Int = 0,
     val eventsExcludedInvalidCoords: Int = 0,
     val eventsExcludedBlocked: Int = 0,
     val eventsErrorCode: String? = null,
@@ -76,6 +82,7 @@ data class MapUiState(
     val selectedEventBanner: Bitmap? = null,
     val selectedPersonAvatar: Bitmap? = null,
     val editEventError: String? = null,
+    val editActivityError: String? = null,
     val isActionInProgress: Boolean = false,
     val nowMillis: Long = System.currentTimeMillis(),
     val blockedUserIds: Set<String> = emptySet()
@@ -84,6 +91,7 @@ data class MapUiState(
         get() = selectedFilter != MapFilterChip.ALL ||
             selectedCategory != MapCategorySubFilter.ALL ||
             distanceFilter != DistanceFilter.KM_10 ||
+            showPastAndCancelled ||
             searchQuery.isNotBlank()
 
     val hasEventsQueryError: Boolean
@@ -94,6 +102,7 @@ private data class MapControlsState(
     val selectedFilter: MapFilterChip = MapFilterChip.ALL,
     val selectedCategory: MapCategorySubFilter = MapCategorySubFilter.ALL,
     val distanceFilter: DistanceFilter = DistanceFilter.KM_10,
+    val showPastAndCancelled: Boolean = false,
     val searchQuery: String = "",
     val isListMode: Boolean = false,
     val allowSampleFallback: Boolean = false,
@@ -112,6 +121,7 @@ private data class MapControlsState(
     val eventsFromCache: Boolean = false,
     val isRefreshing: Boolean = false,
     val editEventError: String? = null,
+    val editActivityError: String? = null,
     val isActionInProgress: Boolean = false
 )
 
@@ -222,7 +232,9 @@ class MapViewModel(
             radiusKm = ctrl.distanceFilter.km,
             selectedFilter = ctrl.selectedFilter,
             selectedCategory = ctrl.selectedCategory,
-            searchQuery = ctrl.searchQuery
+            searchQuery = ctrl.searchQuery,
+            showPastAndCancelled = ctrl.showPastAndCancelled,
+            nowMillis = streams.nowMillis
         )
         val events = eventFilterResult.eligibleEvents
         val activities = streams.activities.filter { act ->
@@ -252,7 +264,9 @@ class MapViewModel(
                 radiusKm = ctrl.distanceFilter.km,
                 selectedFilter = ctrl.selectedFilter,
                 selectedCategory = ctrl.selectedCategory,
-                searchQuery = ctrl.searchQuery
+                searchQuery = ctrl.searchQuery,
+                showPastAndCancelled = ctrl.showPastAndCancelled,
+                nowMillis = streams.nowMillis
             ).markers
         } else {
             eventFilterResult.markers
@@ -260,12 +274,12 @@ class MapViewModel(
 
         val stats = eventFilterResult.stats
         if (flags.eventsLoaded) {
-            val sig = "${stats.totalReceived}|${stats.includedCount}|${stats.excludedNonPublic}|${stats.excludedBlocked}|${stats.excludedInvalidCoords}|${stats.excludedOutsideRadius}|${stats.excludedByLayer}|${stats.excludedByCategory}|${stats.excludedBySearch}|${ctrl.distanceFilter.km}|${ctrl.isUsingFallbackLocation}"
+            val sig = "${stats.totalReceived}|${stats.includedCount}|${stats.excludedNonPublic}|${stats.excludedBlocked}|${stats.excludedEndedOrCancelled}|${stats.excludedInvalidCoords}|${stats.excludedOutsideRadius}|${stats.excludedByLayer}|${stats.excludedByCategory}|${stats.excludedBySearch}|${stats.nearestOutsideDistanceKm}|${ctrl.distanceFilter.km}|${ctrl.showPastAndCancelled}|${ctrl.isUsingFallbackLocation}"
             if (sig != lastFilterLogSignature) {
                 lastFilterLogSignature = sig
                 Log.i(
                     DiscoveryRepository.DISCOVERY_LOG_TAG,
-                    "stage=discovery_filter returned=${stats.totalReceived} included=${stats.includedCount} excludedNonPublic=${stats.excludedNonPublic} excludedBlocked=${stats.excludedBlocked} excludedInvalidCoords=${stats.excludedInvalidCoords} excludedOutsideRadius=${stats.excludedOutsideRadius} excludedLayer=${stats.excludedByLayer} excludedCategory=${stats.excludedByCategory} excludedSearch=${stats.excludedBySearch} radiusKm=${ctrl.distanceFilter.km} fallbackCenter=${ctrl.isUsingFallbackLocation}"
+                    "stage=discovery_filter returned=${stats.totalReceived} included=${stats.includedCount} excludedNonPublic=${stats.excludedNonPublic} excludedBlocked=${stats.excludedBlocked} excludedEndedOrCancelled=${stats.excludedEndedOrCancelled} excludedInvalidCoords=${stats.excludedInvalidCoords} excludedOutsideRadius=${stats.excludedOutsideRadius} nearestOutsideKm=${stats.nearestOutsideDistanceKm} nearestFallback=${stats.nearestOutsideIsFallback} excludedLayer=${stats.excludedByLayer} excludedCategory=${stats.excludedByCategory} excludedSearch=${stats.excludedBySearch} radiusKm=${ctrl.distanceFilter.km} showPast=${ctrl.showPastAndCancelled} fallbackCenter=${ctrl.isUsingFallbackLocation}"
                 )
             }
         }
@@ -352,6 +366,7 @@ class MapViewModel(
             selectedFilter = ctrl.selectedFilter,
             selectedCategory = ctrl.selectedCategory,
             distanceFilter = ctrl.distanceFilter,
+            showPastAndCancelled = ctrl.showPastAndCancelled,
             searchQuery = ctrl.searchQuery,
             isListMode = ctrl.isListMode,
             allowSampleFallback = ctrl.allowSampleFallback,
@@ -366,11 +381,16 @@ class MapViewModel(
             errorMessage = ctrl.errorMessage,
             statusMessage = ctrl.statusMessage,
             liveEventsCount = events.size,
+            eligibleEvents = events,
             eventsReturnedCount = stats.totalReceived,
             eventsRawDocCount = ctrl.eventsRawDocCount,
             eventsSkippedMalformedCount = ctrl.eventsSkippedMalformedCount,
             eventsFromCache = ctrl.eventsFromCache,
             eventsOutsideRadiusCount = stats.excludedOutsideRadius,
+            nearestOutsideDistanceKm = stats.nearestOutsideDistanceKm,
+            nearestOutsideAreaLabel = stats.nearestOutsideAreaLabel,
+            nearestOutsideIsFallback = stats.nearestOutsideIsFallback,
+            eventsExcludedEndedOrCancelled = stats.excludedEndedOrCancelled,
             eventsExcludedInvalidCoords = stats.excludedInvalidCoords,
             eventsExcludedBlocked = stats.excludedBlocked,
             eventsErrorCode = ctrl.eventsErrorCode,
@@ -388,6 +408,7 @@ class MapViewModel(
             selectedEventBanner = detail.bannerBitmap,
             selectedPersonAvatar = detail.personAvatarBitmap,
             editEventError = ctrl.editEventError,
+            editActivityError = ctrl.editActivityError,
             isActionInProgress = ctrl.isActionInProgress,
             nowMillis = streams.nowMillis,
             blockedUserIds = streams.blockedUserIds
@@ -481,6 +502,17 @@ class MapViewModel(
         observeLiveCollections()
     }
 
+    /**
+     * Automatically re-subscribes discovery listeners when returning to the screen after a transient error.
+     */
+    fun retryDiscoveryIfErrored() {
+        val flags = _loadFlags.value
+        if (flags.eventsError || flags.activitiesError || flags.peopleError || _controls.value.eventsErrorCode != null) {
+            Log.i(DiscoveryRepository.DISCOVERY_LOG_TAG, "stage=discovery_auto_retry_on_resume")
+            refreshDiscovery()
+        }
+    }
+
     private fun handleStreamError(collection: String, error: Throwable) {
         val firestoreError = generateSequence(error) { it.cause }
             .filterIsInstance<FirebaseFirestoreException>()
@@ -516,12 +548,15 @@ class MapViewModel(
     fun selectFilter(filter: MapFilterChip) { _controls.value = _controls.value.copy(selectedFilter = filter) }
     fun selectCategory(category: MapCategorySubFilter) { _controls.value = _controls.value.copy(selectedCategory = category) }
     fun selectDistance(distance: DistanceFilter) { _controls.value = _controls.value.copy(distanceFilter = distance) }
+    fun setShowPastAndCancelled(show: Boolean) { _controls.value = _controls.value.copy(showPastAndCancelled = show) }
+    fun toggleShowPastAndCancelled() { _controls.value = _controls.value.copy(showPastAndCancelled = !_controls.value.showPastAndCancelled) }
     fun updateSearchQuery(query: String) { _controls.value = _controls.value.copy(searchQuery = query) }
     fun resetFilters() {
         _controls.value = _controls.value.copy(
             selectedFilter = MapFilterChip.ALL,
             selectedCategory = MapCategorySubFilter.ALL,
             distanceFilter = DistanceFilter.KM_10,
+            showPastAndCancelled = false,
             searchQuery = ""
         )
     }
@@ -550,7 +585,7 @@ class MapViewModel(
     }
 
     fun selectMarker(marker: MapMarkerItem?) {
-        _controls.value = _controls.value.copy(selectedMarker = marker, editEventError = null)
+        _controls.value = _controls.value.copy(selectedMarker = marker, editEventError = null, editActivityError = null)
         myAttendanceJob?.cancel()
         attendeesListJob?.cancel()
         invitationsJob?.cancel()
@@ -737,14 +772,23 @@ class MapViewModel(
                 rules = form.rules,
                 newBanner = form.newEncodedBanner,
                 removeBanner = form.bannerRemoved,
-                currentHasBanner = event.hasBanner
+                currentHasBanner = event.hasBanner,
+                coarseLat = if (form.hasExplicitPin) form.pickedLat else null,
+                coarseLng = if (form.hasExplicitPin) form.pickedLng else null
             )
             if (result.isSuccess) {
+                val updatedCoords = if (form.hasExplicitPin && form.pickedLat != null && form.pickedLng != null) {
+                    LocationHelper.coarsenEventPin(form.pickedLat, form.pickedLng)
+                } else {
+                    event.coarseLat to event.coarseLng
+                }
                 val updatedEvent = event.copy(
                     title = form.title.trim(),
                     description = form.description.trim(),
                     category = form.category.name,
                     areaLabel = form.areaLabel.trim(),
+                    coarseLat = updatedCoords.first,
+                    coarseLng = updatedCoords.second,
                     maxAttendees = form.parsedMaxAttendees(),
                     scheduledLabel = form.computedScheduledLabel(),
                     requiresApproval = form.requiresApproval,
@@ -820,6 +864,75 @@ class MapViewModel(
                     statusMessage = result.exceptionOrNull()?.let {
                         friendlyFirestoreErrorMessage(it, "Could not complete event.")
                     } ?: "Could not complete event."
+                )
+            }
+        }
+    }
+
+    fun saveEditedActivity(
+        activity: CompanyActivity,
+        title: String,
+        description: String,
+        activityType: String,
+        category: String,
+        areaLabel: String,
+        neededCount: Long,
+        timeLabel: String,
+        coarseLat: Double? = null,
+        coarseLng: Double? = null,
+        useVenuePinPrecision: Boolean = false,
+        expiresAtMillis: Long? = null,
+        onSuccess: () -> Unit
+    ) {
+        if (_controls.value.isActionInProgress) return
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true, editActivityError = null)
+            val result = discoveryRepository.updateActivity(
+                activityId = activity.id,
+                title = title,
+                description = description,
+                activityType = activityType,
+                category = category,
+                areaLabel = areaLabel,
+                neededCount = neededCount,
+                timeLabel = timeLabel,
+                coarseLat = coarseLat,
+                coarseLng = coarseLng,
+                useVenuePinPrecision = useVenuePinPrecision,
+                expiresAtMillis = expiresAtMillis
+            )
+            if (result.isSuccess) {
+                val updatedCoords = if (coarseLat != null && coarseLng != null) {
+                    if (useVenuePinPrecision) LocationHelper.coarsenEventPin(coarseLat, coarseLng)
+                    else LocationHelper.coarsen(coarseLat, coarseLng)
+                } else {
+                    activity.coarseLat to activity.coarseLng
+                }
+                val updatedActivity = activity.copy(
+                    title = title.trim(),
+                    description = description.trim(),
+                    activityType = activityType.trim(),
+                    category = category.trim().uppercase(),
+                    areaLabel = areaLabel.trim(),
+                    coarseLat = updatedCoords.first,
+                    coarseLng = updatedCoords.second,
+                    neededCount = neededCount.coerceIn(activity.acceptedCount.coerceAtLeast(1L), 50L),
+                    timeLabel = timeLabel.trim(),
+                    expiresAt = expiresAtMillis?.let { com.google.firebase.Timestamp(java.util.Date(it)) } ?: activity.expiresAt
+                )
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    editActivityError = null,
+                    selectedMarker = MapMarkerItem.ActivityMarker(updatedActivity),
+                    statusMessage = "Activity updated."
+                )
+                onSuccess()
+            } else {
+                _controls.value = _controls.value.copy(
+                    isActionInProgress = false,
+                    editActivityError = result.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not update activity.")
+                    } ?: "Could not update activity."
                 )
             }
         }

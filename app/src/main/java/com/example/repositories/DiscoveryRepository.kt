@@ -62,19 +62,67 @@ class DiscoveryRepository(
 
     companion object {
         const val DISCOVERY_LOG_TAG = "AirMateDiscovery"
-        const val PUBLIC_EVENTS_LIMIT = 250L
+        const val PUBLIC_EVENTS_LIMIT = 500L
     }
 
     private fun safeDeserializeEvent(doc: DocumentSnapshot): SocialEvent? {
         return try {
             doc.toObject(SocialEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                ?.takeIf { it.id.isNotBlank() || doc.id.isNotBlank() }
+                ?.let { if (it.id.isBlank()) it.copy(id = doc.id) else it }
         } catch (e: Exception) {
             android.util.Log.w(
                 DISCOVERY_LOG_TAG,
-                "stage=event_deserialize_skipped docId=${doc.id} errorClass=${e.javaClass.simpleName}"
+                "stage=event_deserialize_fallback docId=${doc.id} errorClass=${e.javaClass.simpleName}"
             )
-            null
+            fallbackDeserializeEvent(doc)
         }
+    }
+
+    private fun fallbackDeserializeEvent(doc: DocumentSnapshot): SocialEvent? {
+        val data = doc.data ?: return null
+        val lat = (data["coarseLat"] as? Number)?.toDouble() ?: return null
+        val lng = (data["coarseLng"] as? Number)?.toDouble() ?: return null
+        if (!LocationHelper.isValidCoordinatePair(lat, lng)) return null
+        val title = (data["title"] as? String)?.trim().orEmpty()
+        if (title.isEmpty()) return null
+        val startMillis = (data["startTimeMillis"] as? Number)?.toLong()
+            ?: (data["startTimestamp"] as? Timestamp)?.toDate()?.time
+        val endMillis = (data["endTimeMillis"] as? Number)?.toLong()
+            ?: (data["endTimestamp"] as? Timestamp)?.toDate()?.time
+        val startTs = data["startTimestamp"] as? Timestamp
+        val endTs = data["endTimestamp"] as? Timestamp
+        val createdAt = data["createdAt"] as? Timestamp
+        val updatedAt = data["updatedAt"] as? Timestamp
+        return SocialEvent(
+            id = doc.id,
+            hostId = (data["hostId"] as? String).orEmpty(),
+            hostName = (data["hostName"] as? String)?.ifBlank { "AirMate Host" } ?: "AirMate Host",
+            hostPhotoUrl = data["hostPhotoUrl"] as? String,
+            title = title,
+            description = (data["description"] as? String).orEmpty(),
+            category = (data["category"] as? String)?.ifBlank { EventCategory.COFFEE.name } ?: EventCategory.COFFEE.name,
+            areaLabel = (data["areaLabel"] as? String).orEmpty(),
+            coarseLat = lat,
+            coarseLng = lng,
+            visibility = (data["visibility"] as? String)?.trim()?.uppercase()?.ifBlank { "PUBLIC" } ?: "PUBLIC",
+            attendeeCount = (data["attendeeCount"] as? Number)?.toLong() ?: 1L,
+            maxAttendees = (data["maxAttendees"] as? Number)?.toLong() ?: 20L,
+            scheduledLabel = (data["scheduledLabel"] as? String)?.ifBlank { "Soon" } ?: "Soon",
+            startTimeMillis = startMillis,
+            endTimeMillis = endMillis,
+            startTimestamp = startTs,
+            endTimestamp = endTs,
+            venueLabel = data["venueLabel"] as? String,
+            contributionDetails = data["contributionDetails"] as? String,
+            rules = data["rules"] as? String,
+            hasBanner = data["hasBanner"] as? Boolean ?: false,
+            bannerUrl = data["bannerUrl"] as? String,
+            requiresApproval = data["requiresApproval"] as? Boolean ?: false,
+            status = (data["status"] as? String)?.trim()?.uppercase()?.ifBlank { "ACTIVE" } ?: "ACTIVE",
+            createdAt = createdAt,
+            updatedAt = updatedAt
+        )
     }
 
     // Aligned with firestore.rules: allow list when visibility == 'PUBLIC'
@@ -764,7 +812,8 @@ class DiscoveryRepository(
         venueLabel: String? = null,
         contributionDetails: String? = null,
         rules: String? = null,
-        bannerImage: EncodedImage? = null
+        bannerImage: EncodedImage? = null,
+        useVenuePinPrecision: Boolean = false
     ): Result<String> {
         var path = "events"
         return try {
@@ -776,10 +825,13 @@ class DiscoveryRepository(
             if (startTimeMillis != null && endTimeMillis != null) {
                 require(endTimeMillis > startTimeMillis) { "End time must be after start time." }
             }
-            val (safeLat, safeLng) = LocationHelper.coarsen(
-                coarseLat.coerceIn(-90.0, 90.0),
-                coarseLng.coerceIn(-180.0, 180.0)
-            )
+            val clampedLat = coarseLat.coerceIn(-90.0, 90.0)
+            val clampedLng = coarseLng.coerceIn(-180.0, 180.0)
+            val (safeLat, safeLng) = if (useVenuePinPrecision) {
+                LocationHelper.coarsenEventPin(clampedLat, clampedLng)
+            } else {
+                LocationHelper.coarsen(clampedLat, clampedLng)
+            }
             val docRef = db.collection("events").document()
             path = docRef.path
             val rawMap = mutableMapOf<String, Any?>(
@@ -884,7 +936,9 @@ class DiscoveryRepository(
         rules: String?,
         newBanner: EncodedImage?,
         removeBanner: Boolean,
-        currentHasBanner: Boolean
+        currentHasBanner: Boolean,
+        coarseLat: Double? = null,
+        coarseLng: Double? = null
     ): Result<Unit> {
         val path = "events/$eventId"
         return try {
@@ -919,6 +973,11 @@ class DiscoveryRepository(
                 "hasBanner" to finalHasBanner,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (coarseLat != null && coarseLng != null && LocationHelper.isValidCoordinatePair(coarseLat, coarseLng)) {
+                val (safeLat, safeLng) = LocationHelper.coarsenEventPin(coarseLat, coarseLng)
+                updates["coarseLat"] = safeLat
+                updates["coarseLng"] = safeLng
+            }
             updates["startTimeMillis"] = startTimeMillis ?: FieldValue.delete()
             updates["endTimeMillis"] = endTimeMillis ?: FieldValue.delete()
             updates["startTimestamp"] = startTimeMillis?.let { Timestamp(Date(it)) } ?: FieldValue.delete()
@@ -1235,7 +1294,8 @@ class DiscoveryRepository(
         creatorName: String,
         creatorPhotoUrl: String?,
         scheduledTimeMillis: Long? = null,
-        expiresAtMillis: Long? = null
+        expiresAtMillis: Long? = null,
+        useVenuePinPrecision: Boolean = false
     ): Result<String> {
         var path = "activities"
         return try {
@@ -1243,10 +1303,13 @@ class DiscoveryRepository(
             val cleanTitle = title.trim()
             require(cleanTitle.length in 3..100) { "Title must be between 3 and 100 characters." }
             require(coarseLat.isFinite() && coarseLng.isFinite()) { "Invalid coordinates." }
-            val (safeLat, safeLng) = LocationHelper.coarsen(
-                coarseLat.coerceIn(-90.0, 90.0),
-                coarseLng.coerceIn(-180.0, 180.0)
-            )
+            val clampedLat = coarseLat.coerceIn(-90.0, 90.0)
+            val clampedLng = coarseLng.coerceIn(-180.0, 180.0)
+            val (safeLat, safeLng) = if (useVenuePinPrecision) {
+                LocationHelper.coarsenEventPin(clampedLat, clampedLng)
+            } else {
+                LocationHelper.coarsen(clampedLat, clampedLng)
+            }
             val docRef = db.collection("activities").document()
             path = docRef.path
             val normalizedCategory = category.trim().uppercase()
@@ -1283,6 +1346,78 @@ class DiscoveryRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateActivity(
+        activityId: String,
+        title: String,
+        description: String,
+        activityType: String,
+        category: String,
+        areaLabel: String,
+        neededCount: Long,
+        timeLabel: String,
+        coarseLat: Double? = null,
+        coarseLng: Double? = null,
+        useVenuePinPrecision: Boolean = false,
+        expiresAtMillis: Long? = null
+    ): Result<Unit> {
+        val path = "activities/$activityId"
+        return try {
+            val uid = requireUserId()
+            require(activityId.isNotBlank()) { "Invalid activity ID." }
+            val cleanTitle = title.trim()
+            require(cleanTitle.length in 3..100) { "Title must be between 3 and 100 characters." }
+            val normalizedCategory = category.trim().uppercase()
+            val safeCategory = if (
+                normalizedCategory in setOf(
+                    "COFFEE", "DINNER", "PARTY", "FOOD", "SPORTS", "GAMING", "MOVIES", "TRAVEL", "WALKING"
+                )
+            ) normalizedCategory else "COFFEE"
+            val ref = db.collection("activities").document(activityId)
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists() || snap.getString("creatorId") != uid) {
+                    throw IllegalStateException("Only the creator can edit this activity.")
+                }
+                if (snap.getString("status") == "CLOSED") {
+                    throw IllegalStateException("Closed activities cannot be edited.")
+                }
+                val accepted = snap.getLong("acceptedCount") ?: 0L
+                val safeNeeded = neededCount.coerceIn(accepted.coerceAtLeast(1L), 50L)
+                val updates = mutableMapOf<String, Any>(
+                    "title" to cleanTitle,
+                    "description" to description.trim().take(600),
+                    "activityType" to activityType.trim().ifBlank { "Hangout partner" }.take(60),
+                    "category" to safeCategory,
+                    "areaLabel" to areaLabel.trim().ifBlank { "Nearby Area" }.take(100),
+                    "neededCount" to safeNeeded,
+                    "timeLabel" to timeLabel.trim().ifBlank { "Today" }.take(80),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (coarseLat != null && coarseLng != null && coarseLat.isFinite() && coarseLng.isFinite()) {
+                    val clampedLat = coarseLat.coerceIn(-90.0, 90.0)
+                    val clampedLng = coarseLng.coerceIn(-180.0, 180.0)
+                    val (safeLat, safeLng) = if (useVenuePinPrecision) {
+                        LocationHelper.coarsenEventPin(clampedLat, clampedLng)
+                    } else {
+                        LocationHelper.coarsen(clampedLat, clampedLng)
+                    }
+                    updates["coarseLat"] = safeLat
+                    updates["coarseLng"] = safeLng
+                }
+                if (expiresAtMillis != null && expiresAtMillis > System.currentTimeMillis()) {
+                    updates["expiresAt"] = Timestamp(Date(expiresAtMillis))
+                }
+                tx.update(ref, updates)
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
         }
     }
@@ -1352,12 +1487,167 @@ class DiscoveryRepository(
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             @Suppress("UNCHECKED_CAST")
-            docRef.set(rawMap.filterValues { it != null } as Map<String, Any>).await()
+            val payload = rawMap.filterValues { it != null } as Map<String, Any>
+            val userRef = db.collection("users").document(uid)
+            db.runTransaction { tx ->
+                val userSnap = tx.get(userRef)
+                tx.set(docRef, payload)
+                if (userSnap.exists()) {
+                    val currentCount = (userSnap.getLong("postsCount") ?: 0L).coerceAtLeast(0L)
+                    tx.update(
+                        userRef,
+                        mapOf(
+                            "postsCount" to currentCount + 1L,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }.await()
             Result.success(docRef.id)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Observes text posts authored by a specific user ordered newest-first.
+     * For another user, rules allow reading only PUBLIC posts; for the owner, all own posts.
+     */
+    fun observePostsByAuthor(authorId: String, limitCount: Long = 50L): Flow<List<SocialPost>> {
+        val currentUid = auth.currentUser?.uid
+        val base = db.collection("posts").whereEqualTo("authorId", authorId)
+        val query = if (currentUid == authorId) {
+            base
+        } else {
+            base.whereEqualTo("visibility", "PUBLIC")
+        }
+        return query
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(limitCount)
+            .snapshots()
+            .map { snapshot ->
+                snapshot.toObjects(SocialPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            }
+    }
+
+    /**
+     * Fetches PUBLIC posts authored by the given verified friend UIDs in bounded Firestore
+     * whereIn chunks (max 30 UIDs per query), avoiding fan-out duplication.
+     */
+    suspend fun fetchPublicPostsByAuthors(
+        authorIds: List<String>,
+        perChunkLimit: Long = 30L
+    ): Result<List<SocialPost>> {
+        val path = "posts"
+        return try {
+            requireUserId()
+            val chunks = com.example.feed.FeedLogic.chunkFriendUids(authorIds)
+            if (chunks.isEmpty()) return Result.success(emptyList())
+            val results = coroutineScope {
+                chunks.map { chunk ->
+                    async {
+                        val snap = db.collection("posts")
+                            .whereEqualTo("visibility", "PUBLIC")
+                            .whereIn("authorId", chunk)
+                            .orderBy("createdAt", Query.Direction.DESCENDING)
+                            .limit(perChunkLimit)
+                            .get()
+                            .await()
+                        snap.toObjects(SocialPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    }
+                }.awaitAll().flatten()
+            }
+            Result.success(com.example.feed.FeedLogic.mergeAndSortPosts(results))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Deletes a post owned by the current user and decrements users/{uid}.postsCount atomically.
+     */
+    suspend fun deletePost(postId: String): Result<Unit> {
+        val path = "posts/$postId"
+        return try {
+            val uid = requireUserId()
+            require(postId.isNotBlank()) { "Invalid post ID." }
+            val postRef = db.collection("posts").document(postId)
+            val userRef = db.collection("users").document(uid)
+            db.runTransaction { tx ->
+                val postSnap = tx.get(postRef)
+                if (!postSnap.exists()) {
+                    return@runTransaction
+                }
+                if (postSnap.getString("authorId") != uid) {
+                    throw IllegalStateException("You can only delete your own posts.")
+                }
+                val userSnap = tx.get(userRef)
+                tx.delete(postRef)
+                if (userSnap.exists()) {
+                    val currentCount = (userSnap.getLong("postsCount") ?: 0L).coerceAtLeast(0L)
+                    tx.update(
+                        userRef,
+                        mapOf(
+                            "postsCount" to (currentCount - 1L).coerceAtLeast(0L),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Lazily checks a bounded set of public events for the current user's APPROVED RSVP
+     * so Profile -> Memories can surface joined & completed events without new collections
+     * or Firestore rule changes.
+     */
+    suspend fun fetchApprovedJoinedEvents(
+        userId: String,
+        candidateEvents: List<SocialEvent>,
+        maxChecks: Int = 30
+    ): Result<List<SocialEvent>> {
+        return try {
+            val activeUid = requireUserId()
+            check(activeUid == userId) { "Signed-in user changed." }
+            val candidates = candidateEvents
+                .filter { !it.sampleData && it.id.isNotBlank() && it.hostId != userId }
+                .distinctBy { it.id }
+                .take(maxChecks)
+            if (candidates.isEmpty()) return Result.success(emptyList())
+            val joined = coroutineScope {
+                candidates.map { event ->
+                    async {
+                        val approved = runCatching {
+                            val snap = db.collection("events")
+                                .document(event.id)
+                                .collection("attendees")
+                                .document(userId)
+                                .get()
+                                .await()
+                            snap.exists() && snap.getString("status") == "APPROVED"
+                        }.getOrDefault(false)
+                        if (approved) event else null
+                    }
+                }.awaitAll().filterNotNull()
+            }
+            Result.success(joined)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, "events/attendees")
             Result.failure(e)
         }
     }

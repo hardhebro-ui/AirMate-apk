@@ -10,10 +10,12 @@ import com.example.common.friendlyFirestoreErrorMessage
 import com.example.domain.AvailabilityDuration
 import com.example.domain.MeetingStatus
 import com.example.domain.MeetupLifecycle
+import com.example.feed.FeedLogic
 import com.example.models.BlockedUser
 import com.example.models.EventMemory
 import com.example.models.PublicProfile
 import com.example.models.SocialEvent
+import com.example.models.SocialPost
 import com.example.models.UserAccount
 import com.example.models.UserAvailability
 import com.example.repositories.DiscoveryRepository
@@ -53,6 +55,14 @@ data class ProfileUiState(
     val pendingPreviewImage: EncodedImage? = null,
     val pendingPreviewBitmap: Bitmap? = null,
     val hostedEvents: List<SocialEvent> = emptyList(),
+    val myPosts: List<SocialPost> = emptyList(),
+    val isPostsLoaded: Boolean = false,
+    val postsError: String? = null,
+    val deletingPostId: String? = null,
+    val joinedEvents: List<SocialEvent> = emptyList(),
+    val memoryEvents: List<SocialEvent> = emptyList(),
+    val isLoadingMemories: Boolean = false,
+    val memoriesLoaded: Boolean = false,
     val isUpdatingPhoto: Boolean = false,
     val isSavingProfile: Boolean = false,
     val isUpdatingPrivacy: Boolean = false,
@@ -83,11 +93,20 @@ class ProfileViewModel(
     private val _pendingPreviewImage = MutableStateFlow<EncodedImage?>(null)
     private val _pendingPreviewBitmap = MutableStateFlow<Bitmap?>(null)
     private val _hostedEvents = MutableStateFlow<List<SocialEvent>>(emptyList())
+    private val _myPosts = MutableStateFlow<List<SocialPost>>(emptyList())
+    private val _isPostsLoaded = MutableStateFlow(false)
+    private val _postsError = MutableStateFlow<String?>(null)
+    private val _deletingPostId = MutableStateFlow<String?>(null)
+    private val _joinedEvents = MutableStateFlow<List<SocialEvent>>(emptyList())
+    private val _isLoadingMemories = MutableStateFlow(false)
+    private val _memoriesLoaded = MutableStateFlow(false)
     private val _isUpdatingPhoto = MutableStateFlow(false)
     private val _isSavingProfile = MutableStateFlow(false)
     private val _isUpdatingPrivacy = MutableStateFlow(false)
     private val _photoStatusMessage = MutableStateFlow<String?>(null)
     private val _photoError = MutableStateFlow<String?>(null)
+
+    private var lastCheckedCandidateIds: Set<String> = emptySet()
 
     private val _photoState = combine(
         _profileBitmap,
@@ -118,6 +137,26 @@ class ProfileViewModel(
         MetaProfileBundle(pub, loaded, saving, updatingPrivacy)
     }
 
+    private val _contentState = combine(
+        _myPosts,
+        _isPostsLoaded,
+        _postsError,
+        _deletingPostId,
+        combine(_joinedEvents, _isLoadingMemories, _memoriesLoaded) { joined, loading, loaded ->
+            Triple(joined, loading, loaded)
+        }
+    ) { posts, postsLoaded, postsErr, deletingId, memTriple ->
+        ContentProfileBundle(
+            myPosts = FeedLogic.mergeAndSortPosts(posts),
+            isPostsLoaded = postsLoaded,
+            postsError = postsErr,
+            deletingPostId = deletingId,
+            joinedEvents = memTriple.first,
+            isLoadingMemories = memTriple.second,
+            memoriesLoaded = memTriple.third
+        )
+    }
+
     val uiState: StateFlow<ProfileUiState> = combine(
         _account,
         _availability,
@@ -129,6 +168,8 @@ class ProfileViewModel(
     }.combine(_socialState) { base, social ->
         base to social
     }.combine(_metaState) { (base, social), meta ->
+        Triple(base, social, meta)
+    }.combine(_contentState) { (base, social, meta), content ->
         val expMillis = base.availability?.expiresAt?.toDate()?.time
         val isActive = MeetupLifecycle.isAvailabilityActive(
             optedIn = base.availability?.optedIn == true,
@@ -136,6 +177,10 @@ class ProfileViewModel(
             nowMillis = social.nowMillis
         )
         val remaining = if (isActive) MeetupLifecycle.remainingMinutes(expMillis, social.nowMillis) else 0L
+        val combinedMemories = (base.hostedEvents + content.joinedEvents)
+            .filter { it.id.isNotBlank() }
+            .distinctBy { it.id }
+            .sortedByDescending { it.startTimestamp?.toDate()?.time ?: it.startTimeMillis ?: it.createdAt?.toDate()?.time ?: 0L }
 
         ProfileUiState(
             account = base.account,
@@ -153,6 +198,14 @@ class ProfileViewModel(
             pendingPreviewImage = base.photo.pendingEncoded,
             pendingPreviewBitmap = base.photo.pendingBitmap,
             hostedEvents = base.hostedEvents,
+            myPosts = content.myPosts,
+            isPostsLoaded = content.isPostsLoaded,
+            postsError = content.postsError,
+            deletingPostId = content.deletingPostId,
+            joinedEvents = content.joinedEvents,
+            memoryEvents = combinedMemories,
+            isLoadingMemories = content.isLoadingMemories,
+            memoriesLoaded = content.memoriesLoaded,
             isUpdatingPhoto = base.photo.isUpdating,
             isSavingProfile = meta.isSavingProfile,
             isUpdatingPrivacy = meta.isUpdatingPrivacy,
@@ -213,6 +266,21 @@ class ProfileViewModel(
                     Log.w("ProfileVM", "Error observing hosted events", fs ?: error)
                 }
                 .collect { _hostedEvents.value = it }
+        }
+        viewModelScope.launch {
+            discoveryRepository.observePostsByAuthor(currentUserId)
+                .catch { error ->
+                    val fs = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fs == null && error is CancellationException) throw error
+                    Log.w("ProfileVM", "Error observing user posts", fs ?: error)
+                    _postsError.value = "Could not load your posts right now."
+                    _isPostsLoaded.value = true
+                }
+                .collect { posts ->
+                    _myPosts.value = posts
+                    _postsError.value = null
+                    _isPostsLoaded.value = true
+                }
         }
         viewModelScope.launch {
             inboxRepository.observeFriendships(currentUserId)
@@ -402,12 +470,68 @@ class ProfileViewModel(
         _photoError.value = null
     }
 
+    fun clearPostsError() {
+        _postsError.value = null
+    }
+
     fun selectTab(tab: ProfileTab) {
         _selectedTab.value = tab
     }
 
     fun selectAvailabilityDuration(duration: AvailabilityDuration) {
         _selectedDuration.value = duration
+    }
+
+    fun deletePost(postId: String) {
+        if (postId.isBlank() || _deletingPostId.value != null) return
+        viewModelScope.launch {
+            _deletingPostId.value = postId
+            _photoError.value = null
+            val res = discoveryRepository.deletePost(postId)
+            _deletingPostId.value = null
+            res.fold(
+                onSuccess = {
+                    _photoStatusMessage.value = "Post deleted."
+                },
+                onFailure = { err ->
+                    _photoError.value = friendlyFirestoreErrorMessage(err, "Could not delete post.")
+                }
+            )
+        }
+    }
+
+    fun loadMemoriesEventsIfNeeded(
+        candidateEvents: List<SocialEvent>,
+        force: Boolean = false
+    ) {
+        if (_isLoadingMemories.value) return
+        val candidateIds = candidateEvents
+            .filter { !it.sampleData && it.id.isNotBlank() && it.hostId != currentUserId }
+            .map { it.id }
+            .toSet()
+        if (!force && _memoriesLoaded.value && candidateIds == lastCheckedCandidateIds) return
+        if (candidateIds.isEmpty()) {
+            _joinedEvents.value = emptyList()
+            _memoriesLoaded.value = true
+            lastCheckedCandidateIds = emptySet()
+            return
+        }
+        lastCheckedCandidateIds = candidateIds
+        viewModelScope.launch {
+            _isLoadingMemories.value = true
+            discoveryRepository.fetchApprovedJoinedEvents(currentUserId, candidateEvents).fold(
+                onSuccess = { joined ->
+                    _joinedEvents.value = joined
+                    _memoriesLoaded.value = true
+                    _isLoadingMemories.value = false
+                },
+                onFailure = { err ->
+                    _isLoadingMemories.value = false
+                    _memoriesLoaded.value = true
+                    Log.w("ProfileVM", "Could not check joined events for memories", err)
+                }
+            )
+        }
     }
 
     fun toggleAvailability(
@@ -418,25 +542,69 @@ class ProfileViewModel(
         centerLng: Double,
         duration: AvailabilityDuration = _selectedDuration.value
     ) {
+        val current = _availability.value
+        saveAvailabilityDetails(
+            displayName = displayName,
+            photoUrl = photoUrl,
+            mood = current?.mood?.ifBlank { "Coffee" } ?: "Coffee",
+            note = current?.note?.ifBlank { "Open to connecting nearby." } ?: "Open to connecting nearby.",
+            areaLabel = current?.areaLabel?.ifBlank { "Approx. neighborhood" } ?: "Approx. neighborhood",
+            duration = duration,
+            optedIn = optedIn,
+            centerLat = centerLat,
+            centerLng = centerLng,
+            showSuccessMessage = false
+        )
+    }
+
+    fun saveAvailabilityDetails(
+        displayName: String,
+        photoUrl: String?,
+        mood: String,
+        note: String,
+        areaLabel: String,
+        duration: AvailabilityDuration,
+        optedIn: Boolean,
+        centerLat: Double,
+        centerLng: Double,
+        showSuccessMessage: Boolean = true,
+        onSuccess: () -> Unit = {}
+    ) {
         viewModelScope.launch {
-            val current = _availability.value
+            _selectedDuration.value = duration
+            val cleanMood = mood.trim().ifBlank { "Coffee" }.take(40)
+            val cleanNote = note.trim().ifBlank { "Open to connecting nearby." }.take(160)
+            val cleanArea = areaLabel.trim().ifBlank { "Approx. neighborhood" }.take(100)
             val result = userRepository.updateAvailability(
                 displayName = displayName,
                 photoUrl = photoUrl,
                 optedIn = optedIn,
-                areaLabel = current?.areaLabel?.ifBlank { "Approx. neighborhood" } ?: "Approx. neighborhood",
+                areaLabel = cleanArea,
                 coarseLat = centerLat,
                 coarseLng = centerLng,
-                mood = current?.mood?.ifBlank { "Coffee" } ?: "Coffee",
-                note = current?.note?.ifBlank { "Open to connecting nearby." } ?: "Open to connecting nearby.",
+                mood = cleanMood,
+                note = cleanNote,
                 duration = duration
             )
             _nowMillis.value = System.currentTimeMillis()
-            if (result.isFailure) {
-                _photoError.value = result.exceptionOrNull()?.let {
-                    friendlyFirestoreErrorMessage(it, "Could not update availability.")
-                } ?: "Could not update availability."
-            }
+            result.fold(
+                onSuccess = {
+                    if (showSuccessMessage) {
+                        _photoStatusMessage.value = if (optedIn) {
+                            "Available Now updated for ${duration.label}."
+                        } else {
+                            "Availability saved and hidden."
+                        }
+                    }
+                    onSuccess()
+                },
+                onFailure = { err ->
+                    _photoError.value = friendlyFirestoreErrorMessage(
+                        err,
+                        "Could not update availability."
+                    )
+                }
+            )
         }
     }
 
@@ -481,4 +649,14 @@ private data class BaseProfileBundle(
     val selectedTab: ProfileTab,
     val hostedEvents: List<SocialEvent>,
     val photo: PhotoState
+)
+
+private data class ContentProfileBundle(
+    val myPosts: List<SocialPost>,
+    val isPostsLoaded: Boolean,
+    val postsError: String?,
+    val deletingPostId: String?,
+    val joinedEvents: List<SocialEvent>,
+    val isLoadingMemories: Boolean,
+    val memoriesLoaded: Boolean
 )

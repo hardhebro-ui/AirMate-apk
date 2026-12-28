@@ -10,12 +10,25 @@ import com.google.firebase.auth.auth
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+
+sealed class FcmSyncStatus {
+    data object Idle : FcmSyncStatus()
+    data object Syncing : FcmSyncStatus()
+    data class Registered(val docPrefix: String, val syncedAtMillis: Long) : FcmSyncStatus()
+    data class Unavailable(val reason: String) : FcmSyncStatus()
+}
 
 object FcmTokenManager {
     private const val TAG = "AirMateFcm"
     private const val SYNC_THROTTLE_MS = 10 * 60_000L
+
+    private val _syncStatus = MutableStateFlow<FcmSyncStatus>(FcmSyncStatus.Idle)
+    val syncStatus: StateFlow<FcmSyncStatus> = _syncStatus.asStateFlow()
 
     @Volatile
     private var lastSyncedUid: String? = null
@@ -42,6 +55,7 @@ object FcmTokenManager {
         lastSyncedUid = null
         lastSyncedTokenDocId = null
         lastSyncedAtMillis = 0L
+        _syncStatus.value = FcmSyncStatus.Idle
     }
 
     /**
@@ -56,6 +70,9 @@ object FcmTokenManager {
     ) {
         if (userId.isBlank()) return
         if (Firebase.auth.currentUser?.uid != userId) return
+        if (force || _syncStatus.value !is FcmSyncStatus.Registered) {
+            _syncStatus.value = FcmSyncStatus.Syncing
+        }
         try {
             val token = withContext(Dispatchers.IO) {
                 FirebaseMessaging.getInstance().token.await()
@@ -63,6 +80,7 @@ object FcmTokenManager {
             if (token.isBlank()) {
                 Log.w(TAG, "stage=token_empty FCM returned blank token")
                 resetThrottle()
+                _syncStatus.value = FcmSyncStatus.Unavailable("FCM returned an empty token.")
                 return
             }
             val docId = NotificationLogic.tokenDocumentId(token)
@@ -72,6 +90,7 @@ object FcmTokenManager {
                 lastSyncedTokenDocId == docId &&
                 now - lastSyncedAtMillis < SYNC_THROTTLE_MS
             ) {
+                _syncStatus.value = FcmSyncStatus.Registered(docId.take(12), lastSyncedAtMillis)
                 return
             }
 
@@ -88,15 +107,18 @@ object FcmTokenManager {
                 lastSyncedUid = userId
                 lastSyncedTokenDocId = savedDocId
                 lastSyncedAtMillis = now
+                _syncStatus.value = FcmSyncStatus.Registered(savedDocId.take(12), now)
                 Log.i(TAG, "stage=token_registered docPrefix=${savedDocId.take(12)}")
             }.onFailure { err ->
                 resetThrottle()
+                _syncStatus.value = FcmSyncStatus.Unavailable("Couldn't save device token.")
                 Log.w(TAG, "stage=token_register_failed err=${err.javaClass.simpleName}")
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             resetThrottle()
+            _syncStatus.value = FcmSyncStatus.Unavailable("Push token unavailable on this device.")
             Log.w(TAG, "stage=token_unavailable err=${e.javaClass.simpleName}")
         }
     }
@@ -123,10 +145,13 @@ object FcmTokenManager {
             ).onSuccess { savedDocId ->
                 lastSyncedUid = uid
                 lastSyncedTokenDocId = savedDocId
-                lastSyncedAtMillis = System.currentTimeMillis()
+                val syncedAt = System.currentTimeMillis()
+                lastSyncedAtMillis = syncedAt
+                _syncStatus.value = FcmSyncStatus.Registered(savedDocId.take(12), syncedAt)
                 Log.i(TAG, "stage=token_rotated_synced docPrefix=${savedDocId.take(12)}")
             }.onFailure { err ->
                 resetThrottle()
+                _syncStatus.value = FcmSyncStatus.Unavailable("Couldn't save rotated device token.")
                 Log.w(TAG, "stage=token_rotated_failed err=${err.javaClass.simpleName}")
             }
         } catch (e: CancellationException) {

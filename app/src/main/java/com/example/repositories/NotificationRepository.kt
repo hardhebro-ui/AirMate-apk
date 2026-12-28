@@ -56,7 +56,9 @@ interface NotificationDataSource {
 object NotificationDiagnostics {
     // Mirrors the subset of notification types currently allowed by the live validator.
     // Used strictly for diagnostic logging (never to silently discard notifications).
-    val LIVE_VALIDATOR_TYPES: Set<String> = setOf("EVENT", "MEETUP", "FRIEND", "SYSTEM")
+    val LIVE_VALIDATOR_TYPES: Set<String> = setOf(
+        "EVENT", "MEETUP", "FRIEND", "MESSAGE", "FEED", "SAFETY", "SYSTEM"
+    )
 
     fun hasUnsupportedLiveType(types: Collection<String>): Boolean =
         types.any { it.isNotBlank() && it !in LIVE_VALIDATOR_TYPES }

@@ -1,5 +1,6 @@
 package com.example.map
 
+import com.example.domain.EventLifecycle
 import com.example.location.LocationHelper
 import com.example.models.MapMarkerItem
 import com.example.models.SocialEvent
@@ -13,11 +14,15 @@ data class EventDiscoveryStats(
     val includedCount: Int = 0,
     val excludedNonPublic: Int = 0,
     val excludedBlocked: Int = 0,
+    val excludedEndedOrCancelled: Int = 0,
     val excludedInvalidCoords: Int = 0,
     val excludedOutsideRadius: Int = 0,
     val excludedByLayer: Int = 0,
     val excludedByCategory: Int = 0,
-    val excludedBySearch: Int = 0
+    val excludedBySearch: Int = 0,
+    val nearestOutsideDistanceKm: Double? = null,
+    val nearestOutsideAreaLabel: String? = null,
+    val nearestOutsideIsFallback: Boolean = false
 )
 
 data class EventDiscoveryResult(
@@ -36,15 +41,21 @@ object EventDiscoveryFilter {
         radiusKm: Int,
         selectedFilter: MapFilterChip,
         selectedCategory: MapCategorySubFilter,
-        searchQuery: String
+        searchQuery: String,
+        showPastAndCancelled: Boolean = false,
+        nowMillis: Long = System.currentTimeMillis()
     ): EventDiscoveryResult {
         var excludedNonPublic = 0
         var excludedBlocked = 0
+        var excludedEndedOrCancelled = 0
         var excludedInvalidCoords = 0
         var excludedOutsideRadius = 0
         var excludedByLayer = 0
         var excludedByCategory = 0
         var excludedBySearch = 0
+        var nearestOutsideDistanceKm: Double? = null
+        var nearestOutsideAreaLabel: String? = null
+        var nearestOutsideIsFallback = false
 
         val eligibleEvents = mutableListOf<SocialEvent>()
         val markers = mutableListOf<MapMarkerItem.EventMarker>()
@@ -53,7 +64,7 @@ object EventDiscoveryFilter {
 
         for (ev in rawEvents) {
             // Belt-and-suspenders guard: private events must never appear in public discovery.
-            if (!ev.sampleData && !ev.visibility.equals("PUBLIC", ignoreCase = true)) {
+            if (!ev.sampleData && !ev.visibility.trim().equals("PUBLIC", ignoreCase = true)) {
                 excludedNonPublic++
                 continue
             }
@@ -62,7 +73,16 @@ object EventDiscoveryFilter {
                 continue
             }
 
+            // Keep terminal events in eligibleEvents so Profile -> Memories can surface completed/ended meetups.
             eligibleEvents.add(ev)
+
+            if (!showPastAndCancelled && !ev.sampleData) {
+                val lifecycle = EventLifecycle.evaluate(ev, nowMillis)
+                if (lifecycle.isTerminal) {
+                    excludedEndedOrCancelled++
+                    continue
+                }
+            }
 
             val distance = if (ev.sampleData) {
                 if (ev.distanceKm.isFinite() && ev.distanceKm >= 0.0) ev.distanceKm else Double.NaN
@@ -80,6 +100,12 @@ object EventDiscoveryFilter {
             }
             if (distance > radiusKm.toDouble()) {
                 excludedOutsideRadius++
+                if (nearestOutsideDistanceKm == null || distance < nearestOutsideDistanceKm) {
+                    nearestOutsideDistanceKm = distance
+                    nearestOutsideAreaLabel = ev.areaLabel.ifBlank { null }
+                    nearestOutsideIsFallback = !ev.sampleData &&
+                        LocationHelper.isLikelyDefaultFallback(ev.coarseLat, ev.coarseLng)
+                }
                 continue
             }
             if (selectedFilter != MapFilterChip.ALL && selectedFilter != MapFilterChip.EVENTS) {
@@ -116,11 +142,15 @@ object EventDiscoveryFilter {
                 includedCount = sortedMarkers.size,
                 excludedNonPublic = excludedNonPublic,
                 excludedBlocked = excludedBlocked,
+                excludedEndedOrCancelled = excludedEndedOrCancelled,
                 excludedInvalidCoords = excludedInvalidCoords,
                 excludedOutsideRadius = excludedOutsideRadius,
                 excludedByLayer = excludedByLayer,
                 excludedByCategory = excludedByCategory,
-                excludedBySearch = excludedBySearch
+                excludedBySearch = excludedBySearch,
+                nearestOutsideDistanceKm = nearestOutsideDistanceKm,
+                nearestOutsideAreaLabel = nearestOutsideAreaLabel,
+                nearestOutsideIsFallback = nearestOutsideIsFallback
             )
         )
     }

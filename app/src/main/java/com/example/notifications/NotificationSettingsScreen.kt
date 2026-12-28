@@ -32,22 +32,28 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,20 +69,37 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.common.ErrorBanner
+import kotlinx.coroutines.launch
 
 @Composable
 fun NotificationSettingsScreen(
     viewModel: NotificationCenterViewModel,
     onRequestPermission: () -> Unit,
     onBack: () -> Unit,
+    onSyncPushToken: (suspend () -> Unit)? = null,
+    onCheckPushHealth: (suspend () -> WorkerHealthStatus)? = null,
+    onSendTestPush: (suspend () -> SelfTestPushResult)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val fcmSyncStatus by FcmTokenManager.syncStatus.collectAsStateWithLifecycle()
     val prefs = state.preferences
 
     var systemEnabled by remember { mutableStateOf(checkSystemNotificationsEnabled(context)) }
+    var workerHealth by remember { mutableStateOf(WorkerHealthStatus.CHECKING) }
+    var isSyncingToken by remember { mutableStateOf(false) }
+    var isSendingTest by remember { mutableStateOf(false) }
+    var testFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    LaunchedEffect(onCheckPushHealth) {
+        if (onCheckPushHealth != null) {
+            workerHealth = WorkerHealthStatus.CHECKING
+            workerHealth = onCheckPushHealth()
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -283,6 +306,180 @@ fun NotificationSettingsScreen(
                 }
             }
 
+            if (onSyncPushToken != null || onCheckPushHealth != null || onSendTestPush != null) {
+                item {
+                    Text(
+                        text = "LIVE PUSH STATUS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("live_push_status_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            StatusSummaryRow(
+                                label = "Android permission",
+                                value = if (systemEnabled) "Allowed" else "Turned off",
+                                isPositive = systemEnabled
+                            )
+                            val (tokenText, tokenPositive) = when (val status = fcmSyncStatus) {
+                                FcmSyncStatus.Idle -> "Not synced yet" to false
+                                FcmSyncStatus.Syncing -> "Syncing…" to false
+                                is FcmSyncStatus.Registered -> "Registered" to true
+                                is FcmSyncStatus.Unavailable -> status.reason to false
+                            }
+                            StatusSummaryRow(
+                                label = "Device push token",
+                                value = if (isSyncingToken) "Syncing…" else tokenText,
+                                isPositive = !isSyncingToken && tokenPositive
+                            )
+                            val (backendText, backendPositive) = when (workerHealth) {
+                                WorkerHealthStatus.CHECKING -> "Checking…" to false
+                                WorkerHealthStatus.ONLINE -> "Online" to true
+                                WorkerHealthStatus.OFFLINE -> "Offline" to false
+                                WorkerHealthStatus.UNCONFIGURED -> "Not configured" to false
+                            }
+                            StatusSummaryRow(
+                                label = "Push backend",
+                                value = backendText,
+                                isPositive = backendPositive
+                            )
+
+                            testFeedback?.let { (isSuccess, message) ->
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = if (isSuccess) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                    } else {
+                                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("live_push_feedback")
+                                ) {
+                                    Text(
+                                        text = message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isSuccess) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        },
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (onSyncPushToken != null || onCheckPushHealth != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            testFeedback = null
+                                            scope.launch {
+                                                isSyncingToken = true
+                                                try {
+                                                    onSyncPushToken?.invoke()
+                                                    if (onCheckPushHealth != null) {
+                                                        workerHealth = WorkerHealthStatus.CHECKING
+                                                        workerHealth = onCheckPushHealth()
+                                                    }
+                                                } finally {
+                                                    isSyncingToken = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !isSyncingToken && !isSendingTest,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("sync_push_token_button")
+                                    ) {
+                                        if (isSyncingToken) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Sync token")
+                                    }
+                                }
+                                if (onSendTestPush != null) {
+                                    Button(
+                                        onClick = {
+                                            testFeedback = null
+                                            scope.launch {
+                                                isSendingTest = true
+                                                try {
+                                                    val result = onSendTestPush()
+                                                    testFeedback = when (result) {
+                                                        SelfTestPushResult.Sent ->
+                                                            true to "Test push sent to your registered devices."
+                                                        SelfTestPushResult.AlreadySentRecently ->
+                                                            true to "A test push was already sent within the last minute. Please wait a moment."
+                                                        SelfTestPushResult.NoTokens ->
+                                                            false to "No device token is registered yet. Tap Sync token first."
+                                                        SelfTestPushResult.BackendNeedsRedeploy ->
+                                                            false to "Push backend is online, but needs a redeploy to enable test pushes."
+                                                        SelfTestPushResult.Unconfigured ->
+                                                            false to "Push backend URL is not configured in this build."
+                                                        SelfTestPushResult.AuthRequired ->
+                                                            false to "Please sign in again to send a test push."
+                                                        is SelfTestPushResult.Failed ->
+                                                            false to result.message
+                                                    }
+                                                } finally {
+                                                    isSendingTest = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !isSendingTest && !isSyncingToken,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("send_test_push_button")
+                                    ) {
+                                        if (isSendingTest) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimary
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Send,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Test push")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
                 Surface(
                     shape = MaterialTheme.shapes.large,
@@ -318,6 +515,36 @@ fun NotificationSettingsScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StatusSummaryRow(
+    label: String,
+    value: String,
+    isPositive: Boolean
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = if (isPositive) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            }
+        )
     }
 }
 

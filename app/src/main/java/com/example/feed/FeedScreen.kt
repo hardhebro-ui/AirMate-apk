@@ -76,9 +76,9 @@ import com.example.common.SaathAvatar
 import com.example.common.SampleDataBadge
 import com.example.models.MediaType
 import com.example.models.SocialPost
-import com.example.ui.theme.SaathCoral
+import com.example.ui.theme.SaathGradients
 import com.example.ui.theme.SaathNavy
-import com.example.ui.theme.SaathTeal
+import com.example.ui.theme.SunsetMagenta
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -153,19 +153,100 @@ fun FeedScreen(
 
         when (state.selectedTab) {
             FeedTab.FRIENDS -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 20.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    EmptyStateCard(
-                        icon = Icons.Rounded.PeopleOutline,
-                        title = "No verified friends yet",
-                        description = "Verified friendships unlock when you and another member mutually confirm a completed meetup. Explore nearby events or check Explore Public.",
-                        actionLabel = "Explore Map",
-                        onActionClick = onExploreMapClick
-                    )
+                when {
+                    state.isLoadingFriends && state.friendsPosts.isEmpty() -> {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator()
+                        }
+                    }
+                    state.friendsError != null && state.friendsPosts.isEmpty() -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 20.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            ErrorBanner(
+                                message = state.friendsError ?: "Could not load friends' posts.",
+                                onDismiss = { viewModel.refreshFriendsFeed() }
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            OutlinedButton(
+                                onClick = { viewModel.refreshFriendsFeed() },
+                                modifier = Modifier.testTag("feed_friends_retry_button")
+                            ) {
+                                Text("Retry")
+                            }
+                        }
+                    }
+                    state.verifiedFriendIds.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 20.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            EmptyStateCard(
+                                icon = Icons.Rounded.PeopleOutline,
+                                title = "No verified friends yet",
+                                description = "Verified friendships unlock when you and another member mutually confirm a completed meetup. Explore nearby events or check Explore Public.",
+                                actionLabel = "Explore Map",
+                                onActionClick = onExploreMapClick
+                            )
+                        }
+                    }
+                    state.friendsPosts.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 20.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            EmptyStateCard(
+                                icon = Icons.Rounded.PeopleOutline,
+                                title = "No posts from verified friends yet",
+                                description = "Your verified friends haven't shared any public updates yet. Check back soon or browse Explore.",
+                                actionLabel = "Browse Explore",
+                                onActionClick = { viewModel.selectTab(FeedTab.EXPLORE) }
+                            )
+                        }
+                    }
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("feed_friends_list"),
+                            contentPadding = PaddingValues(top = 12.dp, bottom = 104.dp, start = 14.dp, end = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            items(state.friendsPosts, key = { "friend_${it.id}" }) { post ->
+                                val isLiked = post.id in state.likedPostIds
+                                val isSaved = post.id in state.savedPostIds
+                                PostCard(
+                                    post = post,
+                                    liked = isLiked,
+                                    saved = isSaved,
+                                    likeBusy = post.id in state.busyLikeIds,
+                                    bookmarkBusy = post.id in state.busyBookmarkIds,
+                                    onLikeClick = { viewModel.toggleLike(post.id) },
+                                    onCommentClick = { activeCommentPost = post },
+                                    onShareClick = {
+                                        val sendIntent = Intent().apply {
+                                            action = Intent.ACTION_SEND
+                                            putExtra(Intent.EXTRA_TEXT, "${post.authorName} on AirMate: ${post.caption}")
+                                            type = "text/plain"
+                                        }
+                                        context.startActivity(Intent.createChooser(sendIntent, "Share AirMate post"))
+                                    },
+                                    onSaveClick = { viewModel.toggleSave(post.id) }
+                                )
+                            }
+                        }
+                    }
                 }
             }
             FeedTab.EXPLORE -> {
@@ -388,7 +469,7 @@ private fun PostCard(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "@${post.authorUsername} • ${post.sampleTimeLabel}",
+                            text = "@${post.authorUsername} • ${FeedLogic.formatRelativePostTime(post)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -417,9 +498,7 @@ private fun PostCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(4f / 3f)
-                        .background(
-                            Brush.linearGradient(listOf(SaathNavy, SaathTeal.copy(alpha = 0.7f)))
-                        ),
+                        .background(SaathGradients.softHeader),
                     contentAlignment = Alignment.Center
                 ) {
                     if (post.sampleImageRes != null) {
@@ -509,7 +588,7 @@ private fun PostCard(
                     Icon(
                         imageVector = if (liked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
                         contentDescription = if (liked) "Unlike post" else "Like post",
-                        tint = if (liked) SaathCoral else MaterialTheme.colorScheme.onSurface
+                        tint = if (liked) SunsetMagenta else MaterialTheme.colorScheme.onSurface
                     )
                 }
                 IconButton(onClick = onCommentClick, modifier = Modifier.testTag("comment_button_${post.id}")) {

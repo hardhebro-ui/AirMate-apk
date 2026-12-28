@@ -7,6 +7,8 @@ import com.example.common.friendlyFirestoreErrorMessage
 import com.example.models.PostBookmark
 import com.example.models.SocialPost
 import com.example.repositories.DiscoveryRepository
+import com.example.repositories.InboxRepository
+import com.example.repositories.UserRepository
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -32,6 +34,10 @@ data class SavedPostEntry(
 data class FeedUiState(
     val selectedTab: FeedTab = FeedTab.EXPLORE,
     val explorePosts: List<SocialPost> = emptyList(),
+    val friendsPosts: List<SocialPost> = emptyList(),
+    val verifiedFriendIds: List<String> = emptyList(),
+    val isLoadingFriends: Boolean = false,
+    val friendsError: String? = null,
     val savedEntries: List<SavedPostEntry> = emptyList(),
     val isLoading: Boolean = true,
     val isLoadingMore: Boolean = false,
@@ -47,12 +53,19 @@ data class FeedUiState(
 
 class FeedViewModel(
     private val discoveryRepository: DiscoveryRepository,
-    private val currentUserId: String
+    private val currentUserId: String,
+    private val inboxRepository: InboxRepository? = null,
+    private val userRepository: UserRepository? = null
 ) : ViewModel() {
 
     private val _selectedTab = MutableStateFlow(FeedTab.EXPLORE)
     private val _latestPagePosts = MutableStateFlow<List<SocialPost>>(emptyList())
     private val _olderPosts = MutableStateFlow<List<SocialPost>>(emptyList())
+    private val _friendsPosts = MutableStateFlow<List<SocialPost>>(emptyList())
+    private val _verifiedFriendIds = MutableStateFlow<List<String>>(emptyList())
+    private val _isLoadingFriends = MutableStateFlow(false)
+    private val _friendsError = MutableStateFlow<String?>(null)
+    private val _blockedUserIds = MutableStateFlow<Set<String>>(emptySet())
     private val _livePostsLoaded = MutableStateFlow(false)
     private val _livePostsFailed = MutableStateFlow(false)
     private val _isLoadingMore = MutableStateFlow(false)
@@ -68,6 +81,7 @@ class FeedViewModel(
 
     private var lastPageCursor: DocumentSnapshot? = null
     private val likeCheckedIds = mutableSetOf<String>()
+    private var lastLoadedFriendIds: List<String>? = null
 
     private data class FeedStreamBundle(
         val posts: List<SocialPost>,
@@ -75,6 +89,13 @@ class FeedViewModel(
         val failed: Boolean,
         val loadingMore: Boolean,
         val hasMore: Boolean
+    )
+
+    private data class FriendsStreamBundle(
+        val posts: List<SocialPost>,
+        val friendIds: List<String>,
+        val isLoading: Boolean,
+        val error: String?
     )
 
     private data class FeedActionBundle(
@@ -92,15 +113,27 @@ class FeedViewModel(
         _livePostsFailed,
         combine(_isLoadingMore, _hasMorePosts) { lm, hm -> lm to hm }
     ) { latest, older, loaded, failed, pageFlags ->
-        val merged = linkedMapOf<String, SocialPost>()
-        latest.forEach { if (it.id.isNotBlank()) merged[it.id] = it }
-        older.forEach { if (it.id.isNotBlank() && it.id !in merged) merged[it.id] = it }
         FeedStreamBundle(
-            posts = merged.values.toList(),
+            posts = FeedLogic.mergeAndSortPosts(latest + older),
             loaded = loaded,
             failed = failed,
             loadingMore = pageFlags.first,
             hasMore = pageFlags.second
+        )
+    }
+
+    private val _friendsState = combine(
+        _friendsPosts,
+        _verifiedFriendIds,
+        _isLoadingFriends,
+        _friendsError,
+        _blockedUserIds
+    ) { posts, friendIds, loading, err, blocked ->
+        FriendsStreamBundle(
+            posts = FeedLogic.mergeAndSortPosts(posts, blocked),
+            friendIds = friendIds,
+            isLoading = loading,
+            error = err
         )
     }
 
@@ -128,13 +161,18 @@ class FeedViewModel(
     val uiState: StateFlow<FeedUiState> = combine(
         _selectedTab,
         _streamState,
+        _friendsState,
         _actionsState,
-        _statusMessage,
-        _error
-    ) { tab, stream, actions, status, err ->
+        combine(_statusMessage, _error, _blockedUserIds) { s, e, b -> Triple(s, e, b) }
+    ) { tab, stream, friends, actions, meta ->
+        val visibleExplore = stream.posts.filter { it.authorId !in meta.third }
         FeedUiState(
             selectedTab = tab,
-            explorePosts = stream.posts,
+            explorePosts = visibleExplore,
+            friendsPosts = friends.posts,
+            verifiedFriendIds = friends.friendIds,
+            isLoadingFriends = friends.isLoading,
+            friendsError = friends.error,
             savedEntries = actions.savedEntries,
             isLoading = !stream.loaded && !stream.failed,
             isLoadingMore = stream.loadingMore,
@@ -144,8 +182,8 @@ class FeedViewModel(
             savedPostIds = actions.savedIds,
             busyLikeIds = actions.busyLikes,
             busyBookmarkIds = actions.busyBookmarks,
-            statusMessage = status,
-            errorMessage = err
+            statusMessage = meta.first,
+            errorMessage = meta.second
         )
     }.stateIn(
         scope = viewModelScope,
@@ -157,6 +195,8 @@ class FeedViewModel(
         observeFeed()
         if (currentUserId.isNotBlank()) {
             observeUserBookmarks()
+            observeVerifiedFriends()
+            observeBlockedUsers()
         }
     }
 
@@ -220,6 +260,92 @@ class FeedViewModel(
                         }
                     }
                 }
+        }
+    }
+
+    private fun observeVerifiedFriends() {
+        val repo = inboxRepository ?: return
+        viewModelScope.launch {
+            repo.observeFriendships(currentUserId)
+                .catch { error ->
+                    val fs = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fs == null && error is CancellationException) throw error
+                    Log.w("FeedVM", "Failed observing friendships", fs ?: error)
+                    _friendsError.value = "Could not load your verified friends list."
+                    _isLoadingFriends.value = false
+                }
+                .collect { friendships ->
+                    val friendIds = FeedLogic.extractVerifiedFriendUids(friendships, currentUserId)
+                    _verifiedFriendIds.value = friendIds
+                    if (friendIds.isEmpty()) {
+                        lastLoadedFriendIds = emptyList()
+                        _friendsPosts.value = emptyList()
+                        _friendsError.value = null
+                        _isLoadingFriends.value = false
+                    } else if (friendIds != lastLoadedFriendIds) {
+                        lastLoadedFriendIds = friendIds
+                        loadFriendsPosts(friendIds)
+                    }
+                }
+        }
+    }
+
+    private fun observeBlockedUsers() {
+        val repo = userRepository ?: return
+        viewModelScope.launch {
+            repo.observeBlockedUsers(currentUserId)
+                .catch { error ->
+                    val fs = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (fs == null && error is CancellationException) throw error
+                    Log.w("FeedVM", "Failed observing blocked users", fs ?: error)
+                }
+                .collect { blocked ->
+                    _blockedUserIds.value = blocked
+                        .map { it.blockedUserId.ifBlank { it.id } }
+                        .filter { it.isNotBlank() }
+                        .toSet()
+                }
+        }
+    }
+
+    fun refreshFriendsFeed() {
+        val ids = _verifiedFriendIds.value
+        if (ids.isEmpty()) {
+            _friendsPosts.value = emptyList()
+            _friendsError.value = null
+            _isLoadingFriends.value = false
+            return
+        }
+        loadFriendsPosts(ids)
+    }
+
+    private fun loadFriendsPosts(friendIds: List<String>) {
+        if (friendIds.isEmpty()) {
+            _friendsPosts.value = emptyList()
+            _isLoadingFriends.value = false
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingFriends.value = true
+            _friendsError.value = null
+            discoveryRepository.fetchPublicPostsByAuthors(friendIds).fold(
+                onSuccess = { posts ->
+                    _friendsPosts.value = posts
+                    _isLoadingFriends.value = false
+                    hydrateLikesFor(posts.map { it.id })
+                },
+                onFailure = { err ->
+                    _isLoadingFriends.value = false
+                    _friendsError.value = friendlyFirestoreErrorMessage(
+                        err,
+                        "Could not load posts from your verified friends."
+                    )
+                }
+            )
         }
     }
 
@@ -303,6 +429,9 @@ class FeedViewModel(
             if (it.id == postId) it.copy(likesCount = (it.likesCount + delta).coerceAtLeast(0L)) else it
         }
         _olderPosts.value = _olderPosts.value.map {
+            if (it.id == postId) it.copy(likesCount = (it.likesCount + delta).coerceAtLeast(0L)) else it
+        }
+        _friendsPosts.value = _friendsPosts.value.map {
             if (it.id == postId) it.copy(likesCount = (it.likesCount + delta).coerceAtLeast(0L)) else it
         }
         val cached = _savedPostCache.value[postId]

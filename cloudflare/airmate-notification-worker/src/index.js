@@ -4,14 +4,31 @@
  * Routes:
  *   GET  /health                     -> Lightweight health check (no secrets or Firestore reads)
  *   POST /v1/notifications/dispatch  -> Authenticated event dispatch with full Firestore verification
+ *   POST /v1/notifications/test      -> Authenticated self-only live push check (rate-limited)
  */
 
 import { AuthError, verifyFirebaseIdToken } from "./firebaseAuth.js";
 import { getGoogleAccessToken } from "./googleOAuth.js";
 import { FirestoreRestClient } from "./firestoreRest.js";
 import { handleDispatchEvent, ValidationError } from "./eventHandlers.js";
+import {
+  deliverVerifiedNotification,
+  deterministicDedupeKey,
+} from "./notificationCore.js";
 
 const MAX_REQUEST_BODY_BYTES = 4096;
+const FORBIDDEN_TEST_KEYS = new Set([
+  "recipientUid",
+  "recipientId",
+  "token",
+  "fcmToken",
+  "tokens",
+  "title",
+  "body",
+  "message",
+  "collection",
+  "path",
+]);
 
 function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
@@ -49,7 +66,9 @@ export function createWorkerHandler(deps = {}) {
         });
       }
 
-      if (url.pathname !== "/v1/notifications/dispatch") {
+      const isDispatchRoute = url.pathname === "/v1/notifications/dispatch";
+      const isTestRoute = url.pathname === "/v1/notifications/test";
+      if (!isDispatchRoute && !isTestRoute) {
         return jsonResponse({ ok: false, error: "Not found" }, 404);
       }
 
@@ -77,6 +96,17 @@ export function createWorkerHandler(deps = {}) {
         parsedBody = JSON.parse(rawBody);
       } catch {
         return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+      }
+
+      if (isTestRoute) {
+        if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+          return jsonResponse({ ok: false, error: "Request body must be a JSON object" }, 400);
+        }
+        for (const key of Object.keys(parsedBody)) {
+          if (FORBIDDEN_TEST_KEYS.has(key)) {
+            return jsonResponse({ ok: false, error: `Disallowed request field: ${key}` }, 400);
+          }
+        }
       }
 
       let authClaims;
@@ -130,6 +160,75 @@ export function createWorkerHandler(deps = {}) {
         accessToken,
         fetchFn,
       });
+
+      if (isTestRoute) {
+        try {
+          const nowMs = nowProvider().getTime();
+          const minuteBucket = Math.floor(nowMs / 60_000);
+          const dedupeKey = await deterministicDedupeKey([
+            "PUSH_TEST",
+            authClaims.uid,
+            String(minuteBucket),
+          ]);
+          const outcome = await deliverVerifiedNotification({
+            firestore,
+            projectId,
+            accessToken,
+            event: {
+              recipientId: authClaims.uid,
+              actorId: null,
+              actorName: "AirMate",
+              type: "SYSTEM",
+              category: "PUSH_TEST",
+              title: "AirMate test notification",
+              body: "Live push notifications are active on this device.",
+              targetType: "SETTINGS",
+              targetId: "notification_settings",
+              dedupeKey,
+              allowSelf: true,
+              skipBlockCheck: true,
+            },
+            fetchFn,
+            nowProvider,
+            skipBlockCheck: true,
+          });
+          const statusCode = outcome.retryable ? 503 : 200;
+          return jsonResponse(
+            {
+              ok: !outcome.retryable,
+              retryable: Boolean(outcome.retryable),
+              count: 1,
+              outcomes: [
+                {
+                  status: outcome.status,
+                  dedupeKey: outcome.dedupeKey,
+                  ...(typeof outcome.tokenCount === "number" ? { tokenCount: outcome.tokenCount } : {}),
+                  ...(outcome.notificationWritten === true ? { notificationWritten: true } : {}),
+                  ...(outcome.prunedTokenCount ? { prunedTokenCount: outcome.prunedTokenCount } : {}),
+                  ...(Array.isArray(outcome.errorCodes) && outcome.errorCodes.length > 0
+                    ? { errorCodes: outcome.errorCodes }
+                    : {}),
+                },
+              ],
+            },
+            statusCode
+          );
+        } catch (err) {
+          const status = err && Number.isInteger(err.status) ? err.status : 500;
+          const errorCode =
+            (err && typeof err.errorCode === "string" && err.errorCode) || "INTERNAL_ERROR";
+          console.error(JSON.stringify({ event: "push_test_error", status, errorCode }));
+          return jsonResponse(
+            {
+              ok: false,
+              error: "Temporary notification delivery failure",
+              errorCode,
+              retryable: status === 429 || status >= 500,
+            },
+            status
+          );
+        }
+      }
 
       try {
         const result = await handleDispatchEvent({

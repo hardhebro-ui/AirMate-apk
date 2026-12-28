@@ -181,4 +181,116 @@ class EventDiscoveryFilterTest {
         assertEquals(listOf("coffee"), searchResult.markers.map { it.event.id })
         assertEquals(1, searchResult.stats.excludedBySearch)
     }
+
+    @Test
+    fun nearestOutsideEvent_reportsDistanceAreaAndFallbackFlag() {
+        val sfFallbackEvent = event(
+            id = "sf_fallback",
+            lat = 37.7749,
+            lng = -122.4194,
+            areaLabel = "Downtown Area"
+        )
+        val nearbyCityFar = event(
+            id = "gurgaon_far",
+            lat = 28.4595,
+            lng = 77.0266,
+            areaLabel = "Cyber Hub"
+        )
+
+        val result = EventDiscoveryFilter.filterEvents(
+            rawEvents = listOf(sfFallbackEvent, nearbyCityFar),
+            blockedUserIds = emptySet(),
+            centerLat = centerLat,
+            centerLng = centerLng,
+            radiusKm = 10,
+            selectedFilter = MapFilterChip.ALL,
+            selectedCategory = MapCategorySubFilter.ALL,
+            searchQuery = ""
+        )
+
+        assertTrue(result.markers.isEmpty())
+        assertEquals(2, result.stats.excludedOutsideRadius)
+        assertEquals("Cyber Hub", result.stats.nearestOutsideAreaLabel)
+        assertFalse(result.stats.nearestOutsideIsFallback)
+        assertTrue((result.stats.nearestOutsideDistanceKm ?: 0.0) > 10.0)
+
+        val fallbackOnly = EventDiscoveryFilter.filterEvents(
+            rawEvents = listOf(sfFallbackEvent),
+            blockedUserIds = emptySet(),
+            centerLat = centerLat,
+            centerLng = centerLng,
+            radiusKm = 25,
+            selectedFilter = MapFilterChip.ALL,
+            selectedCategory = MapCategorySubFilter.ALL,
+            searchQuery = ""
+        )
+        assertTrue(fallbackOnly.stats.nearestOutsideIsFallback)
+        assertEquals("Downtown Area", fallbackOnly.stats.nearestOutsideAreaLabel)
+    }
+
+    @Test
+    fun paddedLowercasePublicVisibility_isIncludedInDiscovery() {
+        val ev = event(id = "ev_pub", visibility = " public ")
+        val result = EventDiscoveryFilter.filterEvents(
+            rawEvents = listOf(ev),
+            blockedUserIds = emptySet(),
+            centerLat = centerLat,
+            centerLng = centerLng,
+            radiusKm = 10,
+            selectedFilter = MapFilterChip.ALL,
+            selectedCategory = MapCategorySubFilter.ALL,
+            searchQuery = ""
+        )
+        assertEquals(listOf("ev_pub"), result.markers.map { it.event.id })
+        assertEquals(0, result.stats.excludedNonPublic)
+    }
+
+    @Test
+    fun terminalEvents_hiddenByDefault_keptEligibleForMemories_andShownWhenEnabled() {
+        val now = 1_750_000_000_000L
+        val upcoming = event(id = "upcoming").copy(
+            status = "ACTIVE",
+            startTimeMillis = now + 3_600_000L
+        )
+        val completed = event(id = "completed").copy(status = "COMPLETED")
+        val cancelled = event(id = "cancelled").copy(status = "CANCELLED")
+        val closed = event(id = "closed").copy(status = "CLOSED")
+        val timeEnded = event(id = "time_ended").copy(
+            status = "ACTIVE",
+            startTimeMillis = now - 5 * 3_600_000L,
+            endTimeMillis = now - 60_000L
+        )
+        val all = listOf(upcoming, completed, cancelled, closed, timeEnded)
+
+        val hidden = EventDiscoveryFilter.filterEvents(
+            rawEvents = all,
+            blockedUserIds = emptySet(),
+            centerLat = centerLat,
+            centerLng = centerLng,
+            radiusKm = 10,
+            selectedFilter = MapFilterChip.ALL,
+            selectedCategory = MapCategorySubFilter.ALL,
+            searchQuery = "",
+            showPastAndCancelled = false,
+            nowMillis = now
+        )
+        assertEquals(listOf("upcoming"), hidden.markers.map { it.event.id })
+        assertEquals(4, hidden.stats.excludedEndedOrCancelled)
+        assertEquals(5, hidden.eligibleEvents.size)
+
+        val shown = EventDiscoveryFilter.filterEvents(
+            rawEvents = all,
+            blockedUserIds = emptySet(),
+            centerLat = centerLat,
+            centerLng = centerLng,
+            radiusKm = 10,
+            selectedFilter = MapFilterChip.ALL,
+            selectedCategory = MapCategorySubFilter.ALL,
+            searchQuery = "",
+            showPastAndCancelled = true,
+            nowMillis = now
+        )
+        assertEquals(5, shown.markers.size)
+        assertEquals(0, shown.stats.excludedEndedOrCancelled)
+    }
 }

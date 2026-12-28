@@ -59,6 +59,7 @@ import com.example.onboarding.OnboardingValidator
 import com.example.onboarding.ProfileSetupScreen
 import com.example.onboarding.ProfileSetupViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.notifications.FcmTokenManager
 import com.example.notifications.NotificationChannels
 import com.example.notifications.NotificationLogic
 import com.example.notifications.NotificationTapPayload
@@ -269,7 +270,12 @@ private fun AuthenticatedOnboardingGate(
         is OnboardingGateState.Error -> OnboardingErrorScreen(
             message = state.message,
             onRetry = { retryToken += 1 },
-            onSignOut = { signOutFromSaath(credentialManager, scope) }
+            onSignOut = {
+                scope.launch {
+                    FcmTokenManager.removeCurrentTokenBeforeSignOut(context)
+                    signOutFromSaath(credentialManager, scope)
+                }
+            }
         )
 
         is OnboardingGateState.NeedsProfileSetup -> {
@@ -292,7 +298,10 @@ private fun AuthenticatedOnboardingGate(
                     gateState = OnboardingGateState.Completed(savedAccount)
                 },
                 onExitToWelcome = {
-                    signOutFromSaath(credentialManager, scope)
+                    scope.launch {
+                        FcmTokenManager.removeCurrentTokenBeforeSignOut(context)
+                        signOutFromSaath(credentialManager, scope)
+                    }
                 }
             )
         }

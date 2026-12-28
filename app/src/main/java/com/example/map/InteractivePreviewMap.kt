@@ -56,13 +56,16 @@ import androidx.compose.ui.zIndex
 import com.example.activities.categoryColor
 import com.example.activities.categoryIcon
 import com.example.common.SaathAvatar
+import com.example.domain.EventLifecycle
+import com.example.domain.EventLifecycleInfo
 import com.example.models.DistanceFilter
 import com.example.models.MapMarkerItem
 import com.example.ui.theme.LocalSaathColors
-import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SaathNavy
-import com.example.ui.theme.SaathTeal
-import com.example.ui.theme.SaathTealDark
+import com.example.ui.theme.SunsetGold
+import com.example.ui.theme.SunsetIndigo
+import com.example.ui.theme.SunsetMagenta
+import com.example.ui.theme.SunsetRed
 import kotlin.math.roundToInt
 
 @Composable
@@ -74,6 +77,7 @@ fun InteractivePreviewMap(
     recenterTrigger: Int,
     onMarkerClick: (MapMarkerItem) -> Unit,
     onSetupBannerClick: () -> Unit,
+    nowMillis: Long = System.currentTimeMillis(),
     modifier: Modifier = Modifier
 ) {
     val extended = LocalSaathColors.current
@@ -228,12 +232,12 @@ fun InteractivePreviewMap(
             val userPos = pt(0f, 0f)
             val ringRadius = (widthPx.coerceAtMost(heightPx) * radiusFactor * s).coerceAtLeast(60f)
             drawCircle(
-                color = SaathTeal.copy(alpha = 0.08f),
+                color = SunsetIndigo.copy(alpha = 0.08f),
                 radius = ringRadius,
                 center = userPos
             )
             drawCircle(
-                color = SaathTeal.copy(alpha = 0.52f),
+                color = SunsetIndigo.copy(alpha = 0.52f),
                 radius = ringRadius,
                 center = userPos,
                 style = Stroke(
@@ -243,9 +247,9 @@ fun InteractivePreviewMap(
             )
 
             // Current-user privacy-safe pulsing anchor
-            drawCircle(color = SaathTeal.copy(alpha = 0.22f), radius = 28f, center = userPos)
+            drawCircle(color = SunsetMagenta.copy(alpha = 0.22f), radius = 28f, center = userPos)
             drawCircle(color = Color.White, radius = 14f, center = userPos)
-            drawCircle(color = SaathTealDark, radius = 9f, center = userPos)
+            drawCircle(color = SunsetMagenta, radius = 9f, center = userPos)
         }
 
         // Convert lat/lng delta into screen coordinates scaled accurately to the active radius ring
@@ -303,6 +307,7 @@ fun InteractivePreviewMap(
                     when (val item = cluster.items.first()) {
                         is MapMarkerItem.EventMarker -> EventMapPin(
                             category = item.event.category,
+                            lifecycle = if (item.event.sampleData) null else EventLifecycle.evaluate(item.event, nowMillis),
                             onClick = { onMarkerClick(item) }
                         )
                         is MapMarkerItem.ActivityMarker -> ActivityMapPin(
@@ -362,7 +367,7 @@ private fun ClusterBadge(
             .clickable(onClick = onClick),
         shape = CircleShape,
         color = SaathNavy,
-        border = androidx.compose.foundation.BorderStroke(2.5.dp, SaathTeal),
+        border = androidx.compose.foundation.BorderStroke(2.5.dp, SunsetMagenta),
         shadowElevation = 6.dp
     ) {
         Column(
@@ -379,7 +384,7 @@ private fun ClusterBadge(
             Text(
                 text = "NEAR",
                 style = MaterialTheme.typography.labelSmall,
-                color = SaathTeal
+                color = SunsetGold
             )
         }
     }
@@ -388,9 +393,17 @@ private fun ClusterBadge(
 @Composable
 private fun EventMapPin(
     category: String,
+    lifecycle: EventLifecycleInfo? = null,
     onClick: () -> Unit
 ) {
     val accent = categoryColor(category)
+    val isTerminal = lifecycle?.isTerminal == true
+    val pinColor = if (isTerminal) accent.copy(alpha = 0.52f) else accent
+    val a11yLabel = if (lifecycle != null) {
+        "$category event marker, ${lifecycle.label}"
+    } else {
+        "$category event marker"
+    }
     Box(
         modifier = Modifier
             .size(48.dp)
@@ -400,19 +413,43 @@ private fun EventMapPin(
         Surface(
             modifier = Modifier
                 .size(40.dp)
-                .shadow(5.dp, RoundedCornerShape(14.dp)),
+                .shadow(if (isTerminal) 2.dp else 5.dp, RoundedCornerShape(14.dp)),
             shape = RoundedCornerShape(14.dp),
-            color = accent,
-            border = androidx.compose.foundation.BorderStroke(2.dp, Color.White)
+            color = pinColor,
+            border = androidx.compose.foundation.BorderStroke(
+                2.dp,
+                if (isTerminal) Color.White.copy(alpha = 0.72f) else Color.White
+            )
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = categoryIcon(category),
-                    contentDescription = "$category event marker",
+                    contentDescription = a11yLabel,
                     tint = Color.White,
                     modifier = Modifier.size(21.dp)
                 )
             }
+        }
+        if (lifecycle?.isLiveOrOngoing == true) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(3.dp)
+                    .size(13.dp)
+                    .clip(CircleShape)
+                    .background(SunsetRed)
+                    .border(1.5.dp, Color.White, CircleShape)
+            )
+        } else if (isTerminal) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(3.dp)
+                    .size(11.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.outline)
+                    .border(1.5.dp, Color.White, CircleShape)
+            )
         }
     }
 }
@@ -434,13 +471,13 @@ private fun ActivityMapPin(
                 .shadow(5.dp, CircleShape),
             shape = CircleShape,
             color = MaterialTheme.colorScheme.surface,
-            border = androidx.compose.foundation.BorderStroke(2.5.dp, SaathCoral)
+            border = androidx.compose.foundation.BorderStroke(2.5.dp, SunsetMagenta)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = categoryIcon(category),
                     contentDescription = "Find company $category marker",
-                    tint = SaathCoral,
+                    tint = SunsetMagenta,
                     modifier = Modifier.size(19.dp)
                 )
             }
@@ -451,7 +488,7 @@ private fun ActivityMapPin(
                 .padding(3.dp)
                 .size(14.dp)
                 .clip(CircleShape)
-                .background(SaathCoral)
+                .background(SunsetMagenta)
                 .border(1.5.dp, Color.White, CircleShape),
             contentAlignment = Alignment.Center
         ) {

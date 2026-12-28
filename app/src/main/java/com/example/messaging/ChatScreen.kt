@@ -36,13 +36,22 @@ import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Flag
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -52,7 +61,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -67,8 +80,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.common.EmptyStateCard
 import com.example.common.ErrorBanner
 import com.example.common.SaathAvatar
+import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathTealDark
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
@@ -76,7 +91,13 @@ fun ChatScreen(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val extended = LocalSaathColors.current
     val listState = rememberLazyListState()
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showBlockDialog by remember { mutableStateOf(false) }
+    var showReportSheet by remember { mutableStateOf(false) }
+    var selectedReportReason by remember { mutableStateOf("Harassment or inappropriate behavior") }
+    var reportDetails by remember { mutableStateOf("") }
 
     BackHandler(onBack = onBack)
 
@@ -160,6 +181,56 @@ fun ChatScreen(
                         maxLines = 1
                     )
                 }
+                if (state.counterpartUid != null) {
+                    Box {
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            modifier = Modifier.testTag("chat_more_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "Conversation safety options"
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(if (state.isBlocked) "User blocked" else "Block user") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Block,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                },
+                                enabled = !state.isBlocked && !state.isSafetyActionBusy,
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showBlockDialog = true
+                                },
+                                modifier = Modifier.testTag("chat_menu_block_user")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Report user") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Flag,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurface
+                                    )
+                                },
+                                enabled = !state.isSafetyActionBusy,
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showReportSheet = true
+                                },
+                                modifier = Modifier.testTag("chat_menu_report_user")
+                            )
+                        }
+                    }
+                }
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -173,6 +244,32 @@ fun ChatScreen(
                 .align(Alignment.CenterHorizontally)
                 .imePadding()
         ) {
+            state.statusMessage?.let { msg ->
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = extended.availableGreen.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, extended.availableGreen.copy(alpha = 0.4f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = extended.availableGreen,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { viewModel.clearStatusMessage() }) {
+                            Text("OK")
+                        }
+                    }
+                }
+            }
             state.errorMessage?.let { err ->
                 ErrorBanner(
                     message = err,
@@ -347,6 +444,111 @@ fun ChatScreen(
                             else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.align(Alignment.End).padding(end = 56.dp)
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showBlockDialog) {
+        AlertDialog(
+            onDismissRequest = { showBlockDialog = false },
+            title = { Text("Block ${state.counterpartName}?") },
+            text = {
+                Text("They will be hidden from your discovery feed and messaging will be disabled. You can unblock them anytime in Settings.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBlockDialog = false
+                        viewModel.blockCounterpart()
+                    },
+                    modifier = Modifier.testTag("chat_confirm_block_button")
+                ) {
+                    Text("Block User")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBlockDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showReportSheet) {
+        val reasons = listOf(
+            "Harassment or inappropriate behavior",
+            "Spam or scam",
+            "Fake profile or impersonation",
+            "Safety concern at meetup"
+        )
+        ModalBottomSheet(onDismissRequest = { showReportSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Report ${state.counterpartName}",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Reports are private and help keep AirMate safe.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    reasons.forEach { reason ->
+                        FilterChip(
+                            selected = selectedReportReason == reason,
+                            onClick = { selectedReportReason = reason },
+                            label = { Text(reason, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = reportDetails,
+                    onValueChange = { reportDetails = it.take(300) },
+                    label = { Text("Additional details (optional)") },
+                    maxLines = 3,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("chat_report_details_input")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TextButton(
+                        onClick = { showReportSheet = false },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = {
+                            val combined = if (reportDetails.isNotBlank()) {
+                                "$selectedReportReason: ${reportDetails.trim()}"
+                            } else {
+                                selectedReportReason
+                            }
+                            showReportSheet = false
+                            reportDetails = ""
+                            viewModel.reportCounterpart(combined)
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("chat_submit_report_button")
+                    ) {
+                        Text("Submit Report")
                     }
                 }
             }

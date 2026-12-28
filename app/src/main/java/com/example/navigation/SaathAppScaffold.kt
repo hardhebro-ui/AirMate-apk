@@ -129,9 +129,9 @@ import com.example.repositories.SaathFirestoreProvider
 import com.example.repositories.UserRepository
 import kotlinx.coroutines.tasks.await
 import com.example.ui.theme.LocalSaathColors
-import com.example.ui.theme.SaathCoral
-import com.example.ui.theme.SaathTeal
-import com.example.ui.theme.SaathTealDark
+import com.example.ui.theme.SaathGradients
+import com.example.ui.theme.SunsetPink
+import com.example.ui.theme.SunsetRed
 import com.example.updates.AppUpdateViewModel
 import com.example.updates.AppUpdatesScreen
 import com.example.updates.GitHubUpdateRepository
@@ -194,10 +194,9 @@ fun SaathAppScaffold(
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val fs = SaathFirestoreProvider.getInstance(app)
-                val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
                 MapViewModel(
-                    DiscoveryRepository(fs, Firebase.auth, dispatcher),
-                    InboxRepository(fs, Firebase.auth, dispatcher),
+                    DiscoveryRepository(fs, Firebase.auth, notificationDispatcher),
+                    InboxRepository(fs, Firebase.auth, notificationDispatcher),
                     UserRepository(fs, Firebase.auth),
                     user.uid
                 )
@@ -209,10 +208,12 @@ fun SaathAppScaffold(
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
-                val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
+                val fs = SaathFirestoreProvider.getInstance(app)
                 FeedViewModel(
-                    DiscoveryRepository(SaathFirestoreProvider.getInstance(app), Firebase.auth, dispatcher),
-                    user.uid
+                    DiscoveryRepository(fs, Firebase.auth, notificationDispatcher),
+                    user.uid,
+                    InboxRepository(fs, Firebase.auth, notificationDispatcher),
+                    UserRepository(fs, Firebase.auth)
                 )
             }
         }
@@ -223,10 +224,9 @@ fun SaathAppScaffold(
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val fs = SaathFirestoreProvider.getInstance(app)
-                val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
                 InboxViewModel(
-                    InboxRepository(fs, Firebase.auth, dispatcher),
-                    DiscoveryRepository(fs, Firebase.auth, dispatcher),
+                    InboxRepository(fs, Firebase.auth, notificationDispatcher),
+                    DiscoveryRepository(fs, Firebase.auth, notificationDispatcher),
                     UserRepository(fs, Firebase.auth),
                     user.uid
                 )
@@ -239,11 +239,10 @@ fun SaathAppScaffold(
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
                 val fs = SaathFirestoreProvider.getInstance(app)
-                val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
                 ProfileViewModel(
                     UserRepository(fs, Firebase.auth),
-                    DiscoveryRepository(fs, Firebase.auth, dispatcher),
-                    InboxRepository(fs, Firebase.auth, dispatcher),
+                    DiscoveryRepository(fs, Firebase.auth, notificationDispatcher),
+                    InboxRepository(fs, Firebase.auth, notificationDispatcher),
                     user.uid
                 )
             }
@@ -489,7 +488,7 @@ fun SaathAppScaffold(
                         header = {
                             FloatingActionButton(
                                 onClick = { showCreateSheet = true },
-                                containerColor = SaathTealDark,
+                                containerColor = SunsetPink,
                                 contentColor = Color.White,
                                 modifier = Modifier
                                     .padding(vertical = 8.dp)
@@ -593,6 +592,9 @@ fun SaathAppScaffold(
                                 },
                                 centerLat = mapState.centerLat,
                                 centerLng = mapState.centerLng,
+                                onLoadMemories = {
+                                    profileViewModel.loadMemoriesEventsIfNeeded(mapState.eligibleEvents)
+                                },
                                 hasUpdateAvailable = updateState.hasUpdateBadge
                             )
                         }
@@ -656,6 +658,15 @@ fun SaathAppScaffold(
                         notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
                 },
+                onSyncPushToken = {
+                    FcmTokenManager.syncCurrentTokenForUser(context, user.uid, force = true)
+                },
+                onCheckPushHealth = {
+                    notificationDispatcher.checkWorkerHealth()
+                },
+                onSendTestPush = {
+                    notificationDispatcher.sendSelfTestPush()
+                },
                 onBack = { showNotificationSettings = false }
             )
         }
@@ -687,9 +698,8 @@ fun SaathAppScaffold(
                         initializer {
                             val app = checkNotNull(this[APPLICATION_KEY])
                             val fs = SaathFirestoreProvider.getInstance(app)
-                            val dispatcher = NotificationDispatchRepository(app.applicationContext, Firebase.auth)
                             ChatViewModel(
-                                inboxRepository = InboxRepository(fs, Firebase.auth, dispatcher),
+                                inboxRepository = InboxRepository(fs, Firebase.auth, notificationDispatcher),
                                 userRepository = UserRepository(fs, Firebase.auth),
                                 currentUserId = user.uid,
                                 initialConversation = conversation,
@@ -743,6 +753,8 @@ fun SaathAppScaffold(
             discoveryRepository = discoveryRepo,
             userRepository = userRepo,
             isUsingFallbackLocation = mapState.isUsingFallbackLocation,
+            onLocationResult = { result -> mapViewModel.onLocationResult(result) },
+            onEventPublished = { mapViewModel.retryDiscoveryIfErrored() },
             onDismiss = { showCreateSheet = false },
             onSuccessMessage = { msg ->
                 scope.launch { snackbarHostState.showSnackbar(msg) }
@@ -847,7 +859,7 @@ private fun SaathBottomNavBar(
                         .size(50.dp)
                         .shadow(6.dp, CircleShape)
                         .clip(CircleShape)
-                        .background(Brush.linearGradient(listOf(SaathTealDark, SaathTeal)))
+                        .background(SaathGradients.cta)
                         .clickable(onClick = onCreateClick)
                         .testTag("nav_create"),
                     contentAlignment = Alignment.Center
@@ -904,7 +916,7 @@ private fun SaathBottomNavBar(
                             photoUrl = profilePhotoUrl,
                             bitmap = profileBitmap,
                             size = 24.dp,
-                            accentColor = SaathTealDark,
+                            accentColor = SunsetPink,
                             showOnlineDot = isAvailableNow
                         )
                     }
@@ -956,7 +968,7 @@ private fun BottomNavItem(
                         .offset(x = 4.dp, y = (-2).dp)
                         .size(8.dp)
                         .clip(CircleShape)
-                        .background(SaathCoral)
+                        .background(SunsetRed)
                 )
             }
         }
@@ -993,7 +1005,7 @@ private fun RailItem(
                             .align(Alignment.TopEnd)
                             .size(8.dp)
                             .clip(CircleShape)
-                            .background(SaathCoral)
+                            .background(SunsetRed)
                     )
                 }
             }

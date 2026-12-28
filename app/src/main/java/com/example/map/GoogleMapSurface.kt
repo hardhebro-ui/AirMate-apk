@@ -27,11 +27,13 @@ import androidx.compose.ui.unit.dp
 import com.example.activities.categoryColor
 import com.example.activities.categoryIcon
 import com.example.common.SaathAvatar
+import com.example.domain.EventLifecycle
 import com.example.models.DistanceFilter
 import com.example.models.MapMarkerItem
-import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SaathNavy
-import com.example.ui.theme.SaathTeal
+import com.example.ui.theme.SunsetIndigo
+import com.example.ui.theme.SunsetMagenta
+import com.example.ui.theme.SunsetRed
 import com.google.android.gms.maps.CameraUpdateFactory
 import com.google.android.gms.maps.model.CameraPosition
 import com.google.android.gms.maps.model.LatLng
@@ -61,6 +63,7 @@ fun GoogleMapSurface(
     centerLng: Double,
     distanceFilter: DistanceFilter,
     hasLocationPermission: Boolean,
+    isUsingFallbackLocation: Boolean = false,
     recenterTrigger: Int,
     onMarkerClick: (MapMarkerItem) -> Unit,
     modifier: Modifier = Modifier
@@ -70,15 +73,15 @@ fun GoogleMapSurface(
         position = CameraPosition.fromLatLngZoom(center, 12.6f)
     }
 
-    var hasAutoCentered by remember { mutableStateOf(false) }
+    var hasAutoCenteredRealLocation by remember { mutableStateOf(false) }
 
-    LaunchedEffect(recenterTrigger, hasLocationPermission, center) {
+    LaunchedEffect(recenterTrigger, hasLocationPermission, isUsingFallbackLocation, center) {
         if (recenterTrigger > 0) {
             cameraPositionState.animate(CameraUpdateFactory.newLatLngZoom(center, 13.0f))
-            hasAutoCentered = true
-        } else if (hasLocationPermission && !hasAutoCentered) {
+            if (!isUsingFallbackLocation) hasAutoCenteredRealLocation = true
+        } else if (hasLocationPermission && !isUsingFallbackLocation && !hasAutoCenteredRealLocation) {
             cameraPositionState.animate(CameraUpdateFactory.newLatLngZoom(center, 12.8f))
-            hasAutoCentered = true
+            hasAutoCenteredRealLocation = true
         }
     }
 
@@ -98,8 +101,8 @@ fun GoogleMapSurface(
         Circle(
             center = center,
             radius = distanceFilter.km * 1000.0,
-            fillColor = SaathTeal.copy(alpha = 0.08f),
-            strokeColor = SaathTeal.copy(alpha = 0.55f),
+            fillColor = SunsetIndigo.copy(alpha = 0.07f),
+            strokeColor = SunsetIndigo.copy(alpha = 0.55f),
             strokeWidth = 3f
         )
 
@@ -107,7 +110,7 @@ fun GoogleMapSurface(
             Circle(
                 center = center,
                 radius = 350.0,
-                fillColor = SaathTeal.copy(alpha = 0.24f),
+                fillColor = SunsetMagenta.copy(alpha = 0.22f),
                 strokeColor = Color.White,
                 strokeWidth = 4f
             )
@@ -124,7 +127,7 @@ fun GoogleMapSurface(
                     modifier = Modifier.size(44.dp),
                     shape = CircleShape,
                     color = SaathNavy,
-                    border = androidx.compose.foundation.BorderStroke(2.dp, SaathTeal),
+                    border = androidx.compose.foundation.BorderStroke(2.dp, SunsetMagenta),
                     shadowElevation = 4.dp
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -141,19 +144,35 @@ fun GoogleMapSurface(
                 when (val marker = item.marker) {
                     is MapMarkerItem.EventMarker -> {
                         val accent = categoryColor(marker.event.category)
-                        Surface(
-                            modifier = Modifier.size(38.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            color = accent,
-                            border = androidx.compose.foundation.BorderStroke(2.dp, Color.White),
-                            shadowElevation = 4.dp
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = categoryIcon(marker.event.category),
-                                    contentDescription = marker.title,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(20.dp)
+                        val lifecycle = if (marker.event.sampleData) null else EventLifecycle.evaluate(marker.event)
+                        val pinColor = if (lifecycle?.isTerminal == true) accent.copy(alpha = 0.52f) else accent
+                        Box(modifier = Modifier.size(42.dp)) {
+                            Surface(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .align(Alignment.Center),
+                                shape = RoundedCornerShape(12.dp),
+                                color = pinColor,
+                                border = androidx.compose.foundation.BorderStroke(2.dp, Color.White),
+                                shadowElevation = 4.dp
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = categoryIcon(marker.event.category),
+                                        contentDescription = marker.title,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            if (lifecycle?.isLiveOrOngoing == true) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(SunsetRed)
+                                        .border(1.5.dp, Color.White, CircleShape)
                                 )
                             }
                         }
@@ -163,14 +182,14 @@ fun GoogleMapSurface(
                             modifier = Modifier.size(36.dp),
                             shape = CircleShape,
                             color = Color.White,
-                            border = androidx.compose.foundation.BorderStroke(2.5.dp, SaathCoral),
+                            border = androidx.compose.foundation.BorderStroke(2.5.dp, SunsetMagenta),
                             shadowElevation = 4.dp
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
                                     imageVector = categoryIcon(marker.activity.category),
                                     contentDescription = marker.title,
-                                    tint = SaathCoral,
+                                    tint = SunsetMagenta,
                                     modifier = Modifier.size(18.dp)
                                 )
                             }

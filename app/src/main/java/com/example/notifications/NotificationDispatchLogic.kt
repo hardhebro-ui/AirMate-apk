@@ -25,8 +25,27 @@ data class NotificationDispatchRequest(
     val idempotencyKey: String = ""
 )
 
+enum class WorkerHealthStatus {
+    CHECKING,
+    ONLINE,
+    OFFLINE,
+    UNCONFIGURED
+}
+
+sealed class SelfTestPushResult {
+    data object Sent : SelfTestPushResult()
+    data object AlreadySentRecently : SelfTestPushResult()
+    data object NoTokens : SelfTestPushResult()
+    data object BackendNeedsRedeploy : SelfTestPushResult()
+    data object Unconfigured : SelfTestPushResult()
+    data object AuthRequired : SelfTestPushResult()
+    data class Failed(val message: String) : SelfTestPushResult()
+}
+
 object NotificationDispatchLogic {
     private const val DISPATCH_PATH = "/v1/notifications/dispatch"
+    private const val HEALTH_PATH = "/health"
+    private const val TEST_PATH = "/v1/notifications/test"
     const val MAX_RETRY_ATTEMPTS = 4
 
     /**
@@ -53,6 +72,26 @@ object NotificationDispatchLogic {
     fun buildDispatchEndpoint(rawBaseUrl: String?): String? {
         val base = normalizeWorkerBaseUrl(rawBaseUrl) ?: return null
         return "$base$DISPATCH_PATH"
+    }
+
+    fun buildHealthEndpoint(rawBaseUrl: String?): String? {
+        val base = normalizeWorkerBaseUrl(rawBaseUrl) ?: return null
+        return "$base$HEALTH_PATH"
+    }
+
+    fun buildTestEndpoint(rawBaseUrl: String?): String? {
+        val base = normalizeWorkerBaseUrl(rawBaseUrl) ?: return null
+        return "$base$TEST_PATH"
+    }
+
+    fun parseHealthResponse(statusCode: Int, rawBody: String?): WorkerHealthStatus {
+        if (statusCode !in 200..299) return WorkerHealthStatus.OFFLINE
+        val compact = rawBody?.replace("\\s+".toRegex(), "").orEmpty()
+        return if (compact.contains("\"ok\":true")) {
+            WorkerHealthStatus.ONLINE
+        } else {
+            WorkerHealthStatus.OFFLINE
+        }
     }
 
     /**

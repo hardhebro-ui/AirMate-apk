@@ -1,5 +1,8 @@
 package com.example.events
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +25,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Celebration
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.GroupAdd
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -48,11 +53,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.OutlinedButton
 import com.example.common.sanitizePublicPhotoUrl
 import com.example.data.SaathSampleData
 import com.example.domain.AvailabilityDuration
+import com.example.location.LocationFetchResult
+import com.example.location.LocationHelper
 import com.example.models.MediaType
 import com.example.repositories.DiscoveryRepository
 import com.example.repositories.UserRepository
@@ -60,6 +70,8 @@ import com.example.ui.theme.SaathAvailableGreen
 import com.example.ui.theme.SaathBlue
 import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SaathTealDark
+import com.example.ui.theme.SunsetMagenta
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 private enum class CreateFlowStep {
@@ -77,14 +89,47 @@ fun CreateWorkflowSheet(
     discoveryRepository: DiscoveryRepository,
     userRepository: UserRepository,
     isUsingFallbackLocation: Boolean = false,
+    onLocationResult: (LocationFetchResult) -> Unit = {},
+    onEventPublished: () -> Unit = {},
     onDismiss: () -> Unit,
     onSuccessMessage: (String) -> Unit
 ) {
+    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     var step by remember { mutableStateOf(CreateFlowStep.MENU) }
     var isSubmitting by remember { mutableStateOf(false) }
+    var isResolvingLocation by remember { mutableStateOf(false) }
     var formError by remember { mutableStateOf<String?>(null) }
+
+    suspend fun attemptLocationRefresh() {
+        isResolvingLocation = true
+        val res = LocationHelper.fetchCoarseLocationResult(context)
+        isResolvingLocation = false
+        onLocationResult(res)
+        if (res is LocationFetchResult.Unavailable) {
+            formError = "Couldn't get a location fix yet. Check GPS/network and try again."
+        } else if (res is LocationFetchResult.LocationDisabled) {
+            formError = "Device location services are off. Turn on Location to pin events in your city."
+        }
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.any { it }) {
+            scope.launch { attemptLocationRefresh() }
+        } else {
+            onLocationResult(LocationFetchResult.PermissionDenied)
+            formError = "Location permission denied. Events will use the preview area until enabled."
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (isUsingFallbackLocation && LocationHelper.hasLocationPermission(context)) {
+            attemptLocationRefresh()
+        }
+    }
 
     val safePublicPhotoUrl = remember(photoUrl) { sanitizePublicPhotoUrl(photoUrl) }
 
@@ -99,6 +144,10 @@ fun CreateWorkflowSheet(
     var actTime by remember { mutableStateOf("Today • 5:00 PM") }
     var actNeededCount by remember { mutableStateOf(1L) }
     var actExpireHours by remember { mutableStateOf(6L) }
+    var actPickedLat by remember { mutableStateOf<Double?>(null) }
+    var actPickedLng by remember { mutableStateOf<Double?>(null) }
+    var actHasExplicitPin by remember { mutableStateOf(false) }
+    var showActivityLocationPicker by remember { mutableStateOf(false) }
 
     // Available Now Form State
     var availOptIn by remember { mutableStateOf(true) }
@@ -199,22 +248,23 @@ fun CreateWorkflowSheet(
                 }
 
                 CreateFlowStep.EVENT -> {
-                    if (isUsingFallbackLocation) {
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 12.dp)
-                                .testTag("create_event_fallback_location_notice")
-                        ) {
-                            Text(
-                                text = "Device location isn't active yet, so this event will use the preview area (approx. San Francisco). Enable location on the map first so nearby users in your city can find it.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(12.dp)
-                            )
-                        }
+                    if (isUsingFallbackLocation && !eventForm.hasExplicitPin) {
+                        FallbackLocationBanner(
+                            itemLabel = "event",
+                            isResolvingLocation = isResolvingLocation,
+                            onUseMyLocationClick = {
+                                if (LocationHelper.hasLocationPermission(context)) {
+                                    scope.launch { attemptLocationRefresh() }
+                                } else {
+                                    locationPermissionLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                                            Manifest.permission.ACCESS_FINE_LOCATION
+                                        )
+                                    )
+                                }
+                            }
+                        )
                     }
                     EventFormFields(
                         state = eventForm,
@@ -222,7 +272,9 @@ fun CreateWorkflowSheet(
                             formError = null
                             eventForm = it
                         },
-                        hasExistingBanner = false
+                        hasExistingBanner = false,
+                        defaultCenterLat = centerLat,
+                        defaultCenterLng = centerLng
                     )
                     Spacer(modifier = Modifier.height(18.dp))
                     Button(
@@ -241,8 +293,8 @@ fun CreateWorkflowSheet(
                                     description = eventForm.description,
                                     category = eventForm.category,
                                     areaLabel = eventForm.areaLabel,
-                                    coarseLat = centerLat.ifNaN(SaathSampleData.DEFAULT_CENTER_LAT),
-                                    coarseLng = centerLng.ifNaN(SaathSampleData.DEFAULT_CENTER_LNG),
+                                    coarseLat = eventForm.pickedLat ?: centerLat.ifNaN(SaathSampleData.DEFAULT_CENTER_LAT),
+                                    coarseLng = eventForm.pickedLng ?: centerLng.ifNaN(SaathSampleData.DEFAULT_CENTER_LNG),
                                     maxAttendees = eventForm.parsedMaxAttendees(),
                                     scheduledLabel = eventForm.computedScheduledLabel(),
                                     hostName = displayName,
@@ -254,10 +306,12 @@ fun CreateWorkflowSheet(
                                     venueLabel = eventForm.venueLabel,
                                     contributionDetails = eventForm.contributionDetails,
                                     rules = eventForm.rules,
-                                    bannerImage = eventForm.newEncodedBanner
+                                    bannerImage = eventForm.newEncodedBanner,
+                                    useVenuePinPrecision = eventForm.hasExplicitPin
                                 )
                                 isSubmitting = false
                                 if (res.isSuccess) {
+                                    onEventPublished()
                                     onSuccessMessage(
                                         if (eventForm.visibility == "PRIVATE") {
                                             "Private event created! Manage invitations in your Profile → Events."
@@ -279,6 +333,24 @@ fun CreateWorkflowSheet(
                 }
 
                 CreateFlowStep.ACTIVITY -> {
+                    if (isUsingFallbackLocation && !actHasExplicitPin) {
+                        FallbackLocationBanner(
+                            itemLabel = "activity",
+                            isResolvingLocation = isResolvingLocation,
+                            onUseMyLocationClick = {
+                                if (LocationHelper.hasLocationPermission(context)) {
+                                    scope.launch { attemptLocationRefresh() }
+                                } else {
+                                    locationPermissionLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                                            Manifest.permission.ACCESS_FINE_LOCATION
+                                        )
+                                    )
+                                }
+                            }
+                        )
+                    }
                     val quickTypes = listOf("Coffee partner needed", "Movie partner needed", "Dinner companion", "Walking partner", "Gaming partner")
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         quickTypes.forEach { t ->
@@ -289,6 +361,72 @@ fun CreateWorkflowSheet(
                     OutlinedTextField(actTitle, { actTitle = it }, label = { Text("Headline") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(actDesc, { actDesc = it }, label = { Text("Short note") }, minLines = 2, modifier = Modifier.fillMaxWidth())
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.LocationOn,
+                                    contentDescription = null,
+                                    tint = if (actHasExplicitPin) SunsetMagenta else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (actHasExplicitPin) "Activity map pin set" else "Activity location pin",
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    val pinSubtitle = if (actHasExplicitPin && actPickedLat != null && actPickedLng != null) {
+                                        String.format(
+                                            Locale.US,
+                                            "%.3f, %.3f • Rounded to ~100 m for privacy",
+                                            actPickedLat,
+                                            actPickedLng
+                                        )
+                                    } else {
+                                        "Drop a pin on Google Maps so nearby people find your meetup block."
+                                    }
+                                    Text(
+                                        text = pinSubtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { showActivityLocationPicker = true },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("activity_drop_pin_button")
+                                ) {
+                                    Icon(Icons.Rounded.Map, null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(if (actHasExplicitPin) "Move Pin on Map" else "Drop Pin on Map")
+                                }
+                                if (actHasExplicitPin) {
+                                    androidx.compose.material3.TextButton(
+                                        onClick = {
+                                            actPickedLat = null
+                                            actPickedLng = null
+                                            actHasExplicitPin = false
+                                        },
+                                        modifier = Modifier.testTag("activity_clear_pin_button")
+                                    ) {
+                                        Text("Clear")
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(actArea, { actArea = it }, label = { Text("Approx. area") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Spacer(modifier = Modifier.height(10.dp))
@@ -337,13 +475,14 @@ fun CreateWorkflowSheet(
                                     activityType = actType,
                                     category = cat,
                                     areaLabel = actArea,
-                                    coarseLat = centerLat,
-                                    coarseLng = centerLng,
+                                    coarseLat = actPickedLat ?: centerLat.ifNaN(SaathSampleData.DEFAULT_CENTER_LAT),
+                                    coarseLng = actPickedLng ?: centerLng.ifNaN(SaathSampleData.DEFAULT_CENTER_LNG),
                                     neededCount = actNeededCount,
                                     timeLabel = actTime,
                                     creatorName = displayName,
                                     creatorPhotoUrl = safePublicPhotoUrl,
-                                    expiresAtMillis = System.currentTimeMillis() + (actExpireHours * 3_600_000L)
+                                    expiresAtMillis = System.currentTimeMillis() + (actExpireHours * 3_600_000L),
+                                    useVenuePinPrecision = actHasExplicitPin
                                 )
                                 isSubmitting = false
                                 if (res.isSuccess) {
@@ -362,6 +501,24 @@ fun CreateWorkflowSheet(
                 }
 
                 CreateFlowStep.AVAILABILITY -> {
+                    if (isUsingFallbackLocation) {
+                        FallbackLocationBanner(
+                            itemLabel = "availability pin",
+                            isResolvingLocation = isResolvingLocation,
+                            onUseMyLocationClick = {
+                                if (LocationHelper.hasLocationPermission(context)) {
+                                    scope.launch { attemptLocationRefresh() }
+                                } else {
+                                    locationPermissionLauncher.launch(
+                                        arrayOf(
+                                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                                            Manifest.permission.ACCESS_FINE_LOCATION
+                                        )
+                                    )
+                                }
+                            }
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -489,9 +646,66 @@ fun CreateWorkflowSheet(
             }
         }
     }
+
+    if (showActivityLocationPicker) {
+        EventLocationPickerDialog(
+            initialLat = actPickedLat ?: centerLat.ifNaN(SaathSampleData.DEFAULT_CENTER_LAT),
+            initialLng = actPickedLng ?: centerLng.ifNaN(SaathSampleData.DEFAULT_CENTER_LNG),
+            dialogTitle = "Drop Activity Pin",
+            confirmLabel = "Use Activity Location",
+            onConfirm = { lat, lng, areaLabel ->
+                actPickedLat = lat
+                actPickedLng = lng
+                actHasExplicitPin = true
+                if (!areaLabel.isNullOrBlank()) {
+                    actArea = areaLabel
+                }
+                showActivityLocationPicker = false
+            },
+            onDismiss = { showActivityLocationPicker = false }
+        )
+    }
 }
 
 private fun Double.ifNaN(fallback: Double): Double = if (this.isNaN()) fallback else this
+
+@Composable
+private fun FallbackLocationBanner(
+    itemLabel: String,
+    isResolvingLocation: Boolean,
+    onUseMyLocationClick: () -> Unit
+) {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 12.dp)
+            .testTag("create_event_fallback_location_notice")
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Text(
+                text = "Device location isn't active yet, so this $itemLabel will be placed in the preview area (approx. San Francisco) and may not appear to users in your city.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                enabled = !isResolvingLocation,
+                onClick = onUseMyLocationClick,
+                modifier = Modifier.testTag("create_use_my_location_button")
+            ) {
+                if (isResolvingLocation) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Finding approx. area...")
+                } else {
+                    Text("Use My Current Location")
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun CreateOptionRow(

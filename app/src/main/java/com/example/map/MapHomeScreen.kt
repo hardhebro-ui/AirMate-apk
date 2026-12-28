@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LocationOff
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.MyLocation
@@ -76,6 +77,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.activities.CompanyActivityCard
+import com.example.activities.EditActivitySheet
 import com.example.activities.EventListCard
 import com.example.common.EmptyStateCard
 import com.example.common.ErrorBanner
@@ -88,6 +90,7 @@ import com.example.location.LocationHelper
 import com.example.models.MapMarkerItem
 import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathCoral
+import com.example.ui.theme.SunsetMagenta
 import kotlinx.coroutines.launch
 
 @Composable
@@ -110,10 +113,24 @@ fun MapHomeScreen(
     var showSearchSheet by remember { mutableStateOf(false) }
     var showSetupSheet by remember { mutableStateOf(false) }
     var showEditEventSheet by remember { mutableStateOf(false) }
+    var showEditActivitySheet by remember { mutableStateOf(false) }
     var locationHintMessage by remember { mutableStateOf<String?>(null) }
     var showEnablePermissionButton by remember { mutableStateOf(false) }
     var recenterTrigger by remember { mutableIntStateOf(0) }
+    var emptyOverlayDismissed by remember { mutableStateOf(false) }
     val mapsConfigured = remember { hasValidMapsApiKey() }
+
+    LaunchedEffect(
+        state.selectedFilter,
+        state.selectedCategory,
+        state.distanceFilter,
+        state.showPastAndCancelled,
+        state.searchQuery,
+        state.markers.isEmpty(),
+        state.hasEventsQueryError
+    ) {
+        emptyOverlayDismissed = false
+    }
 
     suspend fun refreshLocation(recenterOnSuccess: Boolean) {
         val result = LocationHelper.fetchCoarseLocationResult(context)
@@ -133,7 +150,7 @@ fun MapHomeScreen(
                 showEnablePermissionButton = false
             }
             LocationFetchResult.Unavailable -> {
-                locationHintMessage = null
+                locationHintMessage = "Couldn't get a location fix yet. Using preview area — tap Locate to retry."
                 showEnablePermissionButton = false
             }
         }
@@ -155,15 +172,22 @@ fun MapHomeScreen(
     LaunchedEffect(Unit) {
         if (LocationHelper.hasLocationPermission(context)) {
             refreshLocation(recenterOnSuccess = false)
+        } else {
+            locationHintMessage = "Using approximate preview area. Enable location so you and nearby users see each other's events."
+            showEnablePermissionButton = true
+            viewModel.onLocationResult(LocationFetchResult.PermissionDenied)
         }
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.retryDiscoveryIfErrored()
                 if (LocationHelper.hasLocationPermission(context)) {
                     scope.launch { refreshLocation(recenterOnSuccess = false) }
                 } else {
+                    locationHintMessage = "Using approximate preview area. Enable location so you and nearby users see each other's events."
+                    showEnablePermissionButton = true
                     viewModel.onLocationResult(LocationFetchResult.PermissionDenied)
                 }
             }
@@ -191,9 +215,14 @@ fun MapHomeScreen(
                     markers = state.markers,
                     usingSampleData = state.usingSampleData,
                     distanceLabel = state.distanceFilter.label,
+                    isUsingFallbackLocation = state.isUsingFallbackLocation,
                     eventsOutsideRadiusCount = state.eventsOutsideRadiusCount,
+                    nearestOutsideDistanceKm = state.nearestOutsideDistanceKm,
+                    nearestOutsideAreaLabel = state.nearestOutsideAreaLabel,
+                    nearestOutsideIsFallback = state.nearestOutsideIsFallback,
                     eventsRawDocCount = state.eventsRawDocCount,
                     eventsSkippedMalformedCount = state.eventsSkippedMalformedCount,
+                    eventsExcludedEndedOrCancelled = state.eventsExcludedEndedOrCancelled,
                     eventsExcludedBlocked = state.eventsExcludedBlocked,
                     eventsExcludedInvalidCoords = state.eventsExcludedInvalidCoords,
                     eventsFromCache = state.eventsFromCache,
@@ -202,6 +231,7 @@ fun MapHomeScreen(
                     isRefreshing = state.isRefreshing,
                     onMarkerClick = { viewModel.selectMarker(it) },
                     onExpandRadius = { viewModel.expandRadiusToMax() },
+                    onShowPastEvents = { viewModel.setShowPastAndCancelled(true) },
                     onResetFilters = { viewModel.resetFilters() },
                     onRefresh = { viewModel.refreshDiscovery() }
                 )
@@ -214,6 +244,7 @@ fun MapHomeScreen(
                             centerLng = state.centerLng,
                             distanceFilter = state.distanceFilter,
                             hasLocationPermission = state.locationPermissionGranted,
+                            isUsingFallbackLocation = state.isUsingFallbackLocation,
                             recenterTrigger = recenterTrigger,
                             onMarkerClick = { viewModel.selectMarker(it) }
                         )
@@ -224,12 +255,13 @@ fun MapHomeScreen(
                             centerLng = state.centerLng,
                             distanceFilter = state.distanceFilter,
                             recenterTrigger = recenterTrigger,
+                            nowMillis = state.nowMillis,
                             onMarkerClick = { viewModel.selectMarker(it) },
                             onSetupBannerClick = { showSetupSheet = true }
                         )
                     }
 
-                    if (!state.isLoading && state.markers.isEmpty()) {
+                    if (!state.isLoading && state.markers.isEmpty() && !emptyOverlayDismissed) {
                         Surface(
                             modifier = Modifier
                                 .align(Alignment.Center)
@@ -239,67 +271,99 @@ fun MapHomeScreen(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             shadowElevation = 6.dp
                         ) {
-                            Column(
-                                modifier = Modifier.padding(20.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                val emptyTitle = if (state.hasEventsQueryError) {
-                                    "Couldn't load public events (${state.eventsErrorCode})"
-                                } else {
-                                    "No nearby activities"
-                                }
-                                val emptyBody = if (state.hasEventsQueryError) {
-                                    state.eventsErrorMessage
-                                        ?: "The public events query failed (${state.eventsErrorCode}). Tap Retry to try again."
-                                } else if (state.eventsOutsideRadiusCount > 0) {
-                                    val noun = if (state.eventsOutsideRadiusCount == 1) "event" else "events"
-                                    "${state.eventsOutsideRadiusCount} live $noun outside ${state.distanceFilter.label}. Expand your radius, refresh, or make sure location is enabled on both devices."
-                                } else {
-                                    "Nothing found within ${state.distanceFilter.label}. Expand your radius, refresh, or reset filters."
-                                }
-                                Text(
-                                    text = emptyTitle,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (state.hasEventsQueryError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = emptyBody,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                if (!state.hasEventsQueryError && !state.usingSampleData) {
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        text = buildDiscoveryDiagnosticLine(
-                                            rawDocCount = state.eventsRawDocCount,
-                                            skippedMalformedCount = state.eventsSkippedMalformedCount,
-                                            excludedOutsideRadius = state.eventsOutsideRadiusCount,
-                                            excludedInvalidCoords = state.eventsExcludedInvalidCoords,
-                                            excludedBlocked = state.eventsExcludedBlocked,
-                                            fromCache = state.eventsFromCache,
-                                            radiusLabel = state.distanceFilter.label
-                                        ),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.testTag("map_empty_diagnostics")
+                            Box {
+                                IconButton(
+                                    onClick = { emptyOverlayDismissed = true },
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .testTag("map_empty_close_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Close",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(14.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(
-                                        onClick = { viewModel.refreshDiscovery() },
-                                        modifier = Modifier.testTag("map_empty_refresh_button")
-                                    ) {
-                                        Text(if (state.isRefreshing) "Refreshing" else if (state.hasEventsQueryError) "Retry" else "Refresh")
+                                Column(
+                                    modifier = Modifier.padding(
+                                        start = 20.dp,
+                                        top = 24.dp,
+                                        end = 20.dp,
+                                        bottom = 20.dp
+                                    ),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    val emptyTitle = if (state.hasEventsQueryError) {
+                                        "Couldn't load public events (${state.eventsErrorCode})"
+                                    } else {
+                                        "No nearby activities"
                                     }
-                                    if (!state.hasEventsQueryError) {
-                                        OutlinedButton(onClick = { viewModel.resetFilters() }) {
-                                            Text("Reset")
+                                    val emptyBody = if (state.hasEventsQueryError) {
+                                        state.eventsErrorMessage
+                                            ?: "The public events query failed (${state.eventsErrorCode}). Tap Retry to try again."
+                                    } else if (state.eventsOutsideRadiusCount > 0) {
+                                        buildOutsideRadiusHint(
+                                            count = state.eventsOutsideRadiusCount,
+                                            distanceLabel = state.distanceFilter.label,
+                                            nearestKm = state.nearestOutsideDistanceKm,
+                                            nearestArea = state.nearestOutsideAreaLabel,
+                                            nearestIsFallback = state.nearestOutsideIsFallback,
+                                            viewerIsFallback = state.isUsingFallbackLocation
+                                        )
+                                    } else if (state.eventsExcludedEndedOrCancelled > 0) {
+                                        val n = state.eventsExcludedEndedOrCancelled
+                                        "No active items within ${state.distanceFilter.label}. $n ended or cancelled event${if (n == 1) " is" else "s are"} hidden — tap Past & Cancelled to view."
+                                    } else {
+                                        "Nothing found within ${state.distanceFilter.label}. Expand your radius, refresh, or reset filters."
+                                    }
+                                    Text(
+                                        text = emptyTitle,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (state.hasEventsQueryError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 28.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = emptyBody,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (!state.hasEventsQueryError && !state.usingSampleData) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Text(
+                                            text = buildDiscoveryDiagnosticLine(
+                                                rawDocCount = state.eventsRawDocCount,
+                                                skippedMalformedCount = state.eventsSkippedMalformedCount,
+                                                excludedEndedOrCancelled = state.eventsExcludedEndedOrCancelled,
+                                                excludedOutsideRadius = state.eventsOutsideRadiusCount,
+                                                excludedInvalidCoords = state.eventsExcludedInvalidCoords,
+                                                excludedBlocked = state.eventsExcludedBlocked,
+                                                fromCache = state.eventsFromCache,
+                                                radiusLabel = state.distanceFilter.label
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.testTag("map_empty_diagnostics")
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = { viewModel.refreshDiscovery() },
+                                            modifier = Modifier.testTag("map_empty_refresh_button")
+                                        ) {
+                                            Text(if (state.isRefreshing) "Refreshing" else if (state.hasEventsQueryError) "Retry" else "Refresh")
                                         }
-                                        Button(onClick = { viewModel.expandRadiusToMax() }) {
-                                            Text("25 km")
+                                        if (!state.hasEventsQueryError) {
+                                            OutlinedButton(onClick = { viewModel.resetFilters() }) {
+                                                Text("Reset")
+                                            }
+                                            Button(onClick = { viewModel.expandRadiusToMax() }) {
+                                                Text("25 km")
+                                            }
                                         }
                                     }
                                 }
@@ -454,6 +518,36 @@ fun MapHomeScreen(
                         modifier = Modifier.testTag("chip_${chip.name.lowercase()}")
                     )
                 }
+                val showPastLabel = if (state.eventsExcludedEndedOrCancelled > 0 && !state.showPastAndCancelled) {
+                    "Past & Cancelled (${state.eventsExcludedEndedOrCancelled})"
+                } else {
+                    "Past & Cancelled"
+                }
+                FilterChip(
+                    selected = state.showPastAndCancelled,
+                    onClick = { viewModel.toggleShowPastAndCancelled() },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.History,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text(showPastLabel, style = MaterialTheme.typography.labelMedium) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimaryContainer
+                    ),
+                    border = FilterChipDefaults.filterChipBorder(
+                        enabled = true,
+                        selected = state.showPastAndCancelled,
+                        borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                    ),
+                    elevation = FilterChipDefaults.filterChipElevation(elevation = 3.dp),
+                    modifier = Modifier.testTag("chip_show_past_events")
+                )
             }
 
             // Legend / Error / Permission Banners
@@ -612,7 +706,7 @@ fun MapHomeScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             LegendDot(MaterialTheme.colorScheme.primary, "Event")
-                            LegendDot(SaathCoral, "Company")
+                            LegendDot(SunsetMagenta, "Company")
                             LegendDot(extended.availableGreen, "Available")
                         }
                     }
@@ -751,26 +845,58 @@ fun MapHomeScreen(
                 )
             }
         }
-        is MapMarkerItem.ActivityMarker -> ActivityDetailSheet(
-            activity = marker.activity,
-            nowMillis = state.nowMillis,
-            isOwnPost = !marker.activity.sampleData && marker.activity.creatorId == state.currentUserId,
-            isActionInProgress = state.isActionInProgress,
-            onDismiss = { viewModel.selectMarker(null) },
-            onSendInterestClick = {
-                viewModel.requestActivityMeetup(marker.activity, currentUserDisplayName)
-            },
-            onCloseActivityConfirm = {
-                viewModel.cancelActivity(marker.activity)
-            },
-            onReportWithReason = { reason ->
-                viewModel.submitReport("ACTIVITY", marker.activity.id, reason)
-                viewModel.selectMarker(null)
-            },
-            onBlockCreator = { reason ->
-                viewModel.blockUser(marker.activity.creatorId, marker.activity.creatorName, reason)
+        is MapMarkerItem.ActivityMarker -> {
+            val isOwnPost = !marker.activity.sampleData && marker.activity.creatorId == state.currentUserId
+            ActivityDetailSheet(
+                activity = marker.activity,
+                nowMillis = state.nowMillis,
+                isOwnPost = isOwnPost,
+                isActionInProgress = state.isActionInProgress,
+                onDismiss = {
+                    showEditActivitySheet = false
+                    viewModel.selectMarker(null)
+                },
+                onSendInterestClick = {
+                    viewModel.requestActivityMeetup(marker.activity, currentUserDisplayName)
+                },
+                onEditActivityClick = { showEditActivitySheet = true },
+                onCloseActivityConfirm = {
+                    viewModel.cancelActivity(marker.activity)
+                },
+                onReportWithReason = { reason ->
+                    viewModel.submitReport("ACTIVITY", marker.activity.id, reason)
+                    viewModel.selectMarker(null)
+                },
+                onBlockCreator = { reason ->
+                    viewModel.blockUser(marker.activity.creatorId, marker.activity.creatorName, reason)
+                }
+            )
+            if (showEditActivitySheet && isOwnPost) {
+                EditActivitySheet(
+                    activity = marker.activity,
+                    isSaving = state.isActionInProgress,
+                    errorMessage = state.editActivityError,
+                    onDismiss = { showEditActivitySheet = false },
+                    onSave = { title, desc, type, cat, area, needed, time, lat, lng, usePin, expiryMillis ->
+                        viewModel.saveEditedActivity(
+                            activity = marker.activity,
+                            title = title,
+                            description = desc,
+                            activityType = type,
+                            category = cat,
+                            areaLabel = area,
+                            neededCount = needed,
+                            timeLabel = time,
+                            coarseLat = lat,
+                            coarseLng = lng,
+                            useVenuePinPrecision = usePin,
+                            expiresAtMillis = expiryMillis,
+                            onSuccess = { showEditActivitySheet = false }
+                        )
+                    }
+                )
             }
-        )
+        }
         is MapMarkerItem.PersonMarker -> PersonPreviewSheet(
             availability = marker.availability,
             nowMillis = state.nowMillis,
@@ -796,9 +922,11 @@ fun MapHomeScreen(
         DistanceFilterSheet(
             selectedDistance = state.distanceFilter,
             selectedCategory = state.selectedCategory,
+            showPastAndCancelled = state.showPastAndCancelled,
             allowSampleFallback = state.allowSampleFallback,
             onDistanceSelect = { viewModel.selectDistance(it) },
             onCategorySelect = { viewModel.selectCategory(it) },
+            onShowPastAndCancelledToggle = { viewModel.setShowPastAndCancelled(it) },
             onSampleToggle = { viewModel.toggleSampleData(it) },
             onResetFilters = { viewModel.resetFilters() },
             onDismiss = { showFilterSheet = false }
@@ -822,9 +950,14 @@ private fun MapListContent(
     markers: List<MapMarkerItem>,
     usingSampleData: Boolean,
     distanceLabel: String,
+    isUsingFallbackLocation: Boolean,
     eventsOutsideRadiusCount: Int,
+    nearestOutsideDistanceKm: Double?,
+    nearestOutsideAreaLabel: String?,
+    nearestOutsideIsFallback: Boolean,
     eventsRawDocCount: Int,
     eventsSkippedMalformedCount: Int,
+    eventsExcludedEndedOrCancelled: Int,
     eventsExcludedBlocked: Int,
     eventsExcludedInvalidCoords: Int,
     eventsFromCache: Boolean,
@@ -833,6 +966,7 @@ private fun MapListContent(
     isRefreshing: Boolean,
     onMarkerClick: (MapMarkerItem) -> Unit,
     onExpandRadius: () -> Unit,
+    onShowPastEvents: () -> Unit,
     onResetFilters: () -> Unit,
     onRefresh: () -> Unit
 ) {
@@ -903,8 +1037,16 @@ private fun MapListContent(
                     eventsErrorMessage
                         ?: "The public events query failed ($eventsErrorCode). Tap Retry to try again."
                 } else if (eventsOutsideRadiusCount > 0) {
-                    val noun = if (eventsOutsideRadiusCount == 1) "event" else "events"
-                    "$eventsOutsideRadiusCount live $noun exist outside $distanceLabel. The host may be in a different city or using the preview default area. Try expanding to 25 km or refreshing."
+                    buildOutsideRadiusHint(
+                        count = eventsOutsideRadiusCount,
+                        distanceLabel = distanceLabel,
+                        nearestKm = nearestOutsideDistanceKm,
+                        nearestArea = nearestOutsideAreaLabel,
+                        nearestIsFallback = nearestOutsideIsFallback,
+                        viewerIsFallback = isUsingFallbackLocation
+                    )
+                } else if (eventsExcludedEndedOrCancelled > 0) {
+                    "No active items within $distanceLabel. $eventsExcludedEndedOrCancelled ended or cancelled event${if (eventsExcludedEndedOrCancelled == 1) " is" else "s are"} currently hidden."
                 } else {
                     "Try expanding your search radius to 25 km, refreshing, or resetting your active filters."
                 }
@@ -912,8 +1054,18 @@ private fun MapListContent(
                     icon = Icons.Rounded.Map,
                     title = emptyTitle,
                     description = emptyDescription,
-                    actionLabel = if (hasEventsError) "Retry" else "Expand to 25 km",
-                    onActionClick = if (hasEventsError) onRefresh else onExpandRadius
+                    actionLabel = when {
+                        hasEventsError -> "Retry"
+                        eventsOutsideRadiusCount > 0 -> "Expand to 25 km"
+                        eventsExcludedEndedOrCancelled > 0 -> "Show Past & Cancelled"
+                        else -> "Expand to 25 km"
+                    },
+                    onActionClick = when {
+                        hasEventsError -> onRefresh
+                        eventsOutsideRadiusCount > 0 -> onExpandRadius
+                        eventsExcludedEndedOrCancelled > 0 -> onShowPastEvents
+                        else -> onExpandRadius
+                    }
                 )
                 if (!hasEventsError && !usingSampleData) {
                     Spacer(modifier = Modifier.height(6.dp))
@@ -921,6 +1073,7 @@ private fun MapListContent(
                         text = buildDiscoveryDiagnosticLine(
                             rawDocCount = eventsRawDocCount,
                             skippedMalformedCount = eventsSkippedMalformedCount,
+                            excludedEndedOrCancelled = eventsExcludedEndedOrCancelled,
                             excludedOutsideRadius = eventsOutsideRadiusCount,
                             excludedInvalidCoords = eventsExcludedInvalidCoords,
                             excludedBlocked = eventsExcludedBlocked,
@@ -1039,6 +1192,7 @@ private fun LegendDot(color: Color, label: String) {
 private fun buildDiscoveryDiagnosticLine(
     rawDocCount: Int,
     skippedMalformedCount: Int,
+    excludedEndedOrCancelled: Int,
     excludedOutsideRadius: Int,
     excludedInvalidCoords: Int,
     excludedBlocked: Int,
@@ -1048,6 +1202,7 @@ private fun buildDiscoveryDiagnosticLine(
     val parts = mutableListOf<String>()
     parts.add("Public query returned $rawDocCount doc${if (rawDocCount == 1) "" else "s"}")
     if (skippedMalformedCount > 0) parts.add("$skippedMalformedCount unreadable")
+    if (excludedEndedOrCancelled > 0) parts.add("$excludedEndedOrCancelled ended/cancelled hidden")
     if (excludedOutsideRadius > 0) parts.add("$excludedOutsideRadius outside $radiusLabel")
     if (excludedInvalidCoords > 0) parts.add("$excludedInvalidCoords invalid coords")
     if (excludedBlocked > 0) parts.add("$excludedBlocked blocked")
@@ -1055,3 +1210,25 @@ private fun buildDiscoveryDiagnosticLine(
     return parts.joinToString(" • ") + source
 }
 
+private fun buildOutsideRadiusHint(
+    count: Int,
+    distanceLabel: String,
+    nearestKm: Double?,
+    nearestArea: String?,
+    nearestIsFallback: Boolean,
+    viewerIsFallback: Boolean
+): String {
+    val noun = if (count == 1) "event" else "events"
+    val nearestPart = if (nearestKm != null && nearestKm.isFinite()) {
+        val areaSuffix = nearestArea?.let { " ($it)" }.orEmpty()
+        " Closest is ${nearestKm} km away$areaSuffix."
+    } else {
+        ""
+    }
+    val locationNote = when {
+        viewerIsFallback -> " Enable device location so you search around your real city instead of the preview area."
+        nearestIsFallback -> " The event looks pinned to the preview area (San Francisco) — ask the host to enable location before publishing."
+        else -> " Expand your radius to 25 km or check that location is enabled on both devices."
+    }
+    return "$count live $noun outside $distanceLabel.$nearestPart$locationNote"
+}

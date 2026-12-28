@@ -9,22 +9,23 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
 private val SaathLightColorScheme = lightColorScheme(
-    primary = SaathTealDark,
+    primary = SunsetPink,                      // #C13584 (~5.4:1 on white & with white text)
     onPrimary = Color.White,
-    primaryContainer = SaathTealSoft,
-    onPrimaryContainer = SaathNavy,
-    secondary = SaathNavy,
+    primaryContainer = SunsetPinkSoft,
+    onPrimaryContainer = Color(0xFF5B123C),
+    secondary = SunsetIndigo,                  // #5851DB (~5.7:1 on white & with white text)
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFE1E9F0),
-    onSecondaryContainer = SaathNavy,
-    tertiary = SaathCoral,
+    secondaryContainer = SunsetIndigoSoft,
+    onSecondaryContainer = Color(0xFF221D66),
+    tertiary = LightTertiaryAccessible,        // Accessible warm coral-orange on white
     onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFFFE6E2),
-    onTertiaryContainer = Color(0xFF5D140A),
+    tertiaryContainer = SunsetOrangeSoft,
+    onTertiaryContainer = Color(0xFF6B210B),
     background = LightBackground,
     onBackground = LightOnSurface,
     surface = LightSurface,
@@ -32,22 +33,22 @@ private val SaathLightColorScheme = lightColorScheme(
     surfaceVariant = LightSurfaceVariant,
     onSurfaceVariant = LightOnSurfaceVariant,
     outline = LightOutline,
-    outlineVariant = Color(0xFFE2E9EF)
+    outlineVariant = LightOutlineVariant
 )
 
 private val SaathDarkColorScheme = darkColorScheme(
-    primary = SaathTeal,
+    primary = SunsetOrange,                    // #F77737 (~7.0:1 with #121214, ~6.5:1 on #16161A)
     onPrimary = SaathNavy,
-    primaryContainer = Color(0xFF0A3A3A),
-    onPrimaryContainer = SaathTealLight,
-    secondary = SaathTealLight,
+    primaryContainer = SunsetOrangeContainerDark,
+    onPrimaryContainer = SunsetYellow,
+    secondary = SunsetIndigoLight,             // High-contrast indigo tint on dark charcoal
     onSecondary = SaathNavy,
-    secondaryContainer = SaathNavySurface,
-    onSecondaryContainer = DarkOnSurface,
-    tertiary = SaathCoral,
-    onTertiary = Color.White,
-    tertiaryContainer = Color(0xFF4F1D17),
-    onTertiaryContainer = Color(0xFFFFCAC2),
+    secondaryContainer = SunsetIndigoContainerDark,
+    onSecondaryContainer = Color(0xFFE6E4FF),
+    tertiary = SunsetGold,                     // #FCAF45 (~10.7:1 with #121214)
+    onTertiary = SaathNavy,
+    tertiaryContainer = SunsetPinkContainerDark,
+    onTertiaryContainer = Color(0xFFFFD6E7),
     background = DarkBackground,
     onBackground = DarkOnSurface,
     surface = DarkSurface,
@@ -55,7 +56,7 @@ private val SaathDarkColorScheme = darkColorScheme(
     surfaceVariant = DarkSurfaceVariant,
     onSurfaceVariant = DarkOnSurfaceVariant,
     outline = DarkOutline,
-    outlineVariant = DarkOutline.copy(alpha = 0.65f)
+    outlineVariant = DarkOutlineVariant
 )
 
 val SaathShapes = Shapes(
@@ -65,6 +66,51 @@ val SaathShapes = Shapes(
     extraLarge = RoundedCornerShape(32.dp)
 )
 
+/**
+ * Reusable sunset gradient brushes reserved for focal accents: logos, avatar/story rings,
+ * primary call-to-action controls, and subtle media placeholders.
+ */
+object SaathGradients {
+    val signature: Brush = Brush.linearGradient(
+        colors = listOf(
+            SunsetYellow,
+            SunsetGold,
+            SunsetOrange,
+            SunsetMagenta,
+            SunsetPink,
+            SunsetPurple,
+            SunsetIndigo
+        )
+    )
+
+    val storyRing: Brush = Brush.linearGradient(
+        colors = listOf(
+            SunsetGold,
+            SunsetOrange,
+            SunsetMagenta,
+            SunsetPink,
+            SunsetPurple
+        )
+    )
+
+    val cta: Brush = Brush.linearGradient(
+        colors = listOf(
+            SunsetCoral,
+            SunsetMagenta,
+            SunsetPurple,
+            SunsetIndigo
+        )
+    )
+
+    val softHeader: Brush = Brush.linearGradient(
+        colors = listOf(
+            Color(0xFF1A1423),
+            Color(0xFF2D192D),
+            Color(0xFF16161A)
+        )
+    )
+}
+
 data class SaathExtendedColors(
     val isDark: Boolean,
     val availableGreen: Color,
@@ -72,6 +118,12 @@ data class SaathExtendedColors(
     val tealAccent: Color,
     val coralAccent: Color,
     val amberAccent: Color,
+    val brandMagenta: Color = SunsetMagenta,
+    val brandPurple: Color = SunsetPurple,
+    val brandIndigo: Color = SunsetIndigo,
+    val brandGold: Color = SunsetGold,
+    val brandOrange: Color = SunsetOrange,
+    val brandBadge: Color = SunsetRed,
     val mapBase: Color,
     val mapPark: Color,
     val mapWater: Color,
@@ -86,8 +138,8 @@ val LocalSaathColors = staticCompositionLocalOf {
         isDark = false,
         availableGreen = SaathAvailableGreen,
         navySurface = SaathNavy,
-        tealAccent = SaathTeal,
-        coralAccent = SaathCoral,
+        tealAccent = SunsetPink,
+        coralAccent = SunsetCoral,
         amberAccent = SaathAmber,
         mapBase = MapLightBase,
         mapPark = MapLightPark,
@@ -110,9 +162,9 @@ fun SaathTheme(
             isDark = true,
             availableGreen = SaathAvailableGreen,
             navySurface = SaathNavyElevated,
-            tealAccent = SaathTeal,
-            coralAccent = SaathCoral,
-            amberAccent = SaathAmber,
+            tealAccent = SunsetOrange,
+            coralAccent = SunsetCoral,
+            amberAccent = SunsetGold,
             mapBase = MapDarkBase,
             mapPark = MapDarkPark,
             mapWater = MapDarkWater,
@@ -126,8 +178,8 @@ fun SaathTheme(
             isDark = false,
             availableGreen = SaathAvailableGreen,
             navySurface = SaathNavy,
-            tealAccent = SaathTealDark,
-            coralAccent = SaathCoral,
+            tealAccent = SunsetPink,
+            coralAccent = SunsetCoral,
             amberAccent = SaathAmber,
             mapBase = MapLightBase,
             mapPark = MapLightPark,

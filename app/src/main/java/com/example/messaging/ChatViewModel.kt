@@ -33,6 +33,8 @@ data class ChatUiState(
     val hasMoreOlder: Boolean = false,
     val isBlocked: Boolean = false,
     val isSendingAny: Boolean = false,
+    val isSafetyActionBusy: Boolean = false,
+    val statusMessage: String? = null,
     val errorMessage: String? = null
 )
 
@@ -317,6 +319,76 @@ class ChatViewModel(
                 }
             )
         }
+    }
+
+    fun blockCounterpart() {
+        val other = counterpartUid ?: return
+        val state = _uiState.value
+        if (state.isSafetyActionBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSafetyActionBusy = true, errorMessage = null) }
+            val result = userRepository.blockUser(
+                targetUid = other,
+                displayName = state.counterpartName,
+                reason = "Blocked from chat"
+            )
+            result.fold(
+                onSuccess = {
+                    _uiState.update {
+                        it.copy(
+                            isSafetyActionBusy = false,
+                            isBlocked = true,
+                            statusMessage = "User blocked. Manage blocked users in Settings."
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isSafetyActionBusy = false,
+                            errorMessage = friendlyFirestoreErrorMessage(err, "Could not block this user.")
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun reportCounterpart(reason: String) {
+        val other = counterpartUid ?: return
+        val state = _uiState.value
+        if (state.isSafetyActionBusy) return
+        val cleanReason = reason.trim().ifBlank { "Reported from chat" }.take(500)
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSafetyActionBusy = true, errorMessage = null) }
+            val result = inboxRepository.submitReport(
+                targetType = "USER",
+                targetId = other,
+                reason = cleanReason
+            )
+            result.fold(
+                onSuccess = {
+                    _uiState.update {
+                        it.copy(
+                            isSafetyActionBusy = false,
+                            statusMessage = "Report submitted. Thank you for helping keep AirMate safe."
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isSafetyActionBusy = false,
+                            errorMessage = friendlyFirestoreErrorMessage(err, "Could not submit report.")
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun clearStatusMessage() {
+        _uiState.update { it.copy(statusMessage = null) }
     }
 
     fun clearError() {

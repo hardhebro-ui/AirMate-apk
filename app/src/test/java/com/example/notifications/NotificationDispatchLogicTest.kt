@@ -175,4 +175,31 @@ class NotificationDispatchLogicTest {
         assertTrue(backendErr.contains("errorCode=PERMISSION_DENIED"))
         assertFalse(backendErr.contains("SUPER_SECRET"))
     }
+
+    @Test
+    fun buildHealthAndTestEndpoints_andParseHealthResponse() {
+        assertEquals(
+            "https://airmate-notification-worker.hardhebro.workers.dev/health",
+            NotificationDispatchLogic.buildHealthEndpoint("https://airmate-notification-worker.hardhebro.workers.dev/")
+        )
+        assertEquals(
+            "https://airmate-notification-worker.hardhebro.workers.dev/v1/notifications/test",
+            NotificationDispatchLogic.buildTestEndpoint("https://airmate-notification-worker.hardhebro.workers.dev")
+        )
+        assertNull(NotificationDispatchLogic.buildHealthEndpoint("YOUR_CLOUDFLARE_WORKER_URL"))
+        assertNull(NotificationDispatchLogic.buildTestEndpoint("http://insecure.workers.dev"))
+
+        assertEquals(
+            WorkerHealthStatus.ONLINE,
+            NotificationDispatchLogic.parseHealthResponse(200, """{"ok": true, "service": "airmate-notification-worker"}""")
+        )
+        assertEquals(
+            WorkerHealthStatus.OFFLINE,
+            NotificationDispatchLogic.parseHealthResponse(200, """{"ok": false}""")
+        )
+        assertEquals(
+            WorkerHealthStatus.OFFLINE,
+            NotificationDispatchLogic.parseHealthResponse(503, """{"ok": true}""")
+        )
+    }
 }

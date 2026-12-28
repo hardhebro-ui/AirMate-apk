@@ -971,3 +971,67 @@ test("EVENT_JOIN handles NO_TOKENS, invalid ID token, FCM PERMISSION_DENIED erro
   ).json();
   assert.equal(retryOk.outcomes[0].status, "SENT");
 });
+
+test("POST /v1/notifications/test sends self-only rate-limited push and rejects forbidden fields", async () => {
+  const fs = makeFakeFirestore({
+    "users/alice/fcmTokens/tok_alice": { token: "token_alice_live_test_1234567890" },
+  });
+  const sent = [];
+  let nowMs = Date.parse("2026-12-27T17:00:10.000Z");
+
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => ({ uid: "alice" }),
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    nowProvider: () => new Date(nowMs),
+    fetchFn: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ name: "projects/project-life-1066c/messages/test1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const makeTestReq = (body) =>
+    new Request("https://worker.example/v1/notifications/test", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer valid_token",
+      },
+      body: JSON.stringify(body),
+    });
+
+  // Forbidden recipient/content spoofing rejected with 400
+  const spoofRes = await handler.fetch(
+    makeTestReq({ recipientUid: "bob", title: "Spoof" }),
+    makeEnv()
+  );
+  assert.equal(spoofRes.status, 400);
+  assert.equal(sent.length, 0);
+
+  // First self-test succeeds and sends strictly to caller's token
+  const firstRes = await handler.fetch(makeTestReq({}), makeEnv());
+  assert.equal(firstRes.status, 200);
+  const firstJson = await firstRes.json();
+  assert.equal(firstJson.outcomes[0].status, "SENT");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].message.token, "token_alice_live_test_1234567890");
+  assert.equal(sent[0].message.data.targetType, "SETTINGS");
+  assert.equal(sent[0].message.data.category, "PUSH_TEST");
+  assert.equal(sent[0].message.android.notification.channel_id, "airmate_important");
+
+  // Repeat inside the same minute bucket is deduplicated
+  nowMs += 20_000;
+  const dupJson = await (await handler.fetch(makeTestReq({}), makeEnv())).json();
+  assert.equal(dupJson.outcomes[0].status, "DUPLICATE_SKIPPED");
+  assert.equal(sent.length, 1);
+
+  // Next minute bucket allows another self-test
+  nowMs += 60_000;
+  const nextJson = await (await handler.fetch(makeTestReq({}), makeEnv())).json();
+  assert.equal(nextJson.outcomes[0].status, "SENT");
+  assert.equal(sent.length, 2);
+});
+

@@ -1,6 +1,11 @@
 package com.example.map
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.Group
@@ -32,6 +38,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.TaskAlt
 import androidx.compose.material.icons.rounded.WavingHand
 import androidx.compose.material3.AlertDialog
@@ -61,14 +68,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.location.LocationHelper
+import com.example.activities.EventLifecycleBadge
 import com.example.activities.categoryColor
 import com.example.activities.categoryIcon
 import com.example.common.SaathAvatar
 import com.example.common.SampleDataBadge
+import com.example.domain.EventLifecycle
+import com.example.domain.EventLifecycleState
 import com.example.domain.MeetupLifecycle
 import com.example.events.EventCommentsSection
 import com.example.events.HostInvitationsSection
@@ -82,7 +94,7 @@ import com.example.models.UserAvailability
 import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathCoral
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun EventDetailSheet(
     event: SocialEvent,
@@ -113,6 +125,7 @@ fun EventDetailSheet(
     onReportWithReason: (String) -> Unit,
     onBlockHost: (String) -> Unit
 ) {
+    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val accent = categoryColor(event.category)
     val extended = LocalSaathColors.current
@@ -125,9 +138,9 @@ fun EventDetailSheet(
     val approvedAttendees = remember(attendees) { attendees.filter { it.status == "APPROVED" } }
     val approvedCount = approvedAttendees.size
     val pendingAttendees = remember(attendees) { attendees.filter { it.status == "REQUESTED" } }
-    val isEventEnded = event.endTimeMillis != null && event.endTimeMillis > 0L && nowMillis > event.endTimeMillis
-    val isEventFull = event.attendeeCount >= event.maxAttendees
-    val isEventOpen = event.status == "ACTIVE" && !isEventEnded
+    val lifecycle = EventLifecycle.evaluate(event, nowMillis)
+    val isEventFull = lifecycle.state == EventLifecycleState.FULL
+    val isEventOpen = lifecycle.isJoinable && !lifecycle.isTerminal
     val myStatus = myAttendance?.status
     val canPostComment = !event.sampleData && (isHost || myStatus == "APPROVED")
     val bannerImg = remember(bannerBitmap) { bannerBitmap?.takeIf { !it.isRecycled }?.asImageBitmap() }
@@ -163,8 +176,8 @@ fun EventDetailSheet(
                 )
                 Spacer(modifier = Modifier.height(16.dp))
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
+            FlowRow(
+                verticalArrangement = Arrangement.spacedBy(6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Surface(shape = RoundedCornerShape(999.dp), color = accent) {
@@ -181,7 +194,11 @@ fun EventDetailSheet(
                         )
                     }
                 }
-                if (event.sampleData) SampleDataBadge("SAMPLE EVENT")
+                if (event.sampleData) {
+                    SampleDataBadge("SAMPLE EVENT")
+                } else {
+                    EventLifecycleBadge(lifecycle = lifecycle)
+                }
                 if (!event.sampleData && event.visibility == "PRIVATE") {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
@@ -210,45 +227,6 @@ fun EventDetailSheet(
                             text = "Approval Required",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-                if (!event.sampleData && event.status != "ACTIVE") {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (event.status == "COMPLETED") extended.availableGreen.copy(alpha = 0.16f)
-                        else MaterialTheme.colorScheme.errorContainer
-                    ) {
-                        Text(
-                            text = event.status,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (event.status == "COMPLETED") extended.availableGreen
-                            else MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                } else if (!event.sampleData && isEventEnded) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
-                    ) {
-                        Text(
-                            text = "ENDED",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                } else if (!event.sampleData && isEventFull) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = SaathCoral.copy(alpha = 0.16f)
-                    ) {
-                        Text(
-                            text = "FULL",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SaathCoral,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
                     }
@@ -286,6 +264,44 @@ fun EventDetailSheet(
                     .height(8.dp)
                     .clip(RoundedCornerShape(999.dp))
             )
+
+            // Quick Actions: Open Directions in Maps & Share Event summary
+            val hasValidCoords = LocationHelper.isValidCoordinatePair(event.coarseLat, event.coarseLng)
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    enabled = hasValidCoords,
+                    onClick = { openEventDirections(context, event) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("event_directions_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Directions,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Directions", maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = { shareEventSummary(context, event, lifecycle.label) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("event_share_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Share", maxLines = 1)
+                }
+            }
 
             if (!event.sampleData && myStatus != null) {
                 Spacer(modifier = Modifier.height(12.dp))
@@ -332,7 +348,7 @@ fun EventDetailSheet(
                     ) {
                         Text("Event Details & Guidelines", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                         Text("Visibility: ${event.visibility.lowercase().replaceFirstChar { it.uppercase() }}", style = MaterialTheme.typography.bodySmall)
-                        Text("Status: ${event.status}", style = MaterialTheme.typography.bodySmall)
+                        Text("Status: ${lifecycle.label} (${lifecycle.detailLabel})", style = MaterialTheme.typography.bodySmall)
                         event.venueLabel?.takeIf { it.isNotBlank() }?.let {
                             Text("Venue / spot: $it", style = MaterialTheme.typography.bodySmall)
                         }
@@ -419,10 +435,12 @@ fun EventDetailSheet(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 when {
-                                    event.status == "COMPLETED" || isEventEnded -> "Ended"
-                                    !isEventOpen -> "Closed"
+                                    lifecycle.state == EventLifecycleState.CANCELLED -> "Cancelled"
+                                    lifecycle.state == EventLifecycleState.ENDED -> "Ended"
+                                    lifecycle.state == EventLifecycleState.CLOSED -> "Closed"
                                     isEventFull -> "Event Full"
                                     event.requiresApproval -> "Request to Join"
+                                    lifecycle.isLiveOrOngoing -> "Join Now"
                                     else -> "Join Event"
                                 }
                             )
@@ -477,7 +495,7 @@ fun EventDetailSheet(
                         ) {
                             Icon(Icons.Rounded.TaskAlt, null, tint = extended.availableGreen, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Complete", color = extended.availableGreen)
+                            Text(if (lifecycle.isLiveOrOngoing) "End Event" else "Complete", color = extended.availableGreen)
                         }
                         OutlinedButton(
                             enabled = !isActionInProgress,
@@ -655,15 +673,15 @@ fun EventDetailSheet(
     if (showCompleteConfirmDialog) {
         AlertDialog(
             onDismissRequest = { showCompleteConfirmDialog = false },
-            title = { Text("Mark event completed?") },
-            text = { Text("This marks the event as COMPLETED and closes new RSVPs while keeping comments and attendee history.") },
+            title = { Text("End this event?") },
+            text = { Text("This marks the event as Ended and closes new RSVPs while keeping comments and attendee history preserved.") },
             confirmButton = {
                 TextButton(
                     onClick = {
                         showCompleteConfirmDialog = false
                         onCompleteEventConfirm()
                     }
-                ) { Text("Mark Completed") }
+                ) { Text("Mark Ended") }
             },
             dismissButton = {
                 TextButton(onClick = { showCompleteConfirmDialog = false }) { Text("Not Yet") }
@@ -703,6 +721,7 @@ fun ActivityDetailSheet(
     isActionInProgress: Boolean,
     onDismiss: () -> Unit,
     onSendInterestClick: () -> Unit,
+    onEditActivityClick: () -> Unit = {},
     onCloseActivityConfirm: () -> Unit,
     onReportWithReason: (String) -> Unit,
     onBlockCreator: (String) -> Unit
@@ -798,15 +817,28 @@ fun ActivityDetailSheet(
             }
             Spacer(modifier = Modifier.height(18.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (isOwnPost && !activity.sampleData && activity.status == "OPEN") {
+                if (isOwnPost && !activity.sampleData && activity.status != "CLOSED") {
+                    OutlinedButton(
+                        enabled = !isActionInProgress,
+                        onClick = onEditActivityClick,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("activity_edit_button")
+                    ) {
+                        Icon(Icons.Rounded.Edit, null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Edit", maxLines = 1)
+                    }
                     OutlinedButton(
                         enabled = !isActionInProgress,
                         onClick = { showCloseConfirm = true },
-                        modifier = Modifier.weight(1.2f).testTag("activity_close_button")
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("activity_close_button")
                     ) {
                         Icon(Icons.Rounded.Cancel, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Close Activity", color = MaterialTheme.colorScheme.error)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Close", color = MaterialTheme.colorScheme.error, maxLines = 1)
                     }
                 } else {
                     Button(
@@ -1138,9 +1170,11 @@ fun BlockUserConfirmDialog(
 fun DistanceFilterSheet(
     selectedDistance: DistanceFilter,
     selectedCategory: MapCategorySubFilter,
+    showPastAndCancelled: Boolean,
     allowSampleFallback: Boolean,
     onDistanceSelect: (DistanceFilter) -> Unit,
     onCategorySelect: (MapCategorySubFilter) -> Unit,
+    onShowPastAndCancelledToggle: (Boolean) -> Unit,
     onSampleToggle: (Boolean) -> Unit,
     onResetFilters: () -> Unit,
     onDismiss: () -> Unit
@@ -1156,7 +1190,7 @@ fun DistanceFilterSheet(
             Text("Map Filters", style = MaterialTheme.typography.headlineMedium)
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                "Tune discovery radius, category, and preview fallback.",
+                "Tune discovery radius, category, status, and preview fallback.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1196,6 +1230,26 @@ fun DistanceFilterSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    Text("Show ended & cancelled events", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Off by default to keep the map focused on upcoming and live meetups.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = showPastAndCancelled,
+                    onCheckedChange = onShowPastAndCancelledToggle,
+                    modifier = Modifier.testTag("show_past_events_switch")
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text("Sample fallback when empty", style = MaterialTheme.typography.titleSmall)
                     Text(
                         "Shows clearly labeled demo data only when live backend data is unavailable.",
@@ -1225,6 +1279,60 @@ fun DistanceFilterSheet(
                 }
             }
         }
+    }
+}
+
+private fun openEventDirections(context: Context, event: SocialEvent) {
+    val label = event.venueLabel?.takeIf { it.isNotBlank() }
+        ?: event.areaLabel.ifBlank { event.title }
+    val geoUri = Uri.parse(
+        "geo:${event.coarseLat},${event.coarseLng}?q=${Uri.encode("${event.coarseLat},${event.coarseLng}($label)")}"
+    )
+    val mapsIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+        setPackage("com.google.android.apps.maps")
+    }
+    try {
+        context.startActivity(mapsIntent)
+    } catch (_: ActivityNotFoundException) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, geoUri))
+        } catch (_: ActivityNotFoundException) {
+            try {
+                val webUri = Uri.parse(
+                    "https://www.google.com/maps/search/?api=1&query=${event.coarseLat},${event.coarseLng}"
+                )
+                context.startActivity(Intent(Intent.ACTION_VIEW, webUri))
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(context, "No maps app available on this device.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+}
+
+private fun shareEventSummary(context: Context, event: SocialEvent, lifecycleLabel: String) {
+    val categoryText = event.category.lowercase().replaceFirstChar { it.uppercase() }
+    val areaText = event.areaLabel.ifBlank { "Nearby area" }
+    val venueLine = event.venueLabel?.takeIf { it.isNotBlank() }?.let { "\nSpot: $it" }.orEmpty()
+    val summary = buildString {
+        append(event.title)
+        append(" ($categoryText • $lifecycleLabel)")
+        append("\nWhen: ").append(event.scheduledLabel)
+        append("\nArea: ").append(areaText)
+        append(venueLine)
+        if (event.hostName.isNotBlank()) {
+            append("\nHost: ").append(event.hostName)
+        }
+        append("\n\nShared from AirMate — Discover. Meet. Connect.")
+    }
+    val sendIntent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_SUBJECT, event.title)
+        putExtra(Intent.EXTRA_TEXT, summary)
+    }
+    try {
+        context.startActivity(Intent.createChooser(sendIntent, "Share event"))
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(context, "Unable to open share menu.", Toast.LENGTH_SHORT).show()
     }
 }
 

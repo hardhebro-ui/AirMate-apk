@@ -92,6 +92,7 @@ fun EventListCard(
     modifier: Modifier = Modifier
 ) {
     val accent = categoryColor(event.category)
+    val lifecycle = com.example.domain.EventLifecycle.evaluate(event)
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -143,8 +144,18 @@ fun EventListCard(
                                 )
                             }
                         }
-                        if (event.sampleData) {
-                            SampleDataBadge("SAMPLE EVENT")
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (event.sampleData) {
+                                SampleDataBadge("SAMPLE EVENT")
+                            } else {
+                                EventLifecycleBadge(
+                                    lifecycle = lifecycle,
+                                    useOverlayStyle = true
+                                )
+                            }
                         }
                     }
                 }
@@ -190,18 +201,8 @@ fun EventListCard(
                                 )
                             }
                         }
-                        if (!event.sampleData && event.status != "ACTIVE") {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = MaterialTheme.colorScheme.errorContainer
-                            ) {
-                                Text(
-                                    text = event.status,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                )
-                            }
+                        if (!event.sampleData) {
+                            EventLifecycleBadge(lifecycle = lifecycle)
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
@@ -236,9 +237,15 @@ fun EventListCard(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = event.scheduledLabel,
+                            text = if (!event.sampleData && lifecycle.detailLabel.isNotBlank() && lifecycle.detailLabel != event.scheduledLabel) {
+                                "${event.scheduledLabel} • ${lifecycle.detailLabel}"
+                            } else {
+                                event.scheduledLabel
+                            },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {

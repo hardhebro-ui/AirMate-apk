@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.location.LocationHelper
 import com.example.models.EventCategory
 import com.example.models.SocialEvent
 
@@ -54,6 +55,9 @@ fun EditEventSheet(
                 rules = event.rules.orEmpty(),
                 startTimeMillis = event.startTimeMillis ?: (System.currentTimeMillis() + 3_600_000L * 24L),
                 endTimeMillis = event.endTimeMillis,
+                pickedLat = event.coarseLat.takeIf { LocationHelper.isValidCoordinatePair(event.coarseLat, event.coarseLng) },
+                pickedLng = event.coarseLng.takeIf { LocationHelper.isValidCoordinatePair(event.coarseLat, event.coarseLng) },
+                hasExplicitPin = LocationHelper.isValidCoordinatePair(event.coarseLat, event.coarseLng),
                 bannerPreviewBitmap = existingBannerBitmap
             )
         )
@@ -93,7 +97,9 @@ fun EditEventSheet(
                     validationError = null
                     formState = it
                 },
-                hasExistingBanner = event.hasBanner || existingBannerBitmap != null
+                hasExistingBanner = event.hasBanner || existingBannerBitmap != null,
+                defaultCenterLat = event.coarseLat,
+                defaultCenterLng = event.coarseLng
             )
 
             Spacer(modifier = Modifier.height(18.dp))

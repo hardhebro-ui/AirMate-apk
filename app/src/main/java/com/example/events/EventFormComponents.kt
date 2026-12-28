@@ -24,7 +24,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.AlertDialog
@@ -62,7 +64,10 @@ import androidx.compose.ui.unit.dp
 import com.example.common.Base64ImageHelper
 import com.example.common.EncodedImage
 import com.example.common.EventDateTimeFormatter
+import com.example.data.SaathSampleData
 import com.example.models.EventCategory
+import com.example.ui.theme.SunsetMagenta
+import java.util.Locale
 import kotlinx.coroutines.launch
 
 data class EventFormState(
@@ -78,6 +83,9 @@ data class EventFormState(
     val rules: String = "",
     val startTimeMillis: Long = System.currentTimeMillis() + 3_600_000L * 24L,
     val endTimeMillis: Long? = null,
+    val pickedLat: Double? = null,
+    val pickedLng: Double? = null,
+    val hasExplicitPin: Boolean = false,
     val bannerPreviewBitmap: Bitmap? = null,
     val newEncodedBanner: EncodedImage? = null,
     val bannerRemoved: Boolean = false,
@@ -114,7 +122,9 @@ data class EventFormState(
 fun EventFormFields(
     state: EventFormState,
     onStateChange: (EventFormState) -> Unit,
-    hasExistingBanner: Boolean = false
+    hasExistingBanner: Boolean = false,
+    defaultCenterLat: Double = SaathSampleData.DEFAULT_CENTER_LAT,
+    defaultCenterLng: Double = SaathSampleData.DEFAULT_CENTER_LNG
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -123,6 +133,7 @@ fun EventFormFields(
     var showStartTimePicker by remember { mutableStateOf(false) }
     var showEndDatePicker by remember { mutableStateOf(false) }
     var showEndTimePicker by remember { mutableStateOf(false) }
+    var showLocationPicker by remember { mutableStateOf(false) }
 
     val bannerPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -387,6 +398,77 @@ fun EventFormFields(
     }
 
     Spacer(modifier = Modifier.height(10.dp))
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.LocationOn,
+                    contentDescription = null,
+                    tint = if (state.hasExplicitPin) SunsetMagenta else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (state.hasExplicitPin) "Event map pin set" else "Event location pin",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    val subtitle = if (state.hasExplicitPin && state.pickedLat != null && state.pickedLng != null) {
+                        String.format(
+                            Locale.US,
+                            "%.3f, %.3f • Rounded to ~100 m for privacy",
+                            state.pickedLat,
+                            state.pickedLng
+                        )
+                    } else {
+                        "Drop a pin on Google Maps so nearby users see the exact meetup block."
+                    }
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { showLocationPicker = true },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("event_drop_pin_button")
+                ) {
+                    Icon(Icons.Rounded.Map, null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (state.hasExplicitPin) "Move Pin on Map" else "Drop Pin on Map")
+                }
+                if (state.hasExplicitPin) {
+                    TextButton(
+                        onClick = {
+                            onStateChange(
+                                state.copy(
+                                    pickedLat = null,
+                                    pickedLng = null,
+                                    hasExplicitPin = false
+                                )
+                            )
+                        },
+                        modifier = Modifier.testTag("event_clear_pin_button")
+                    ) {
+                        Text("Clear")
+                    }
+                }
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(10.dp))
     OutlinedTextField(
         value = state.areaLabel,
         onValueChange = { onStateChange(state.copy(areaLabel = it.take(100))) },
@@ -541,6 +623,33 @@ fun EventFormFields(
             dismissButton = {
                 TextButton(onClick = { showEndTimePicker = false }) { Text("Cancel") }
             }
+        )
+    }
+
+    if (showLocationPicker) {
+        val initialLat = state.pickedLat?.takeIf { it.isFinite() }
+            ?: defaultCenterLat.takeIf { it.isFinite() }
+            ?: SaathSampleData.DEFAULT_CENTER_LAT
+        val initialLng = state.pickedLng?.takeIf { it.isFinite() }
+            ?: defaultCenterLng.takeIf { it.isFinite() }
+            ?: SaathSampleData.DEFAULT_CENTER_LNG
+        EventLocationPickerDialog(
+            initialLat = initialLat,
+            initialLng = initialLng,
+            onConfirm = { lat, lng, resolvedArea ->
+                val shouldAutoFillArea = !resolvedArea.isNullOrBlank() &&
+                    (state.areaLabel.isBlank() || state.areaLabel == "Downtown Area" || !state.hasExplicitPin)
+                onStateChange(
+                    state.copy(
+                        pickedLat = lat,
+                        pickedLng = lng,
+                        hasExplicitPin = true,
+                        areaLabel = if (shouldAutoFillArea) resolvedArea.orEmpty().take(100) else state.areaLabel
+                    )
+                )
+                showLocationPicker = false
+            },
+            onDismiss = { showLocationPicker = false }
         )
     }
 }
