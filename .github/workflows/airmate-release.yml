@@ -224,19 +224,55 @@ jobs:
           print("AirMate version configuration updated.")
           PY
 
-      # 8. Optionally inject Google Maps key if configured in GitHub Secrets
-      - name: Configure Maps API key (optional)
+      # 8. Securely inject and validate required Google Maps API key from GitHub Secrets
+      - name: Configure Maps API key
         env:
           MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -n "${MAPS_API_KEY:-}" ]; then
-            printf 'MAPS_API_KEY=%s\n' "$MAPS_API_KEY" > .env
-            echo "Configured MAPS_API_KEY from GitHub Secret."
-          else
-            echo "MAPS_API_KEY secret not set; falling back to .env.example."
-          fi
+          python3 - <<'PY'
+          import os
+          import re
+
+          raw = os.environ.get("MAPS_API_KEY", "").strip()
+          if not raw:
+              raise SystemExit(
+                  "ERROR: MAPS_API_KEY GitHub Actions secret is missing or empty. "
+                  "Add it under Settings -> Secrets and variables -> Actions -> MAPS_API_KEY "
+                  "so live Google Maps works in the built APK."
+              )
+
+          if any(ch.isspace() for ch in raw):
+              raise SystemExit(
+                  "ERROR: MAPS_API_KEY must not contain internal whitespace or newlines."
+              )
+
+          upper = raw.upper()
+          placeholder_prefixes = ("YOUR_", "MY_", "REPLACE_", "CHANGE_ME", "PLACEHOLDER")
+          if upper in {"NULL", "UNDEFINED", "NONE"} or upper.startswith(placeholder_prefixes):
+              raise SystemExit(
+                  "ERROR: MAPS_API_KEY is still set to a placeholder value. "
+                  "Replace it with a real Google Maps API key in GitHub Secrets."
+              )
+
+          # Preserve any existing .env entries while replacing any prior MAPS_API_KEY entry.
+          # Secrets Gradle Plugin reads .env first and falls back to .env.example for omitted keys.
+          env_path = ".env"
+          existing_lines = []
+          if os.path.exists(env_path):
+              with open(env_path, "r", encoding="utf-8") as f:
+                  existing_lines = [
+                      line for line in f.read().splitlines()
+                      if not re.match(r"^\s*MAPS_API_KEY\s*=", line)
+                  ]
+          existing_lines.append(f"MAPS_API_KEY={raw}")
+          with open(env_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(existing_lines) + "\n")
+          os.chmod(env_path, 0o600)
+
+          print("Configured MAPS_API_KEY from GitHub Secret (value redacted).")
+          PY
 
       # 8b. Inject public AirMate Cloudflare Worker base URL from GitHub repository variable
       - name: Configure AirMate notification Worker URL (optional)
@@ -387,6 +423,54 @@ jobs:
           echo "$BADGING" | grep -F "versionName='$APP_VERSION'"
 
           echo "$BADGING" | grep -F "versionCode='$APP_VERSION_CODE'"
+
+          # Verify the built APK's compiled AndroidManifest contains a non-placeholder Maps API key (never log the value).
+          "$AAPT" dump xmltree "$APK" AndroidManifest.xml | python3 - <<'PY'
+          import re
+          import sys
+
+          text = sys.stdin.read()
+          lines = text.splitlines()
+          found = None
+          for i, line in enumerate(lines):
+              if 'com.google.android.geo.API_KEY' in line:
+                  window = "\n".join(lines[max(0, i - 1): min(len(lines), i + 6)])
+                  m = re.search(r'android:value\([^)]*\)="([^"]*)"', window)
+                  if m:
+                      found = m.group(1)
+                      break
+
+          if found is None:
+              raise SystemExit("ERROR: com.google.android.geo.API_KEY meta-data not found in APK AndroidManifest.xml.")
+
+          val = found.strip()
+          upper = val.upper()
+          placeholder_prefixes = ("YOUR_", "MY_", "REPLACE_", "CHANGE_ME", "PLACEHOLDER")
+          if (
+              not val
+              or "${" in val
+              or upper in {"NULL", "UNDEFINED", "NONE"}
+              or upper.startswith(placeholder_prefixes)
+          ):
+              raise SystemExit("ERROR: APK AndroidManifest.xml contains an empty or placeholder MAPS_API_KEY.")
+
+          print(f"OK: APK AndroidManifest.xml contains a non-placeholder Google Maps API key (length={len(val)}, value redacted).")
+          PY
+
+          # Verify APK signature matches the restored permanent signing keystore.
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1 || true)
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found."
+            exit 1
+          fi
+          CERT_OUT=$("$APKSIGNER" verify --print-certs "$APK")
+          echo "$CERT_OUT" | grep -E "Signer #1 certificate (SHA-256|SHA-1) digest:" || true
+          APK_SHA1=$(echo "$CERT_OUT" | sed -n 's/.*SHA-1 digest:[[:space:]]*//p' | head -n 1 | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [ -n "${SIGNING_SHA1_HEX:-}" ] && [ "$APK_SHA1" != "$SIGNING_SHA1_HEX" ]; then
+            echo "ERROR: APK signing SHA-1 ($APK_SHA1) does not match restored keystore SHA-1 ($SIGNING_SHA1_HEX)."
+            exit 1
+          fi
+          echo "OK: APK signature verified against permanent signing keystore."
 
           mkdir -p release-assets
 
