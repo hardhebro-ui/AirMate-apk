@@ -8,6 +8,45 @@ plugins {
   alias(libs.plugins.google.services)
 }
 
+fun parseDotEnvValue(content: String?, key: String): String? {
+  if (content.isNullOrBlank()) return null
+  return content.lineSequence()
+    .map { it.trim() }
+    .firstOrNull { !it.startsWith("#") && it.startsWith("$key=") }
+    ?.substringAfter("=")
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+}
+
+fun isPlaceholderMapsKey(value: String?): Boolean {
+  val clean = value?.trim().orEmpty()
+  if (clean.isEmpty()) return true
+  val upper = clean.uppercase()
+  val placeholderPrefixes = listOf("YOUR_", "MY_", "REPLACE_", "CHANGE_ME", "PLACEHOLDER")
+  return upper in setOf("NULL", "UNDEFINED", "NONE") || placeholderPrefixes.any { upper.startsWith(it) }
+}
+
+val dotEnvContent = providers.fileContents(rootProject.layout.projectDirectory.file(".env")).asText.orNull
+val dotEnvExampleContent = providers.fileContents(rootProject.layout.projectDirectory.file(".env.example")).asText.orNull
+val envMapsApiKey = providers.environmentVariable("MAPS_API_KEY").orNull?.trim()
+val propMapsApiKey = providers.gradleProperty("MAPS_API_KEY").orNull?.trim()
+val fileMapsApiKey = parseDotEnvValue(dotEnvContent, "MAPS_API_KEY")
+val exampleMapsApiKey = parseDotEnvValue(dotEnvExampleContent, "MAPS_API_KEY")
+
+val realMapsApiKey = listOf(envMapsApiKey, propMapsApiKey, fileMapsApiKey)
+  .firstOrNull { !isPlaceholderMapsKey(it) }
+
+val requireMapsApiKey = providers.environmentVariable("REQUIRE_MAPS_API_KEY").orNull?.equals("true", ignoreCase = true) == true
+if (requireMapsApiKey && realMapsApiKey.isNullOrBlank()) {
+  throw GradleException(
+    "ERROR: MAPS_API_KEY is missing, empty, or still a placeholder. " +
+      "Set MAPS_API_KEY via environment variable or .env before building."
+  )
+}
+
+val resolvedMapsApiKey = realMapsApiKey ?: exampleMapsApiKey ?: ""
+val escapedMapsApiKey = resolvedMapsApiKey.replace("\\", "\\\\").replace("\"", "\\\"")
+
 android {
   namespace = "com.example"
   compileSdk { version = release(37) { minorApiLevel = 0 } }
@@ -18,6 +57,9 @@ android {
     targetSdk = 37
     versionCode = 1
     versionName = "1.0"
+
+    manifestPlaceholders["MAPS_API_KEY"] = resolvedMapsApiKey
+    buildConfigField("String", "MAPS_API_KEY", "\"$escapedMapsApiKey\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -72,10 +114,12 @@ android {
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
 // to match the convention used in Web projects.
+// MAPS_API_KEY is explicitly resolved above so env vars and .env always take precedence safely.
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("MAPS_API_KEY")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }

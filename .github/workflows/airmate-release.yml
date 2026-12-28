@@ -391,8 +391,11 @@ jobs:
 
       # 10. Build APK using installed Gradle
       - name: Build AirMate APK
+        env:
+          MAPS_API_KEY: ${{ secrets.MAPS_API_KEY }}
+          REQUIRE_MAPS_API_KEY: 'true'
         run: |
-          gradle :app:assembleDebug --no-daemon --stacktrace
+          gradle :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
 
       # 9. Verify APK and prepare release files
       - name: Verify APK
@@ -409,14 +412,19 @@ jobs:
             exit 1
           fi
 
-          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n 1)
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n 1 || true)
+          AAPT2=$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1 || true)
 
-          if [ -z "$AAPT" ]; then
-            echo "ERROR: AAPT not found."
+          if [ -z "$AAPT" ] && [ -z "$AAPT2" ]; then
+            echo "ERROR: Neither aapt nor aapt2 found."
             exit 1
           fi
 
-          BADGING=$("$AAPT" dump badging "$APK")
+          if [ -n "$AAPT" ]; then
+            BADGING=$("$AAPT" dump badging "$APK")
+          else
+            BADGING=$("$AAPT2" dump badging "$APK")
+          fi
 
           echo "$BADGING" | grep -F "package: name='com.aistudio.project.life'"
 
@@ -425,25 +433,71 @@ jobs:
           echo "$BADGING" | grep -F "versionCode='$APP_VERSION_CODE'"
 
           # Verify the built APK's compiled AndroidManifest contains a non-placeholder Maps API key (never log the value).
-          "$AAPT" dump xmltree "$APK" AndroidManifest.xml | python3 - <<'PY'
+          XMLTREE_FILE=$(mktemp)
+          trap 'rm -f "$XMLTREE_FILE"' EXIT
+          if [ -n "$AAPT2" ]; then
+            XMLTREE_TOOL="aapt2"
+            "$AAPT2" dump xmltree "$APK" --file AndroidManifest.xml > "$XMLTREE_FILE"
+          else
+            XMLTREE_TOOL="aapt"
+            "$AAPT" dump xmltree "$APK" AndroidManifest.xml > "$XMLTREE_FILE"
+          fi
+
+          XMLTREE_TOOL="$XMLTREE_TOOL" XMLTREE_FILE="$XMLTREE_FILE" python3 - <<'PY'
+          import os
           import re
-          import sys
 
-          text = sys.stdin.read()
-          lines = text.splitlines()
-          found = None
-          for i, line in enumerate(lines):
-              if 'com.google.android.geo.API_KEY' in line:
-                  window = "\n".join(lines[max(0, i - 1): min(len(lines), i + 6)])
-                  m = re.search(r'android:value\([^)]*\)="([^"]*)"', window)
-                  if m:
-                      found = m.group(1)
-                      break
+          with open(os.environ["XMLTREE_FILE"], "r", encoding="utf-8", errors="replace") as f:
+              lines = f.read().splitlines()
+          tool = os.environ.get("XMLTREE_TOOL", "unknown")
 
-          if found is None:
-              raise SystemExit("ERROR: com.google.android.geo.API_KEY meta-data not found in APK AndroidManifest.xml.")
+          meta_entries = []
+          current = None
+          current_indent = -1
 
-          val = found.strip()
+          for line in lines:
+              indent = len(line) - len(line.lstrip(" "))
+              stripped = line.strip()
+              if current is not None and stripped.startswith("E:") and indent <= current_indent:
+                  meta_entries.append(current)
+                  current = None
+              if stripped.startswith("E: meta-data"):
+                  if current is not None:
+                      meta_entries.append(current)
+                  current = {"name": None, "value": None, "is_resource": False}
+                  current_indent = indent
+              elif current is not None and stripped.startswith("A:"):
+                  nm = re.search(r'android:name\([^)]*\)="([^"]*)"', stripped)
+                  if not nm:
+                      nm = re.search(r'android:name\([^)]*\)=.*?\(Raw:\s*"([^"]*)"\)', stripped)
+                  if nm:
+                      current["name"] = nm.group(1)
+
+                  vm = re.search(r'android:value\([^)]*\)="([^"]*)"', stripped)
+                  if not vm:
+                      vm = re.search(r'android:value\([^)]*\)=.*?\(Raw:\s*"([^"]*)"\)', stripped)
+                  if vm:
+                      current["value"] = vm.group(1)
+                  elif re.search(r'android:value\([^)]*\)=@0x', stripped) or re.search(r'android:resource\([^)]*\)=', stripped):
+                      current["is_resource"] = True
+          if current is not None:
+              meta_entries.append(current)
+
+          matches = [e for e in meta_entries if e["name"] == "com.google.android.geo.API_KEY"]
+          if not matches:
+              safe_names = sorted({e["name"] for e in meta_entries if e["name"]})
+              raise SystemExit(
+                  f"ERROR: com.google.android.geo.API_KEY meta-data not found in APK AndroidManifest.xml "
+                  f"(tool={tool}, lines={len(lines)}, metaDataCount={len(meta_entries)}, names={safe_names})."
+              )
+
+          entry = matches[0]
+          if entry["value"] is None:
+              if entry["is_resource"]:
+                  raise SystemExit("ERROR: com.google.android.geo.API_KEY uses a resource reference instead of a resolved string value.")
+              raise SystemExit("ERROR: com.google.android.geo.API_KEY meta-data is present but has no android:value string.")
+
+          val = entry["value"].strip()
           upper = val.upper()
           placeholder_prefixes = ("YOUR_", "MY_", "REPLACE_", "CHANGE_ME", "PLACEHOLDER")
           if (
@@ -454,8 +508,10 @@ jobs:
           ):
               raise SystemExit("ERROR: APK AndroidManifest.xml contains an empty or placeholder MAPS_API_KEY.")
 
-          print(f"OK: APK AndroidManifest.xml contains a non-placeholder Google Maps API key (length={len(val)}, value redacted).")
+          print(f"OK: APK AndroidManifest.xml contains a non-placeholder Google Maps API key (tool={tool}, length={len(val)}, value redacted).")
           PY
+          rm -f "$XMLTREE_FILE"
+          trap - EXIT
 
           # Verify APK signature matches the restored permanent signing keystore.
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1 || true)
