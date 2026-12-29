@@ -13,8 +13,11 @@ import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.google.android.gms.common.api.ResolvableApiException
 import com.google.android.gms.location.CurrentLocationRequest
+import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.LocationSettingsRequest
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
 import java.util.Locale
@@ -27,6 +30,8 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -87,15 +92,18 @@ sealed interface LocationFetchResult {
  */
 object LocationAccuracyPolicy {
     const val MAX_CACHED_AGE_MS = 2 * 60_000L // 2 minutes
+    const val MAX_FALLBACK_CACHED_AGE_MS = 30 * 60_000L // 30 minutes (last-resort indoor/cold fallback)
     const val MAX_FRESH_AGE_MS = 45_000L // 45 seconds
     const val GOOD_ACCURACY_METERS = 35f
     const val ACCEPTABLE_ACCURACY_METERS = 100f
     const val LOW_ACCURACY_WARNING_METERS = 120f
     const val APPROXIMATE_MAX_ACCURACY_METERS = 3_000f
+    const val FALLBACK_MAX_ACCURACY_METERS = 5_000f
 
     const val MIN_MY_LOCATION_ZOOM = 12.8f
     const val MAX_MY_LOCATION_ZOOM = 19.0f
     const val APPROXIMATE_ZOOM = 13.8f
+    const val FALLBACK_STALE_ZOOM = 14.2f
     const val DEFAULT_DISCOVERY_ZOOM = 12.8f
 
     fun isUsableCachedFix(
@@ -196,27 +204,76 @@ object LocationAccuracyPolicy {
         return raw.coerceIn(MIN_MY_LOCATION_ZOOM, MAX_MY_LOCATION_ZOOM)
     }
 
+    /**
+     * Last-resort policy used ONLY when no fresh or recent (<= 2 min) fix could be obtained
+     * (e.g., indoors on Wi-Fi without cellular signal). Accepts bounded recent/coarse fixes
+     * rather than dumping the user in the default San Francisco preview area.
+     */
+    fun isUsableFallbackCachedFix(
+        sample: LocationFixSample,
+        permissionLevel: LocationPermissionLevel
+    ): Boolean {
+        if (!LocationHelper.isValidCoordinatePair(sample.lat, sample.lng)) return false
+        if (permissionLevel == LocationPermissionLevel.NONE) return false
+        if (sample.ageMillis < 0L || sample.ageMillis > MAX_FALLBACK_CACHED_AGE_MS) return false
+        val acc = sample.accuracyMeters ?: return false
+        if (!acc.isFinite() || acc <= 0f) return false
+        return acc <= FALLBACK_MAX_ACCURACY_METERS
+    }
+
+    fun pickBestFallbackFix(
+        candidates: List<LocationFixSample>,
+        permissionLevel: LocationPermissionLevel
+    ): LocationFixSample? {
+        if (permissionLevel == LocationPermissionLevel.NONE) return null
+        val valid = candidates.filter { isUsableFallbackCachedFix(it, permissionLevel) }
+        if (valid.isEmpty()) return null
+        return valid.minWithOrNull(
+            compareBy<LocationFixSample>(
+                { if (it.ageMillis <= MAX_CACHED_AGE_MS) 0 else 1 },
+                { it.accuracyMeters ?: Float.MAX_VALUE },
+                { it.ageMillis }
+            )
+        )
+    }
+
+    fun formatFixAgeLabel(ageMillis: Long): String {
+        val minutes = (ageMillis.coerceAtLeast(0L) / 60_000L).toInt()
+        return if (minutes < 1) "< 1 min" else "$minutes min"
+    }
+
     fun toLocalDeviceLocation(
         sample: LocationFixSample,
         permissionLevel: LocationPermissionLevel,
         isFromCache: Boolean
-    ): LocalDeviceLocation = LocalDeviceLocation(
-        lat = sample.lat,
-        lng = sample.lng,
-        accuracyMeters = sample.accuracyMeters?.takeIf { it.isFinite() && it > 0f },
-        ageMillis = sample.ageMillis.coerceAtLeast(0L),
-        permissionLevel = permissionLevel,
-        isLowAccuracy = isLowAccuracy(sample.accuracyMeters, permissionLevel),
-        isFromCache = isFromCache,
-        provider = sample.provider,
-        recommendedZoom = selectRecommendedZoom(permissionLevel, sample.accuracyMeters)
-    )
+    ): LocalDeviceLocation {
+        val baseZoom = selectRecommendedZoom(permissionLevel, sample.accuracyMeters)
+        val recommendedZoom = if (isFromCache && sample.ageMillis > MAX_CACHED_AGE_MS) {
+            minOf(baseZoom, FALLBACK_STALE_ZOOM)
+        } else {
+            baseZoom
+        }
+        return LocalDeviceLocation(
+            lat = sample.lat,
+            lng = sample.lng,
+            accuracyMeters = sample.accuracyMeters?.takeIf { it.isFinite() && it > 0f },
+            ageMillis = sample.ageMillis.coerceAtLeast(0L),
+            permissionLevel = permissionLevel,
+            isLowAccuracy = isLowAccuracy(sample.accuracyMeters, permissionLevel),
+            isFromCache = isFromCache,
+            provider = sample.provider,
+            recommendedZoom = recommendedZoom
+        )
+    }
 }
 
 object LocationHelper {
-    private const val FUSED_FRESH_TIMEOUT_MS = 10_000L
-    private const val FUSED_APPROX_TIMEOUT_MS = 8_000L
-    private const val MANAGER_FRESH_TIMEOUT_MS = 6_000L
+    private const val FUSED_FRESH_TIMEOUT_MS = 7_000L
+    private const val FUSED_BALANCED_TIMEOUT_MS = 5_000L
+    private const val FUSED_APPROX_TIMEOUT_MS = 7_000L
+    private const val FUSED_CALLBACK_GRACE_MS = 1_500L
+    private const val MANAGER_FRESH_TIMEOUT_MS = 5_000L
+    private const val SETTINGS_CHECK_TIMEOUT_MS = 4_000L
     private const val DEFAULT_FALLBACK_LAT = 37.7749
     private const val DEFAULT_FALLBACK_LNG = -122.4194
 
@@ -300,14 +357,23 @@ object LocationHelper {
         if (permissionLevel == LocationPermissionLevel.NONE) return LocationFetchResult.PermissionDenied
         if (!isLocationEnabled(context)) return LocationFetchResult.LocationDisabled
 
-        val client = LocationServices.getFusedLocationProviderClient(context)
+        val client = runCatching { LocationServices.getFusedLocationProviderClient(context) }.getOrNull()
 
-        // For passive refreshes (not explicit My Location tap), accept a recent & accurate cached fix.
+        // 0. For passive refreshes (not explicit My Location tap), accept a recent & accurate cached fix.
+        val initialManagerCache = getManagerLastKnownSamples(context, permissionLevel)
+        val initialFusedCache = if (client != null) fetchLastKnownSample(client) else null
+        val collected = mutableListOf<LocationFixSample>()
+        initialFusedCache?.let { collected.add(it) }
+        collected.addAll(initialManagerCache)
+
         if (!requireFreshFix) {
-            val cached = fetchLastKnownSample(client)
-            if (cached != null && LocationAccuracyPolicy.isUsableCachedFix(cached, permissionLevel)) {
+            val strictCached = collected.filter {
+                LocationAccuracyPolicy.isUsableCachedFix(it, permissionLevel)
+            }
+            val bestInitial = LocationAccuracyPolicy.pickBestFix(strictCached, permissionLevel)
+            if (bestInitial != null) {
                 return buildSuccess(
-                    sample = cached,
+                    sample = bestInitial,
                     permissionLevel = permissionLevel,
                     venuePrecision = venuePrecision,
                     isFromCache = true
@@ -315,70 +381,97 @@ object LocationHelper {
             }
         }
 
-        val candidates = mutableListOf<Pair<LocationFixSample, Boolean>>()
+        val freshCandidates = mutableListOf<LocationFixSample>()
 
         // 1. Fresh Fused Location Provider request (High Accuracy when Precise is granted).
-        val fusedPriority = if (permissionLevel == LocationPermissionLevel.PRECISE) {
-            Priority.PRIORITY_HIGH_ACCURACY
-        } else {
-            Priority.PRIORITY_BALANCED_POWER_ACCURACY
-        }
-        val fusedMaxAge = if (permissionLevel == LocationPermissionLevel.PRECISE) 10_000L else 30_000L
-        val fusedTimeout = if (permissionLevel == LocationPermissionLevel.PRECISE) {
-            FUSED_FRESH_TIMEOUT_MS
-        } else {
-            FUSED_APPROX_TIMEOUT_MS
-        }
+        if (client != null) {
+            val fusedPriority = if (permissionLevel == LocationPermissionLevel.PRECISE) {
+                Priority.PRIORITY_HIGH_ACCURACY
+            } else {
+                Priority.PRIORITY_BALANCED_POWER_ACCURACY
+            }
+            val fusedMaxAge = if (permissionLevel == LocationPermissionLevel.PRECISE) 15_000L else 30_000L
+            val fusedTimeout = if (permissionLevel == LocationPermissionLevel.PRECISE) {
+                FUSED_FRESH_TIMEOUT_MS
+            } else {
+                FUSED_APPROX_TIMEOUT_MS
+            }
 
-        val fusedFresh = requestFusedCurrentSample(
-            client = client,
-            priority = fusedPriority,
-            maxUpdateAgeMs = fusedMaxAge,
-            timeoutMs = fusedTimeout
-        )
-        if (fusedFresh != null) {
-            candidates.add(fusedFresh to false)
-            if (LocationAccuracyPolicy.isAccurateEnoughToStopSearching(fusedFresh, permissionLevel)) {
-                return buildSuccess(
-                    sample = fusedFresh,
-                    permissionLevel = permissionLevel,
-                    venuePrecision = venuePrecision,
-                    isFromCache = false
-                )
+            val fusedFresh = requestFusedCurrentSample(
+                client = client,
+                priority = fusedPriority,
+                maxUpdateAgeMs = fusedMaxAge,
+                timeoutMs = fusedTimeout
+            )
+            if (fusedFresh != null) {
+                freshCandidates.add(fusedFresh)
+                collected.add(fusedFresh)
+                if (LocationAccuracyPolicy.isAccurateEnoughToStopSearching(fusedFresh, permissionLevel)) {
+                    return buildSuccess(
+                        sample = fusedFresh,
+                        permissionLevel = permissionLevel,
+                        venuePrecision = venuePrecision,
+                        isFromCache = false
+                    )
+                }
             }
         }
 
-        // 2. Fallback: active single-shot LocationManager fix (GPS/Network) if Fused failed or was coarse.
-        val managerFresh = requestManagerSingleFreshSample(
-            context = context,
-            permissionLevel = permissionLevel,
-            timeoutMs = MANAGER_FRESH_TIMEOUT_MS
-        )
-        if (managerFresh != null) {
-            candidates.add(managerFresh to false)
+        // 2. Indoor / weak-GPS fallback: run Balanced-Power Fused (Wi-Fi/cell) AND parallel
+        //    LocationManager single-shot requests simultaneously so indoors fixes succeed fast.
+        val (balancedSample, managerSamples) = coroutineScope {
+            val balancedDeferred = async {
+                if (client != null && permissionLevel == LocationPermissionLevel.PRECISE) {
+                    requestFusedCurrentSample(
+                        client = client,
+                        priority = Priority.PRIORITY_BALANCED_POWER_ACCURACY,
+                        maxUpdateAgeMs = LocationAccuracyPolicy.MAX_CACHED_AGE_MS,
+                        timeoutMs = FUSED_BALANCED_TIMEOUT_MS
+                    )
+                } else {
+                    null
+                }
+            }
+            val managerDeferred = async {
+                requestManagerParallelFreshSamples(
+                    context = context,
+                    permissionLevel = permissionLevel,
+                    timeoutMs = MANAGER_FRESH_TIMEOUT_MS
+                )
+            }
+            balancedDeferred.await() to managerDeferred.await()
         }
 
-        val bestFresh = LocationAccuracyPolicy.pickBestFix(
-            candidates.map { it.first },
-            permissionLevel
-        )
+        if (balancedSample != null) {
+            freshCandidates.add(balancedSample)
+            collected.add(balancedSample)
+        }
+        if (managerSamples.isNotEmpty()) {
+            freshCandidates.addAll(managerSamples)
+            collected.addAll(managerSamples)
+        }
+
+        val bestFresh = LocationAccuracyPolicy.pickBestFix(freshCandidates, permissionLevel)
         if (bestFresh != null) {
+            val isFromCache = bestFresh.ageMillis > LocationAccuracyPolicy.MAX_FRESH_AGE_MS
             return buildSuccess(
                 sample = bestFresh,
                 permissionLevel = permissionLevel,
                 venuePrecision = venuePrecision,
-                isFromCache = false
+                isFromCache = isFromCache
             )
         }
 
-        // 3. Last resort: only accept a cached fix if strictly within MAX_CACHED_AGE_MS and accuracy limits.
-        // Stale fixes (> 2 minutes old) are rejected rather than silently misrepresenting the user's location.
-        val fallbackCached = listOfNotNull(
-            fetchLastKnownSample(client),
-            getBestManagerLastKnownSample(context, permissionLevel)
-        ).filter { LocationAccuracyPolicy.isUsableCachedFix(it, permissionLevel) }
+        // 3. Re-check latest cached fixes strictly within MAX_CACHED_AGE_MS and accuracy limits.
+        if (client != null) {
+            fetchLastKnownSample(client)?.let { collected.add(it) }
+        }
+        collected.addAll(getManagerLastKnownSamples(context, permissionLevel))
 
-        val bestCached = LocationAccuracyPolicy.pickBestFix(fallbackCached, permissionLevel)
+        val strictFallback = collected.filter {
+            LocationAccuracyPolicy.isUsableCachedFix(it, permissionLevel)
+        }
+        val bestCached = LocationAccuracyPolicy.pickBestFix(strictFallback, permissionLevel)
         if (bestCached != null) {
             return buildSuccess(
                 sample = bestCached,
@@ -388,14 +481,52 @@ object LocationHelper {
             )
         }
 
+        // 4. Last resort (indoors / Wi-Fi-only / no cellular): accept a bounded recent or coarse
+        //    real fix (<= 30 min, <= 5 km) flagged as cached so the map centers on the user's real
+        //    area instead of falling back to San Francisco.
+        val extendedFallback = LocationAccuracyPolicy.pickBestFallbackFix(collected, permissionLevel)
+        if (extendedFallback != null) {
+            return buildSuccess(
+                sample = extendedFallback,
+                permissionLevel = permissionLevel,
+                venuePrecision = venuePrecision,
+                isFromCache = true
+            )
+        }
+
         return LocationFetchResult.Unavailable
+    }
+
+    /**
+     * Checks Google Play Services location settings (e.g. Google Location Accuracy / Wi-Fi scanning)
+     * and returns a [ResolvableApiException] if a system dialog can enable better location fixes.
+     */
+    suspend fun checkLocationSettingsResolution(context: Context): ResolvableApiException? {
+        return try {
+            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000L).build()
+            val settingsRequest = LocationSettingsRequest.Builder()
+                .addLocationRequest(request)
+                .setAlwaysShow(true)
+                .build()
+            val settingsClient = LocationServices.getSettingsClient(context)
+            withTimeoutOrNull(SETTINGS_CHECK_TIMEOUT_MS) {
+                settingsClient.checkLocationSettings(settingsRequest).await()
+            }
+            null
+        } catch (ex: ResolvableApiException) {
+            ex
+        } catch (_: Exception) {
+            null
+        }
     }
 
     @SuppressLint("MissingPermission")
     private suspend fun fetchLastKnownSample(
         client: com.google.android.gms.location.FusedLocationProviderClient
     ): LocationFixSample? = try {
-        client.lastLocation.await()?.toFixSample(defaultProvider = "fused_cache")
+        withTimeoutOrNull(SETTINGS_CHECK_TIMEOUT_MS) {
+            client.lastLocation.await()
+        }?.toFixSample(defaultProvider = "fused_cache")
     } catch (_: Exception) {
         null
     }
@@ -414,7 +545,9 @@ object LocationHelper {
             .build()
         val cts = CancellationTokenSource()
         return try {
-            withTimeoutOrNull(timeoutMs) {
+            // Add a small grace buffer beyond durationMillis so Play Services isn't cancelled
+            // right before delivering its final best-effort location fix.
+            withTimeoutOrNull(timeoutMs + FUSED_CALLBACK_GRACE_MS) {
                 client.getCurrentLocation(request, cts.token).await()
             }?.toFixSample(defaultProvider = "fused")
         } catch (_: Exception) {
@@ -426,13 +559,18 @@ object LocationHelper {
 
     @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
-    private suspend fun requestManagerSingleFreshSample(
+    private suspend fun requestManagerParallelFreshSamples(
         context: Context,
         permissionLevel: LocationPermissionLevel,
         timeoutMs: Long
-    ): LocationFixSample? {
-        val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+    ): List<LocationFixSample> {
+        val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return emptyList()
         val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { manager.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
+            ) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
             if (permissionLevel == LocationPermissionLevel.PRECISE &&
                 runCatching { manager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)
             ) {
@@ -442,57 +580,62 @@ object LocationHelper {
                 add(LocationManager.NETWORK_PROVIDER)
             }
         }
-        if (providers.isEmpty()) return null
+        if (providers.isEmpty()) return emptyList()
 
-        val collected = mutableListOf<LocationFixSample>()
-        for (provider in providers) {
-            val sample = withTimeoutOrNull(timeoutMs / providers.size.coerceAtLeast(1)) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    suspendCancellableCoroutine<LocationFixSample?> { cont ->
-                        val signal = android.os.CancellationSignal()
-                        cont.invokeOnCancellation { signal.cancel() }
-                        try {
-                            manager.getCurrentLocation(
-                                provider,
-                                signal,
-                                ContextCompat.getMainExecutor(context),
-                                Consumer { loc ->
-                                    if (cont.isActive) {
-                                        cont.resume(loc?.toFixSample(defaultProvider = provider))
-                                    }
-                                }
-                            )
-                        } catch (_: Exception) {
-                            if (cont.isActive) cont.resume(null)
-                        }
-                    }
-                } else {
-                    suspendCancellableCoroutine<LocationFixSample?> { cont ->
-                        val listener = object : LocationListener {
-                            override fun onLocationChanged(location: Location) {
-                                runCatching { manager.removeUpdates(this) }
-                                if (cont.isActive) {
-                                    cont.resume(location.toFixSample(defaultProvider = provider))
-                                }
+        return coroutineScope {
+            providers.map { provider ->
+                async {
+                    requestSingleProviderSample(context, manager, provider, timeoutMs)
+                }
+            }.mapNotNull { it.await() }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private suspend fun requestSingleProviderSample(
+        context: Context,
+        manager: LocationManager,
+        provider: String,
+        timeoutMs: Long
+    ): LocationFixSample? = withTimeoutOrNull(timeoutMs) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            suspendCancellableCoroutine<LocationFixSample?> { cont ->
+                val signal = android.os.CancellationSignal()
+                cont.invokeOnCancellation { signal.cancel() }
+                try {
+                    manager.getCurrentLocation(
+                        provider,
+                        signal,
+                        ContextCompat.getMainExecutor(context),
+                        Consumer { loc ->
+                            if (cont.isActive) {
+                                cont.resume(loc?.toFixSample(defaultProvider = provider))
                             }
                         }
-                        cont.invokeOnCancellation { runCatching { manager.removeUpdates(listener) } }
-                        try {
-                            manager.requestSingleUpdate(provider, listener, Looper.getMainLooper())
-                        } catch (_: Exception) {
-                            if (cont.isActive) cont.resume(null)
+                    )
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        } else {
+            suspendCancellableCoroutine<LocationFixSample?> { cont ->
+                val listener = object : LocationListener {
+                    override fun onLocationChanged(location: Location) {
+                        runCatching { manager.removeUpdates(this) }
+                        if (cont.isActive) {
+                            cont.resume(location.toFixSample(defaultProvider = provider))
                         }
                     }
                 }
-            }
-            if (sample != null) {
-                collected.add(sample)
-                if (LocationAccuracyPolicy.isAccurateEnoughToStopSearching(sample, permissionLevel)) {
-                    return sample
+                cont.invokeOnCancellation { runCatching { manager.removeUpdates(listener) } }
+                try {
+                    manager.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(null)
                 }
             }
         }
-        return LocationAccuracyPolicy.pickBestFix(collected, permissionLevel)
     }
 
     private fun Location.toFixSample(defaultProvider: String): LocationFixSample {
@@ -589,25 +732,27 @@ object LocationHelper {
     }
 
     @SuppressLint("MissingPermission")
-    private fun getBestManagerLastKnownSample(
+    private fun getManagerLastKnownSamples(
         context: Context,
         permissionLevel: LocationPermissionLevel
-    ): LocationFixSample? {
+    ): List<LocationFixSample> {
         return try {
-            val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+            val manager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return emptyList()
             val providers = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    add(LocationManager.FUSED_PROVIDER)
+                }
                 if (permissionLevel == LocationPermissionLevel.PRECISE) add(LocationManager.GPS_PROVIDER)
                 add(LocationManager.NETWORK_PROVIDER)
                 add(LocationManager.PASSIVE_PROVIDER)
             }
-            val samples = providers.mapNotNull { provider ->
+            providers.mapNotNull { provider ->
                 runCatching { manager.getLastKnownLocation(provider) }
                     .getOrNull()
                     ?.toFixSample(defaultProvider = provider)
             }
-            LocationAccuracyPolicy.pickBestFix(samples, permissionLevel)
         } catch (_: Exception) {
-            null
+            emptyList()
         }
     }
 

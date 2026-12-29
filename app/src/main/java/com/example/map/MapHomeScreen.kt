@@ -1,7 +1,9 @@
 package com.example.map
 
 import android.Manifest
+import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -86,6 +88,7 @@ import com.example.common.SaathAvatar
 import com.example.common.SaathBrandMark
 import com.example.common.SampleDataBadge
 import com.example.events.EditEventSheet
+import com.example.location.LocationAccuracyPolicy
 import com.example.location.LocationFetchResult
 import com.example.location.LocationHelper
 import com.example.location.LocationPermissionLevel
@@ -123,7 +126,10 @@ fun MapHomeScreen(
     var recenterRequest by remember { mutableStateOf<MyLocationCameraRequest?>(null) }
     var isLocating by remember { mutableStateOf(false) }
     var activeLocationJob by remember { mutableStateOf<Job?>(null) }
+    var activeLocationIsFresh by remember { mutableStateOf(false) }
+    var locationRequestSeq by remember { mutableIntStateOf(0) }
     var emptyOverlayDismissed by remember { mutableStateOf(false) }
+    var pendingRetryAfterResolution by remember { mutableStateOf(false) }
     val mapsConfigured = remember { hasValidMapsApiKey() }
 
     LaunchedEffect(
@@ -138,10 +144,31 @@ fun MapHomeScreen(
         emptyOverlayDismissed = false
     }
 
-    fun triggerLocationRefresh(recenterOnSuccess: Boolean, requireFreshFix: Boolean) {
-        // Prevent rapid repeated taps from spawning competing GPS requests or camera animations.
-        if (requireFreshFix && activeLocationJob?.isActive == true) return
-        if (!requireFreshFix && activeLocationJob?.isActive == true) return
+    lateinit var triggerLocationRefresh: (recenterOnSuccess: Boolean, requireFreshFix: Boolean) -> Unit
+
+    val locationSettingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { activityResult ->
+        if (activityResult.resultCode == Activity.RESULT_OK) {
+            pendingRetryAfterResolution = true
+        } else {
+            locationHintMessage = "Turn on Location services and Google Location Accuracy for a reliable fix."
+            showEnablePermissionButton = false
+        }
+    }
+
+    triggerLocationRefresh = refresh@{ recenterOnSuccess: Boolean, requireFreshFix: Boolean ->
+        // Prevent rapid repeated explicit taps from spawning competing requests,
+        // but ALWAYS allow an explicit fresh Locate tap (or post-permission recenter)
+        // to supersede a passive background startup/ON_RESUME fetch.
+        val jobActive = activeLocationJob?.isActive == true
+        if (jobActive) {
+            if (!requireFreshFix || activeLocationIsFresh) return@refresh
+            activeLocationJob?.cancel()
+        }
+        val requestId = locationRequestSeq + 1
+        locationRequestSeq = requestId
+        activeLocationIsFresh = requireFreshFix
         activeLocationJob = scope.launch {
             isLocating = requireFreshFix
             try {
@@ -149,6 +176,7 @@ fun MapHomeScreen(
                     context = context,
                     requireFreshFix = requireFreshFix
                 )
+                if (locationRequestSeq != requestId) return@launch
                 viewModel.onLocationResult(result)
                 when (result) {
                     is LocationFetchResult.Success -> {
@@ -158,7 +186,13 @@ fun MapHomeScreen(
                                 locationHintMessage = "Approximate location is enabled. Street-level zoom requires Precise location in Android settings."
                                 showEnablePermissionButton = false
                             }
-                            localFix?.isLowAccuracy == true && requireFreshFix -> {
+                            localFix?.isFromCache == true &&
+                                localFix.ageMillis > LocationAccuracyPolicy.MAX_CACHED_AGE_MS -> {
+                                val ageLabel = LocationAccuracyPolicy.formatFixAgeLabel(localFix.ageMillis)
+                                locationHintMessage = "Showing your recent area ($ageLabel ago). Tap Locate for a live fix."
+                                showEnablePermissionButton = false
+                            }
+                            localFix?.isLowAccuracy == true -> {
                                 val accLabel = localFix.accuracyMeters?.let { "±${it.toInt()} m" } ?: "low accuracy"
                                 locationHintMessage = "Location fix is approximate right now ($accLabel). Move near a window or outdoors and tap Locate again."
                                 showEnablePermissionButton = false
@@ -175,7 +209,7 @@ fun MapHomeScreen(
                                 targetLat = localFix?.lat ?: result.location.lat,
                                 targetLng = localFix?.lng ?: result.location.lng,
                                 zoom = localFix?.recommendedZoom
-                                    ?: com.example.location.LocationAccuracyPolicy.DEFAULT_DISCOVERY_ZOOM
+                                    ?: LocationAccuracyPolicy.DEFAULT_DISCOVERY_ZOOM
                             )
                             recenterTrigger = nextId
                         }
@@ -187,20 +221,50 @@ fun MapHomeScreen(
                     LocationFetchResult.LocationDisabled -> {
                         locationHintMessage = "Device location is turned off. Turn on Location services for nearby discovery."
                         showEnablePermissionButton = false
+                        if (requireFreshFix) {
+                            val resolvable = LocationHelper.checkLocationSettingsResolution(context)
+                            if (resolvable != null && locationRequestSeq == requestId) {
+                                runCatching {
+                                    locationSettingsLauncher.launch(
+                                        IntentSenderRequest.Builder(resolvable.resolution).build()
+                                    )
+                                }
+                            }
+                        }
                     }
                     LocationFetchResult.Unavailable -> {
                         locationHintMessage = if (requireFreshFix) {
-                            "Couldn't get a fresh location fix yet. Check GPS signal and tap Locate to retry."
+                            "Couldn't get a fresh location fix yet. Check GPS or Google Location Accuracy and tap Locate to retry."
                         } else {
                             "Couldn't get a location fix yet. Using preview area — tap Locate to retry."
                         }
                         showEnablePermissionButton = false
+                        if (requireFreshFix) {
+                            val resolvable = LocationHelper.checkLocationSettingsResolution(context)
+                            if (resolvable != null && locationRequestSeq == requestId) {
+                                runCatching {
+                                    locationSettingsLauncher.launch(
+                                        IntentSenderRequest.Builder(resolvable.resolution).build()
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             } finally {
-                isLocating = false
-                activeLocationJob = null
+                if (locationRequestSeq == requestId) {
+                    isLocating = false
+                    activeLocationIsFresh = false
+                    activeLocationJob = null
+                }
             }
+        }
+    }
+
+    LaunchedEffect(pendingRetryAfterResolution) {
+        if (pendingRetryAfterResolution) {
+            pendingRetryAfterResolution = false
+            triggerLocationRefresh(true, true)
         }
     }
 
@@ -209,7 +273,7 @@ fun MapHomeScreen(
     ) { grants ->
         val granted = grants.values.any { it }
         if (granted) {
-            triggerLocationRefresh(recenterOnSuccess = true, requireFreshFix = true)
+            triggerLocationRefresh(true, true)
         } else {
             locationHintMessage = "Using approximate preview area. Enable location to discover nearby."
             showEnablePermissionButton = true
@@ -219,7 +283,7 @@ fun MapHomeScreen(
 
     LaunchedEffect(Unit) {
         if (LocationHelper.hasLocationPermission(context)) {
-            triggerLocationRefresh(recenterOnSuccess = false, requireFreshFix = false)
+            triggerLocationRefresh(false, false)
         } else {
             locationHintMessage = "Using approximate preview area. Enable location so you and nearby users see each other's events."
             showEnablePermissionButton = true
@@ -232,7 +296,7 @@ fun MapHomeScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.retryDiscoveryIfErrored()
                 if (LocationHelper.hasLocationPermission(context)) {
-                    triggerLocationRefresh(recenterOnSuccess = false, requireFreshFix = false)
+                    triggerLocationRefresh(false, false)
                 } else {
                     locationHintMessage = "Using approximate preview area. Enable location so you and nearby users see each other's events."
                     showEnablePermissionButton = true
@@ -801,7 +865,7 @@ fun MapHomeScreen(
                     onClick = {
                         if (isLocating) return@SmallFloatingActionButton
                         if (LocationHelper.hasLocationPermission(context)) {
-                            triggerLocationRefresh(recenterOnSuccess = true, requireFreshFix = true)
+                            triggerLocationRefresh(true, true)
                         } else {
                             locationLauncher.launch(
                                 arrayOf(

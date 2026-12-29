@@ -230,4 +230,95 @@ class LocationAccuracyPolicyTest {
         assertTrue(LocationHelper.isLikelyDefaultFallback(37.7749, -122.4194))
         assertFalse(LocationHelper.isLikelyDefaultFallback(12.97, 77.59))
     }
+
+    @Test
+    fun isUsableFallbackCachedFix_acceptsBoundedIndoorFixesAndRejectsExtremeOrInvalid() {
+        val indoorWifi = LocationFixSample(
+            lat = 12.9716,
+            lng = 77.5946,
+            accuracyMeters = 350f,
+            ageMillis = 10 * 60_000L,
+            provider = "network"
+        )
+        assertTrue(LocationAccuracyPolicy.isUsableFallbackCachedFix(indoorWifi, LocationPermissionLevel.PRECISE))
+
+        val olderCoarse = indoorWifi.copy(accuracyMeters = 2_500f, ageMillis = 25 * 60_000L)
+        assertTrue(LocationAccuracyPolicy.isUsableFallbackCachedFix(olderCoarse, LocationPermissionLevel.PRECISE))
+
+        val tooOld = indoorWifi.copy(ageMillis = LocationAccuracyPolicy.MAX_FALLBACK_CACHED_AGE_MS + 1L)
+        assertFalse(LocationAccuracyPolicy.isUsableFallbackCachedFix(tooOld, LocationPermissionLevel.PRECISE))
+
+        val tooCoarse = indoorWifi.copy(accuracyMeters = LocationAccuracyPolicy.FALLBACK_MAX_ACCURACY_METERS + 1f)
+        assertFalse(LocationAccuracyPolicy.isUsableFallbackCachedFix(tooCoarse, LocationPermissionLevel.PRECISE))
+
+        val missingAcc = indoorWifi.copy(accuracyMeters = null)
+        assertFalse(LocationAccuracyPolicy.isUsableFallbackCachedFix(missingAcc, LocationPermissionLevel.PRECISE))
+
+        val negAge = indoorWifi.copy(ageMillis = -100L)
+        assertFalse(LocationAccuracyPolicy.isUsableFallbackCachedFix(negAge, LocationPermissionLevel.PRECISE))
+
+        val badCoords = indoorWifi.copy(lat = Double.NaN)
+        assertFalse(LocationAccuracyPolicy.isUsableFallbackCachedFix(badCoords, LocationPermissionLevel.PRECISE))
+
+        assertFalse(LocationAccuracyPolicy.isUsableFallbackCachedFix(indoorWifi, LocationPermissionLevel.NONE))
+    }
+
+    @Test
+    fun pickBestFallbackFix_prefersRecentThenTighterAccuracyAndAcceptsIndoorOnlyCandidate() {
+        val staleAccurate = LocationFixSample(12.9700, 77.5900, 12f, 15 * 60_000L, "gps")
+        val recentCoarse = LocationFixSample(12.9720, 77.5950, 280f, 90_000L, "network")
+        val staleCoarse = LocationFixSample(12.9730, 77.5960, 800f, 12 * 60_000L, "network")
+
+        // When both exist, prefer the recent fix (<= 2 min) over a stale fix.
+        assertEquals(
+            recentCoarse,
+            LocationAccuracyPolicy.pickBestFallbackFix(
+                listOf(staleAccurate, staleCoarse, recentCoarse),
+                LocationPermissionLevel.PRECISE
+            )
+        )
+
+        // When only stale valid indoor/Wi-Fi fixes exist, return the best one instead of null.
+        assertEquals(
+            staleAccurate,
+            LocationAccuracyPolicy.pickBestFallbackFix(
+                listOf(staleCoarse, staleAccurate),
+                LocationPermissionLevel.PRECISE
+            )
+        )
+    }
+
+    @Test
+    fun toLocalDeviceLocation_capsZoomForStaleCachedFallbackFixes() {
+        val staleAccurate = LocationFixSample(
+            lat = 12.9716,
+            lng = 77.5946,
+            accuracyMeters = 10f,
+            ageMillis = 8 * 60_000L,
+            provider = "fused_cache"
+        )
+        val localStale = LocationAccuracyPolicy.toLocalDeviceLocation(
+            sample = staleAccurate,
+            permissionLevel = LocationPermissionLevel.PRECISE,
+            isFromCache = true
+        )
+        assertTrue(localStale.isFromCache)
+        assertEquals(LocationAccuracyPolicy.FALLBACK_STALE_ZOOM, localStale.recommendedZoom, 0.001f)
+
+        // Fresh fix with same accuracy keeps close street-level zoom.
+        val localFresh = LocationAccuracyPolicy.toLocalDeviceLocation(
+            sample = staleAccurate.copy(ageMillis = 5_000L),
+            permissionLevel = LocationPermissionLevel.PRECISE,
+            isFromCache = false
+        )
+        assertEquals(18.5f, localFresh.recommendedZoom, 0.001f)
+    }
+
+    @Test
+    fun formatFixAgeLabel_formatsMinutesCleanly() {
+        assertEquals("< 1 min", LocationAccuracyPolicy.formatFixAgeLabel(0L))
+        assertEquals("< 1 min", LocationAccuracyPolicy.formatFixAgeLabel(45_000L))
+        assertEquals("5 min", LocationAccuracyPolicy.formatFixAgeLabel(5 * 60_000L))
+        assertEquals("< 1 min", LocationAccuracyPolicy.formatFixAgeLabel(-5_000L))
+    }
 }
