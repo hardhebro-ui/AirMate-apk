@@ -54,6 +54,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -87,10 +88,12 @@ import com.example.common.SampleDataBadge
 import com.example.events.EditEventSheet
 import com.example.location.LocationFetchResult
 import com.example.location.LocationHelper
+import com.example.location.LocationPermissionLevel
 import com.example.models.MapMarkerItem
 import com.example.ui.theme.LocalSaathColors
 import com.example.ui.theme.SaathCoral
 import com.example.ui.theme.SunsetMagenta
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 @Composable
@@ -117,6 +120,9 @@ fun MapHomeScreen(
     var locationHintMessage by remember { mutableStateOf<String?>(null) }
     var showEnablePermissionButton by remember { mutableStateOf(false) }
     var recenterTrigger by remember { mutableIntStateOf(0) }
+    var recenterRequest by remember { mutableStateOf<MyLocationCameraRequest?>(null) }
+    var isLocating by remember { mutableStateOf(false) }
+    var activeLocationJob by remember { mutableStateOf<Job?>(null) }
     var emptyOverlayDismissed by remember { mutableStateOf(false) }
     val mapsConfigured = remember { hasValidMapsApiKey() }
 
@@ -132,26 +138,68 @@ fun MapHomeScreen(
         emptyOverlayDismissed = false
     }
 
-    suspend fun refreshLocation(recenterOnSuccess: Boolean) {
-        val result = LocationHelper.fetchCoarseLocationResult(context)
-        viewModel.onLocationResult(result)
-        when (result) {
-            is LocationFetchResult.Success -> {
-                locationHintMessage = null
-                showEnablePermissionButton = false
-                if (recenterOnSuccess) recenterTrigger++
-            }
-            LocationFetchResult.PermissionDenied -> {
-                locationHintMessage = "Using approximate preview area. Enable location to discover nearby."
-                showEnablePermissionButton = true
-            }
-            LocationFetchResult.LocationDisabled -> {
-                locationHintMessage = "Device location is turned off. Turn on Location services for nearby discovery."
-                showEnablePermissionButton = false
-            }
-            LocationFetchResult.Unavailable -> {
-                locationHintMessage = "Couldn't get a location fix yet. Using preview area — tap Locate to retry."
-                showEnablePermissionButton = false
+    fun triggerLocationRefresh(recenterOnSuccess: Boolean, requireFreshFix: Boolean) {
+        // Prevent rapid repeated taps from spawning competing GPS requests or camera animations.
+        if (requireFreshFix && activeLocationJob?.isActive == true) return
+        if (!requireFreshFix && activeLocationJob?.isActive == true) return
+        activeLocationJob = scope.launch {
+            isLocating = requireFreshFix
+            try {
+                val result = LocationHelper.fetchCoarseLocationResult(
+                    context = context,
+                    requireFreshFix = requireFreshFix
+                )
+                viewModel.onLocationResult(result)
+                when (result) {
+                    is LocationFetchResult.Success -> {
+                        val localFix = result.localDevice
+                        when {
+                            localFix?.permissionLevel == LocationPermissionLevel.APPROXIMATE -> {
+                                locationHintMessage = "Approximate location is enabled. Street-level zoom requires Precise location in Android settings."
+                                showEnablePermissionButton = false
+                            }
+                            localFix?.isLowAccuracy == true && requireFreshFix -> {
+                                val accLabel = localFix.accuracyMeters?.let { "±${it.toInt()} m" } ?: "low accuracy"
+                                locationHintMessage = "Location fix is approximate right now ($accLabel). Move near a window or outdoors and tap Locate again."
+                                showEnablePermissionButton = false
+                            }
+                            else -> {
+                                locationHintMessage = null
+                                showEnablePermissionButton = false
+                            }
+                        }
+                        if (recenterOnSuccess) {
+                            val nextId = recenterTrigger + 1
+                            recenterRequest = MyLocationCameraRequest(
+                                requestId = nextId,
+                                targetLat = localFix?.lat ?: result.location.lat,
+                                targetLng = localFix?.lng ?: result.location.lng,
+                                zoom = localFix?.recommendedZoom
+                                    ?: com.example.location.LocationAccuracyPolicy.DEFAULT_DISCOVERY_ZOOM
+                            )
+                            recenterTrigger = nextId
+                        }
+                    }
+                    LocationFetchResult.PermissionDenied -> {
+                        locationHintMessage = "Using approximate preview area. Enable location to discover nearby."
+                        showEnablePermissionButton = true
+                    }
+                    LocationFetchResult.LocationDisabled -> {
+                        locationHintMessage = "Device location is turned off. Turn on Location services for nearby discovery."
+                        showEnablePermissionButton = false
+                    }
+                    LocationFetchResult.Unavailable -> {
+                        locationHintMessage = if (requireFreshFix) {
+                            "Couldn't get a fresh location fix yet. Check GPS signal and tap Locate to retry."
+                        } else {
+                            "Couldn't get a location fix yet. Using preview area — tap Locate to retry."
+                        }
+                        showEnablePermissionButton = false
+                    }
+                }
+            } finally {
+                isLocating = false
+                activeLocationJob = null
             }
         }
     }
@@ -161,7 +209,7 @@ fun MapHomeScreen(
     ) { grants ->
         val granted = grants.values.any { it }
         if (granted) {
-            scope.launch { refreshLocation(recenterOnSuccess = true) }
+            triggerLocationRefresh(recenterOnSuccess = true, requireFreshFix = true)
         } else {
             locationHintMessage = "Using approximate preview area. Enable location to discover nearby."
             showEnablePermissionButton = true
@@ -171,7 +219,7 @@ fun MapHomeScreen(
 
     LaunchedEffect(Unit) {
         if (LocationHelper.hasLocationPermission(context)) {
-            refreshLocation(recenterOnSuccess = false)
+            triggerLocationRefresh(recenterOnSuccess = false, requireFreshFix = false)
         } else {
             locationHintMessage = "Using approximate preview area. Enable location so you and nearby users see each other's events."
             showEnablePermissionButton = true
@@ -184,7 +232,7 @@ fun MapHomeScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.retryDiscoveryIfErrored()
                 if (LocationHelper.hasLocationPermission(context)) {
-                    scope.launch { refreshLocation(recenterOnSuccess = false) }
+                    triggerLocationRefresh(recenterOnSuccess = false, requireFreshFix = false)
                 } else {
                     locationHintMessage = "Using approximate preview area. Enable location so you and nearby users see each other's events."
                     showEnablePermissionButton = true
@@ -193,7 +241,10 @@ fun MapHomeScreen(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            activeLocationJob?.cancel()
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     LaunchedEffect(state.statusMessage) {
@@ -242,10 +293,15 @@ fun MapHomeScreen(
                             markers = state.markers,
                             centerLat = state.centerLat,
                             centerLng = state.centerLng,
+                            localDeviceLocation = state.localDeviceLocation,
                             distanceFilter = state.distanceFilter,
                             hasLocationPermission = state.locationPermissionGranted,
                             isUsingFallbackLocation = state.isUsingFallbackLocation,
                             recenterTrigger = recenterTrigger,
+                            recenterRequest = recenterRequest,
+                            selectedPlace = state.selectedPlace,
+                            placeCameraRequest = state.placeCameraRequest,
+                            onViewportBoundsChanged = { viewModel.onMapViewportBoundsChanged(it) },
                             onMarkerClick = { viewModel.selectMarker(it) }
                         )
                     } else {
@@ -261,7 +317,7 @@ fun MapHomeScreen(
                         )
                     }
 
-                    if (!state.isLoading && state.markers.isEmpty() && !emptyOverlayDismissed) {
+                    if (!state.isLoading && state.markers.isEmpty() && !emptyOverlayDismissed && state.selectedPlace == null) {
                         Surface(
                             modifier = Modifier
                                 .align(Alignment.Center)
@@ -420,7 +476,7 @@ fun MapHomeScreen(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = state.searchQuery.ifBlank { "Find people, events and activities" },
+                                text = state.searchQuery.ifBlank { "Search events, people & places" },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (state.searchQuery.isBlank()) {
                                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -428,6 +484,7 @@ fun MapHomeScreen(
                                     MaterialTheme.colorScheme.onSurface
                                 },
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
                             if (state.searchQuery.isNotBlank()) {
@@ -436,8 +493,10 @@ fun MapHomeScreen(
                                     contentDescription = "Clear search",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier
-                                        .size(16.dp)
-                                        .clickable { viewModel.updateSearchQuery("") }
+                                        .minimumInteractiveComponentSize()
+                                        .size(18.dp)
+                                        .clickable { viewModel.clearSearch() }
+                                        .testTag("map_search_bar_clear_button")
                                 )
                             }
                         }
@@ -714,6 +773,21 @@ fun MapHomeScreen(
             }
         }
 
+        // Selected Google Maps Place Info Card (distinct from AirMate events; never written to Firestore)
+        AnimatedVisibility(
+            visible = !state.isListMode && state.selectedPlace != null,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 14.dp, end = 88.dp, bottom = 20.dp)
+        ) {
+            state.selectedPlace?.let { place ->
+                SelectedPlaceCard(
+                    place = place,
+                    onDismiss = { viewModel.clearSelectedPlace() }
+                )
+            }
+        }
+
         // Right-side Floating Map Controls: Map/List Toggle & Current Location
         Column(
             modifier = Modifier
@@ -725,8 +799,9 @@ fun MapHomeScreen(
             if (!state.isListMode) {
                 SmallFloatingActionButton(
                     onClick = {
+                        if (isLocating) return@SmallFloatingActionButton
                         if (LocationHelper.hasLocationPermission(context)) {
-                            scope.launch { refreshLocation(recenterOnSuccess = true) }
+                            triggerLocationRefresh(recenterOnSuccess = true, requireFreshFix = true)
                         } else {
                             locationLauncher.launch(
                                 arrayOf(
@@ -740,7 +815,15 @@ fun MapHomeScreen(
                     contentColor = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.testTag("map_locate_button")
                 ) {
-                    Icon(Icons.Rounded.MyLocation, contentDescription = "Center on current location")
+                    if (isLocating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    } else {
+                        Icon(Icons.Rounded.MyLocation, contentDescription = "Center on current location")
+                    }
                 }
             }
             FloatingActionButton(
@@ -784,6 +867,7 @@ fun MapHomeScreen(
                 invitations = state.eventInvitations,
                 comments = state.eventComments,
                 commentsLoading = state.commentsLoading,
+                commentsHasMore = state.commentsHasMore,
                 commentsError = state.commentsError,
                 isActionInProgress = state.isActionInProgress,
                 onDismiss = {
@@ -805,6 +889,7 @@ fun MapHomeScreen(
                     viewModel.respondToEventAttendee(marker.event.id, attendeeUid, approve = false)
                 },
                 onEditEventClick = { showEditEventSheet = true },
+                onStartEventConfirm = { viewModel.startEvent(marker.event) },
                 onCancelEventConfirm = { viewModel.cancelEvent(marker.event) },
                 onCompleteEventConfirm = { viewModel.completeEvent(marker.event) },
                 onInviteByUsername = { username ->
@@ -816,12 +901,16 @@ fun MapHomeScreen(
                 onAddComment = { text ->
                     viewModel.addEventComment(marker.event.id, currentUserDisplayName, text)
                 },
-                onEditComment = { commentId, text ->
-                    viewModel.updateEventComment(marker.event.id, commentId, text)
+                onPublishMemory = { text ->
+                    viewModel.publishEventMemory(marker.event, currentUserDisplayName, text)
                 },
-                onDeleteComment = { commentId ->
-                    viewModel.deleteEventComment(marker.event.id, commentId)
+                onEditComment = { commentId, text, isMemory ->
+                    viewModel.updateEventComment(marker.event.id, commentId, text, isMemory)
                 },
+                onDeleteComment = { commentId, isMemory ->
+                    viewModel.deleteEventComment(marker.event.id, commentId, isMemory)
+                },
+                onLoadMoreComments = { viewModel.loadMoreEventComments() },
                 onReportWithReason = { reason ->
                     viewModel.submitReport("EVENT", marker.event.id, reason)
                     viewModel.selectMarker(null)
@@ -935,8 +1024,19 @@ fun MapHomeScreen(
     if (showSearchSheet) {
         SearchOverlaySheet(
             query = state.searchQuery,
-            resultCount = state.markers.size,
+            airMateMarkers = state.markers,
+            placesState = state.placesSearchState,
             onQueryChange = { viewModel.updateSearchQuery(it) },
+            onClearQuery = { viewModel.clearSearch() },
+            onSelectAirMateMarker = { marker ->
+                showSearchSheet = false
+                viewModel.selectMarker(marker)
+            },
+            onSelectPlaceSuggestion = { suggestion ->
+                viewModel.selectPlaceSuggestion(suggestion) {
+                    showSearchSheet = false
+                }
+            },
             onDismiss = { showSearchSheet = false }
         )
     }

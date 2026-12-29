@@ -1,13 +1,15 @@
 package com.example.profile
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.common.Base64ImageHelper
 import com.example.common.EncodedImage
 import com.example.common.friendlyFirestoreErrorMessage
 import com.example.domain.AvailabilityDuration
+import com.example.domain.EventInteractionPolicy
 import com.example.domain.MeetingStatus
 import com.example.domain.MeetupLifecycle
 import com.example.feed.FeedLogic
@@ -23,6 +25,7 @@ import com.example.repositories.InboxRepository
 import com.example.repositories.UserRepository
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -63,6 +66,8 @@ data class ProfileUiState(
     val memoryEvents: List<SocialEvent> = emptyList(),
     val isLoadingMemories: Boolean = false,
     val memoriesLoaded: Boolean = false,
+    val memoriesHasMore: Boolean = false,
+    val memoriesError: String? = null,
     val isUpdatingPhoto: Boolean = false,
     val isSavingProfile: Boolean = false,
     val isUpdatingPrivacy: Boolean = false,
@@ -89,34 +94,30 @@ class ProfileViewModel(
     private val _verifiedFriendsCount = MutableStateFlow(0)
     private val _completedMeetupsCount = MutableStateFlow(0)
     private val _blockedUsers = MutableStateFlow<List<BlockedUser>>(emptyList())
-    private val _profileBitmap = MutableStateFlow<Bitmap?>(Base64ImageHelper.getCachedProfileBitmap(currentUserId))
-    private val _pendingPreviewImage = MutableStateFlow<EncodedImage?>(null)
-    private val _pendingPreviewBitmap = MutableStateFlow<Bitmap?>(null)
+    private val photoController = ProfilePhotoUploadController(
+        imageStore = userRepository,
+        currentUserId = currentUserId,
+        scope = viewModelScope
+    )
     private val _hostedEvents = MutableStateFlow<List<SocialEvent>>(emptyList())
     private val _myPosts = MutableStateFlow<List<SocialPost>>(emptyList())
     private val _isPostsLoaded = MutableStateFlow(false)
     private val _postsError = MutableStateFlow<String?>(null)
     private val _deletingPostId = MutableStateFlow<String?>(null)
     private val _joinedEvents = MutableStateFlow<List<SocialEvent>>(emptyList())
+    private val _publishedMemories = MutableStateFlow<List<EventMemory>>(emptyList())
+    private val _memoriesHasMore = MutableStateFlow(false)
+    private val _memoriesError = MutableStateFlow<String?>(null)
     private val _isLoadingMemories = MutableStateFlow(false)
     private val _memoriesLoaded = MutableStateFlow(false)
-    private val _isUpdatingPhoto = MutableStateFlow(false)
     private val _isSavingProfile = MutableStateFlow(false)
     private val _isUpdatingPrivacy = MutableStateFlow(false)
-    private val _photoStatusMessage = MutableStateFlow<String?>(null)
-    private val _photoError = MutableStateFlow<String?>(null)
 
+    private var memoriesStreamJob: Job? = null
+    private var memoriesLimit: Long = DEFAULT_MEMORIES_PAGE_SIZE
     private var lastCheckedCandidateIds: Set<String> = emptySet()
 
-    private val _photoState = combine(
-        _profileBitmap,
-        _isUpdatingPhoto,
-        _photoStatusMessage,
-        _photoError,
-        combine(_pendingPreviewImage, _pendingPreviewBitmap) { enc, bmp -> enc to bmp }
-    ) { bmp, updating, msg, err, pending ->
-        PhotoState(bmp, updating, msg, err, pending.first, pending.second)
-    }
+    private val _photoState = photoController.state
 
     private val _socialState = combine(
         _verifiedFriendsCount,
@@ -137,23 +138,34 @@ class ProfileViewModel(
         MetaProfileBundle(pub, loaded, saving, updatingPrivacy)
     }
 
+    private val _publishedMemoriesBundle = combine(
+        _publishedMemories,
+        _memoriesHasMore,
+        _memoriesError
+    ) { list, hasMore, err ->
+        Triple(list, hasMore, err)
+    }
+
     private val _contentState = combine(
         _myPosts,
         _isPostsLoaded,
         _postsError,
         _deletingPostId,
-        combine(_joinedEvents, _isLoadingMemories, _memoriesLoaded) { joined, loading, loaded ->
-            Triple(joined, loading, loaded)
+        combine(_joinedEvents, _isLoadingMemories, _memoriesLoaded, _publishedMemoriesBundle) { joined, loading, loaded, pub ->
+            MemoriesProfileBundle(joined, loading, loaded, pub.first, pub.second, pub.third)
         }
-    ) { posts, postsLoaded, postsErr, deletingId, memTriple ->
+    ) { posts, postsLoaded, postsErr, deletingId, mem ->
         ContentProfileBundle(
             myPosts = FeedLogic.mergeAndSortPosts(posts),
             isPostsLoaded = postsLoaded,
             postsError = postsErr,
             deletingPostId = deletingId,
-            joinedEvents = memTriple.first,
-            isLoadingMemories = memTriple.second,
-            memoriesLoaded = memTriple.third
+            joinedEvents = mem.joinedEvents,
+            isLoadingMemories = mem.isLoadingMemories,
+            memoriesLoaded = mem.memoriesLoaded,
+            publishedMemories = mem.publishedMemories,
+            memoriesHasMore = mem.memoriesHasMore,
+            memoriesError = mem.memoriesError
         )
     }
 
@@ -177,10 +189,10 @@ class ProfileViewModel(
             nowMillis = social.nowMillis
         )
         val remaining = if (isActive) MeetupLifecycle.remainingMinutes(expMillis, social.nowMillis) else 0L
-        val combinedMemories = (base.hostedEvents + content.joinedEvents)
-            .filter { it.id.isNotBlank() }
-            .distinctBy { it.id }
-            .sortedByDescending { it.startTimestamp?.toDate()?.time ?: it.startTimeMillis ?: it.createdAt?.toDate()?.time ?: 0L }
+        val startedMemoryEvents = EventInteractionPolicy.filterStartedEventsForMemories(
+            events = base.hostedEvents + content.joinedEvents,
+            nowMillis = social.nowMillis
+        )
 
         ProfileUiState(
             account = base.account,
@@ -194,24 +206,27 @@ class ProfileViewModel(
             verifiedFriendsCount = social.verifiedFriendsCount,
             completedMeetupsCount = social.completedMeetupsCount,
             blockedUsers = social.blockedUsers,
-            profileBitmap = base.photo.bitmap,
-            pendingPreviewImage = base.photo.pendingEncoded,
-            pendingPreviewBitmap = base.photo.pendingBitmap,
+            profileBitmap = base.photo.profileBitmap,
+            pendingPreviewImage = base.photo.pendingPreviewImage,
+            pendingPreviewBitmap = base.photo.pendingPreviewBitmap,
             hostedEvents = base.hostedEvents,
             myPosts = content.myPosts,
             isPostsLoaded = content.isPostsLoaded,
             postsError = content.postsError,
             deletingPostId = content.deletingPostId,
             joinedEvents = content.joinedEvents,
-            memoryEvents = combinedMemories,
+            memoryEvents = startedMemoryEvents,
             isLoadingMemories = content.isLoadingMemories,
             memoriesLoaded = content.memoriesLoaded,
-            isUpdatingPhoto = base.photo.isUpdating,
+            memoriesHasMore = content.memoriesHasMore,
+            memoriesError = content.memoriesError,
+            isUpdatingPhoto = base.photo.isUpdatingPhoto,
             isSavingProfile = meta.isSavingProfile,
             isUpdatingPrivacy = meta.isUpdatingPrivacy,
-            photoStatusMessage = base.photo.statusMessage,
-            photoError = base.photo.error,
-            selectedTab = base.selectedTab
+            photoStatusMessage = base.photo.photoStatusMessage,
+            photoError = base.photo.photoError,
+            selectedTab = base.selectedTab,
+            memories = content.publishedMemories
         )
     }.stateIn(
         scope = viewModelScope,
@@ -309,101 +324,79 @@ class ProfileViewModel(
                 _nowMillis.value = System.currentTimeMillis()
             }
         }
-        loadProfileImage()
+        subscribeToPublishedMemories(memoriesLimit)
+        loadProfileImage(forceRefresh = true)
+    }
+
+    private fun subscribeToPublishedMemories(limit: Long) {
+        if (currentUserId.isBlank()) return
+        memoriesStreamJob?.cancel()
+        memoriesStreamJob = viewModelScope.launch {
+            discoveryRepository.observeMyEventMemories(currentUserId, limit)
+                .catch { error ->
+                    val fs = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fs == null && error is CancellationException) throw error
+                    Log.w("ProfileVM", "Error observing published memories", fs ?: error)
+                    _memoriesError.value = "Could not load your published memories right now."
+                }
+                .collect { page ->
+                    _publishedMemories.value = page.memories
+                    _memoriesHasMore.value = page.hasMore
+                    _memoriesError.value = null
+                }
+        }
+    }
+
+    fun loadMoreMemories() {
+        if (!_memoriesHasMore.value) return
+        memoriesLimit = (memoriesLimit + DEFAULT_MEMORIES_PAGE_SIZE).coerceAtMost(300L)
+        subscribeToPublishedMemories(memoriesLimit)
+    }
+
+    fun clearMemoriesError() {
+        _memoriesError.value = null
     }
 
     fun loadProfileImage(forceRefresh: Boolean = false) {
-        viewModelScope.launch {
-            val result = userRepository.getProfileImageBitmap(currentUserId, forceRefresh)
-            result.onSuccess { bmp -> _profileBitmap.value = bmp }
-        }
+        photoController.loadProfileImage(forceRefresh)
+    }
+
+    fun processAndStageProfilePhoto(appContext: Context, uri: Uri) {
+        photoController.processAndStagePhoto(appContext, uri)
     }
 
     fun setProcessingPhoto(processing: Boolean) {
-        _isUpdatingPhoto.value = processing
-        if (processing) _photoError.value = null
+        photoController.setProcessingPhoto(processing)
     }
 
     fun stageProfileImagePreview(encoded: EncodedImage) {
-        val preview = Base64ImageHelper.decodeBase64ToBitmap(
-            encoded.imageBase64,
-            Base64ImageHelper.PROFILE_MAX_BYTES
-        )
-        _isUpdatingPhoto.value = false
-        if (preview == null) {
-            _photoError.value = "Could not preview the selected image. Please try another photo."
-            return
-        }
-        _pendingPreviewImage.value = encoded
-        _pendingPreviewBitmap.value = preview
-        _photoError.value = null
+        photoController.stageEncodedPreview(encoded)
     }
 
     fun discardStagedImage() {
-        _pendingPreviewImage.value = null
-        _pendingPreviewBitmap.value = null
+        photoController.discardStagedImage()
     }
 
     fun confirmSaveStagedImage() {
-        val encoded = _pendingPreviewImage.value ?: return
-        uploadProfileImage(encoded)
+        photoController.confirmSaveStagedImage()
     }
 
+    fun retryStagedPhotoUpload(): Boolean = photoController.retryStagedUpload()
+
     fun uploadProfileImage(encoded: EncodedImage) {
-        if (_isUpdatingPhoto.value) return
-        viewModelScope.launch {
-            _isUpdatingPhoto.value = true
-            _photoError.value = null
-            val result = userRepository.saveProfileImage(currentUserId, encoded)
-            _isUpdatingPhoto.value = false
-            result.fold(
-                onSuccess = { bmp ->
-                    _profileBitmap.value = bmp
-                    _pendingPreviewImage.value = null
-                    _pendingPreviewBitmap.value = null
-                    _photoStatusMessage.value = "Profile photo saved (${Base64ImageHelper.formatKb(encoded.byteSize)})."
-                },
-                onFailure = { err ->
-                    _photoError.value = friendlyFirestoreErrorMessage(
-                        err,
-                        "Could not upload profile photo. Your previous photo was kept."
-                    )
-                }
-            )
-        }
+        photoController.uploadProfileImage(encoded)
     }
 
     fun setPhotoError(message: String) {
-        _isUpdatingPhoto.value = false
-        _photoError.value = message
+        photoController.setPhotoError(message)
     }
 
     fun setStatusMessage(message: String) {
-        _photoStatusMessage.value = message
+        photoController.setStatusMessage(message)
     }
 
     fun deleteProfileImage() {
-        if (_isUpdatingPhoto.value) return
-        viewModelScope.launch {
-            _isUpdatingPhoto.value = true
-            _photoError.value = null
-            val result = userRepository.deleteProfileImage(currentUserId)
-            _isUpdatingPhoto.value = false
-            result.fold(
-                onSuccess = {
-                    _profileBitmap.value = null
-                    _pendingPreviewImage.value = null
-                    _pendingPreviewBitmap.value = null
-                    _photoStatusMessage.value = "Profile photo removed."
-                },
-                onFailure = { err ->
-                    _photoError.value = friendlyFirestoreErrorMessage(
-                        err,
-                        "Could not remove profile photo."
-                    )
-                }
-            )
-        }
+        photoController.deleteProfileImage()
     }
 
     fun updateProfileDetails(
@@ -416,7 +409,7 @@ class ProfileViewModel(
         if (_isSavingProfile.value) return
         viewModelScope.launch {
             _isSavingProfile.value = true
-            _photoError.value = null
+            photoController.clearMessages()
             val result = userRepository.updateProfileDetails(
                 uid = currentUserId,
                 displayName = displayName,
@@ -427,13 +420,12 @@ class ProfileViewModel(
             _isSavingProfile.value = false
             result.fold(
                 onSuccess = {
-                    _photoStatusMessage.value = "Profile updated."
+                    photoController.setStatusMessage("Profile updated.")
                     onSuccess()
                 },
                 onFailure = { err ->
-                    _photoError.value = friendlyFirestoreErrorMessage(
-                        err,
-                        "Could not update your profile."
+                    photoController.setPhotoError(
+                        friendlyFirestoreErrorMessage(err, "Could not update your profile.")
                     )
                 }
             )
@@ -444,21 +436,22 @@ class ProfileViewModel(
         if (_isUpdatingPrivacy.value) return
         viewModelScope.launch {
             _isUpdatingPrivacy.value = true
-            _photoError.value = null
+            photoController.clearMessages()
             val result = userRepository.updateDiscoverable(currentUserId, discoverable)
             _isUpdatingPrivacy.value = false
             result.fold(
                 onSuccess = {
-                    _photoStatusMessage.value = if (discoverable) {
-                        "Your profile is now discoverable."
-                    } else {
-                        "Your profile is hidden from public discovery."
-                    }
+                    photoController.setStatusMessage(
+                        if (discoverable) {
+                            "Your profile is now discoverable."
+                        } else {
+                            "Your profile is hidden from public discovery."
+                        }
+                    )
                 },
                 onFailure = { err ->
-                    _photoError.value = friendlyFirestoreErrorMessage(
-                        err,
-                        "Could not update discovery visibility."
+                    photoController.setPhotoError(
+                        friendlyFirestoreErrorMessage(err, "Could not update discovery visibility.")
                     )
                 }
             )
@@ -466,8 +459,7 @@ class ProfileViewModel(
     }
 
     fun clearPhotoMessages() {
-        _photoStatusMessage.value = null
-        _photoError.value = null
+        photoController.clearMessages()
     }
 
     fun clearPostsError() {
@@ -486,15 +478,15 @@ class ProfileViewModel(
         if (postId.isBlank() || _deletingPostId.value != null) return
         viewModelScope.launch {
             _deletingPostId.value = postId
-            _photoError.value = null
+            photoController.clearMessages()
             val res = discoveryRepository.deletePost(postId)
             _deletingPostId.value = null
             res.fold(
                 onSuccess = {
-                    _photoStatusMessage.value = "Post deleted."
+                    photoController.setStatusMessage("Post deleted.")
                 },
                 onFailure = { err ->
-                    _photoError.value = friendlyFirestoreErrorMessage(err, "Could not delete post.")
+                    photoController.setPhotoError(friendlyFirestoreErrorMessage(err, "Could not delete post."))
                 }
             )
         }
@@ -590,18 +582,19 @@ class ProfileViewModel(
             result.fold(
                 onSuccess = {
                     if (showSuccessMessage) {
-                        _photoStatusMessage.value = if (optedIn) {
-                            "Available Now updated for ${duration.label}."
-                        } else {
-                            "Availability saved and hidden."
-                        }
+                        photoController.setStatusMessage(
+                            if (optedIn) {
+                                "Available Now updated for ${duration.label}."
+                            } else {
+                                "Availability saved and hidden."
+                            }
+                        )
                     }
                     onSuccess()
                 },
                 onFailure = { err ->
-                    _photoError.value = friendlyFirestoreErrorMessage(
-                        err,
-                        "Could not update availability."
+                    photoController.setPhotoError(
+                        friendlyFirestoreErrorMessage(err, "Could not update availability.")
                     )
                 }
             )
@@ -611,22 +604,18 @@ class ProfileViewModel(
     fun unblockUser(targetUid: String) {
         viewModelScope.launch {
             val result = userRepository.unblockUser(targetUid)
-            _photoStatusMessage.value = if (result.isSuccess) "User unblocked."
-            else result.exceptionOrNull()?.let {
-                friendlyFirestoreErrorMessage(it, "Could not unblock user.")
-            } ?: "Could not unblock user."
+            if (result.isSuccess) {
+                photoController.setStatusMessage("User unblocked.")
+            } else {
+                photoController.setPhotoError(
+                    result.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not unblock user.")
+                    } ?: "Could not unblock user."
+                )
+            }
         }
     }
 }
-
-private data class PhotoState(
-    val bitmap: Bitmap?,
-    val isUpdating: Boolean,
-    val statusMessage: String?,
-    val error: String?,
-    val pendingEncoded: EncodedImage?,
-    val pendingBitmap: Bitmap?
-)
 
 private data class SocialProfileBundle(
     val verifiedFriendsCount: Int,
@@ -648,7 +637,16 @@ private data class BaseProfileBundle(
     val availability: UserAvailability?,
     val selectedTab: ProfileTab,
     val hostedEvents: List<SocialEvent>,
-    val photo: PhotoState
+    val photo: ProfilePhotoUiState
+)
+
+private data class MemoriesProfileBundle(
+    val joinedEvents: List<SocialEvent>,
+    val isLoadingMemories: Boolean,
+    val memoriesLoaded: Boolean,
+    val publishedMemories: List<EventMemory>,
+    val memoriesHasMore: Boolean,
+    val memoriesError: String?
 )
 
 private data class ContentProfileBundle(
@@ -658,5 +656,10 @@ private data class ContentProfileBundle(
     val deletingPostId: String?,
     val joinedEvents: List<SocialEvent>,
     val isLoadingMemories: Boolean,
-    val memoriesLoaded: Boolean
+    val memoriesLoaded: Boolean,
+    val publishedMemories: List<EventMemory>,
+    val memoriesHasMore: Boolean,
+    val memoriesError: String?
 )
+
+private const val DEFAULT_MEMORIES_PAGE_SIZE = 30L

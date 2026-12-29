@@ -1,5 +1,6 @@
 package com.example.profile
 
+import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Event
 import androidx.compose.material.icons.rounded.LocationOn
@@ -72,7 +74,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.activities.EventListCard
 import com.example.common.Base64ImageHelper
 import com.example.common.EmptyStateCard
+import com.example.common.EventDateTimeFormatter
 import com.example.common.ErrorBanner
+import com.example.models.EventMemory
 import com.example.common.SaathAvatar
 import com.example.common.sanitizePublicPhotoUrl
 import com.example.domain.AvailabilityDuration
@@ -120,21 +124,33 @@ fun ProfileScreen(
         }
     }
 
+    val fallbackDocPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.processAndStageProfilePhoto(context.applicationContext, uri)
+        }
+    }
+
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            viewModel.setProcessingPhoto(true)
-            scope.launch {
-                val res = Base64ImageHelper.processProfileImage(context, uri)
-                res.fold(
-                    onSuccess = { encoded -> viewModel.stageProfileImagePreview(encoded) },
-                    onFailure = { err ->
-                        viewModel.setPhotoError(
-                            err.localizedMessage ?: "Could not process selected photo."
-                        )
-                    }
-                )
+            viewModel.processAndStageProfilePhoto(context.applicationContext, uri)
+        }
+    }
+
+    fun launchPhotoSelection() {
+        if (state.isUpdatingPhoto) return
+        try {
+            photoPicker.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        } catch (_: ActivityNotFoundException) {
+            try {
+                fallbackDocPicker.launch(arrayOf("image/*"))
+            } catch (_: ActivityNotFoundException) {
+                viewModel.setPhotoError("No photo picker app is available on this device.")
             }
         }
     }
@@ -216,8 +232,37 @@ fun ProfileScreen(
                     ErrorBanner(
                         message = err,
                         onDismiss = { viewModel.clearPhotoMessages() },
+                        onRetry = {
+                            if (!viewModel.retryStagedPhotoUpload()) {
+                                launchPhotoSelection()
+                            }
+                        },
+                        retryLabel = "Retry",
                         modifier = Modifier.padding(bottom = 10.dp)
                     )
+                }
+                if (state.isUpdatingPhoto && state.pendingPreviewBitmap == null) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                text = "Processing photo…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
                 }
                 state.photoStatusMessage?.let { msg ->
                     Surface(
@@ -286,9 +331,7 @@ fun ProfileScreen(
                                 .size(30.dp)
                                 .clip(CircleShape)
                                 .clickable(enabled = !state.isUpdatingPhoto) {
-                                    photoPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
+                                    launchPhotoSelection()
                                 }
                                 .testTag("profile_change_photo_button"),
                             shape = CircleShape,
@@ -607,7 +650,7 @@ fun ProfileScreen(
             }
             ProfileTab.MEMORIES -> {
                 when {
-                    state.isLoadingMemories && state.memoryEvents.isEmpty() -> {
+                    state.isLoadingMemories && state.memories.isEmpty() && state.memoryEvents.isEmpty() -> {
                         item {
                             Box(
                                 modifier = Modifier
@@ -619,29 +662,92 @@ fun ProfileScreen(
                             }
                         }
                     }
-                    state.memoryEvents.isEmpty() -> {
+                    state.memories.isEmpty() && state.memoryEvents.isEmpty() -> {
                         item {
                             Column(modifier = Modifier.padding(horizontal = 16.dp)) {
+                                state.memoriesError?.let { err ->
+                                    ErrorBanner(message = err, onDismiss = { viewModel.clearMemoriesError() })
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                }
                                 EmptyStateCard(
-                                    icon = Icons.Outlined.ChatBubbleOutline,
-                                    title = "Text-based event memories",
-                                    description = "Event memories are saved as comments inside each event. Join or host an event to start sharing memories."
+                                    icon = Icons.Rounded.AutoAwesome,
+                                    title = "No event memories yet",
+                                    description = "Memories become available once an event you host or join starts. Pre-start comments stay in each event's Pre-Start Conversation."
                                 )
                             }
                         }
                     }
                     else -> {
-                        item {
-                            Text(
-                                text = "Tap an event to view or add text memories",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                            )
+                        state.memoriesError?.let { err ->
+                            item {
+                                Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                                    ErrorBanner(message = err, onDismiss = { viewModel.clearMemoriesError() })
+                                }
+                            }
                         }
-                        items(state.memoryEvents, key = { "memory_${it.id}" }) { event ->
-                            Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                                EventListCard(event = event, onClick = { onOpenEvent(event) })
+                        if (state.memories.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = "Your Published Memories (${state.memories.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                )
+                            }
+                            items(state.memories, key = { "pub_memory_${it.id}" }) { memory ->
+                                val linkedEvent = (state.memoryEvents + state.hostedEvents + state.joinedEvents)
+                                    .firstOrNull { it.id == memory.eventId }
+                                ProfileMemoryCard(
+                                    memory = memory,
+                                    eventTitle = memory.eventTitle?.takeIf { it.isNotBlank() }
+                                        ?: linkedEvent?.title
+                                        ?: "Event",
+                                    onClick = linkedEvent?.let { ev -> { onOpenEvent(ev) } },
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                                )
+                            }
+                            if (state.memoriesHasMore) {
+                                item {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        TextButton(
+                                            onClick = { viewModel.loadMoreMemories() },
+                                            modifier = Modifier.testTag("profile_memories_load_more_button")
+                                        ) {
+                                            Text("Load more memories")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (state.memoryEvents.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = "Started & Past Events (${state.memoryEvents.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(
+                                        start = 16.dp,
+                                        end = 16.dp,
+                                        top = if (state.memories.isNotEmpty()) 14.dp else 4.dp,
+                                        bottom = 2.dp
+                                    )
+                                )
+                                Text(
+                                    text = "Tap an event to view or publish post-start Event Memories.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+                                )
+                            }
+                            items(state.memoryEvents, key = { "memory_${it.id}" }) { event ->
+                                Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                                    EventListCard(event = event, onClick = { onOpenEvent(event) })
+                                }
                             }
                         }
                     }
@@ -650,62 +756,8 @@ fun ProfileScreen(
         }
     }
 
-    // Preview-before-save dialog for profile picture!
-    val pendingBmp = state.pendingPreviewBitmap
-    val pendingEnc = state.pendingPreviewImage
-    if (pendingBmp != null && pendingEnc != null) {
-        AlertDialog(
-            onDismissRequest = { if (!state.isUpdatingPhoto) viewModel.discardStagedImage() },
-            title = { Text("Save profile photo?") },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    SaathAvatar(
-                        initials = displayName.take(2),
-                        bitmap = pendingBmp,
-                        size = 112.dp,
-                        accentColor = SaathTealDark
-                    )
-                    Text(
-                        text = "Compressed JPEG • ${pendingEnc.width}×${pendingEnc.height} px • ${Base64ImageHelper.formatKb(pendingEnc.byteSize)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = !state.isUpdatingPhoto,
-                    onClick = { viewModel.confirmSaveStagedImage() },
-                    modifier = Modifier.testTag("confirm_save_profile_photo")
-                ) {
-                    if (state.isUpdatingPhoto) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("Saving...")
-                    } else {
-                        Text("Save Photo")
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    enabled = !state.isUpdatingPhoto,
-                    onClick = { viewModel.discardStagedImage() }
-                ) {
-                    Text("Cancel")
-                }
-            }
-        )
-    }
+    // Preview-before-save dialog is hosted in SaathAppScaffold so it sits cleanly above Profile,
+    // EditProfileSheet, and SettingsScreen with inline Retry feedback.
 
     if (showDeletePhotoDialog) {
         AlertDialog(
@@ -837,6 +889,74 @@ private fun ProfilePostCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@Composable
+private fun ProfileMemoryCard(
+    memory: EventMemory,
+    eventTitle: String,
+    onClick: (() -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    val clickableModifier = if (onClick != null) {
+        modifier.clickable(onClick = onClick)
+    } else {
+        modifier
+    }
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = clickableModifier
+            .fillMaxWidth()
+            .testTag("profile_memory_card_${memory.id}")
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = eventTitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Text(
+                    text = EventDateTimeFormatter.formatCommentTimestamp(memory.createdAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = memory.caption,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (memory.visibility == "PRIVATE") {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Private event memory",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }

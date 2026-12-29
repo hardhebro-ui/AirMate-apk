@@ -58,6 +58,10 @@ object FcmTokenManager {
         _syncStatus.value = FcmSyncStatus.Idle
     }
 
+    fun resetLocalState() {
+        resetThrottle()
+    }
+
     /**
      * Fetches the current device FCM registration token and associates it with the signed-in UID.
      * Safe to call on launch and ON_RESUME: uses a deterministic SHA-256 doc ID per device token

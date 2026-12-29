@@ -13,10 +13,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MailOutline
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -152,40 +154,260 @@ fun HostInvitationsSection(
 }
 
 @Composable
-fun EventCommentsSection(
-    comments: List<EventComment>,
+fun EventMemoriesSection(
+    memories: List<EventComment>,
     isLoading: Boolean,
     errorMessage: String?,
-    canPostComment: Boolean,
+    isEventStarted: Boolean,
+    canPublishMemory: Boolean,
+    unavailableReason: String?,
+    hasMore: Boolean,
     isHost: Boolean,
     currentUserId: String,
     isSubmitting: Boolean,
-    onAddComment: (String) -> Unit,
-    onEditComment: (String, String) -> Unit,
-    onDeleteComment: (String) -> Unit
+    onPublishMemory: (String) -> Unit,
+    onEditMemory: (String, String) -> Unit,
+    onDeleteMemory: (String) -> Unit,
+    onLoadMore: () -> Unit
 ) {
-    var commentText by remember { mutableStateOf("") }
-    var editingComment by remember { mutableStateOf<EventComment?>(null) }
+    var memoryText by remember { mutableStateOf("") }
+    var editingMemory by remember { mutableStateOf<EventComment?>(null) }
     var editDraft by remember { mutableStateOf("") }
     var deleteConfirmId by remember { mutableStateOf<String?>(null) }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("event_memories_section")
+    ) {
         HorizontalDivider()
         Spacer(modifier = Modifier.height(12.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Icon(Icons.Outlined.ChatBubbleOutline, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+            Icon(
+                imageVector = Icons.Rounded.AutoAwesome,
+                contentDescription = null,
+                tint = if (isEventStarted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
             Text(
-                text = "Memories & Comments (${comments.size})",
+                text = "Event Memories (${memories.size})",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "Share text-based memories and updates from this event.",
+            text = if (isEventStarted) {
+                "Share experiences and highlights from this event."
+            } else {
+                "Memories become available once the event starts."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (!isEventStarted) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("event_memories_locked_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Schedule,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = unavailableReason ?: "Memories become available once the event starts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        } else if (canPublishMemory) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = memoryText,
+                    onValueChange = { memoryText = it.take(500) },
+                    label = { Text("Publish a memory...") },
+                    maxLines = 3,
+                    supportingText = { Text("${memoryText.length}/500") },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("event_memory_input")
+                )
+                Button(
+                    enabled = !isSubmitting && memoryText.trim().isNotEmpty(),
+                    onClick = {
+                        val toSend = memoryText.trim()
+                        memoryText = ""
+                        onPublishMemory(toSend)
+                    },
+                    modifier = Modifier.testTag("event_memory_publish_button")
+                ) {
+                    if (isSubmitting) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.AutoMirrored.Rounded.Send, "Publish memory", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+        } else {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+            ) {
+                Text(
+                    text = unavailableReason ?: "Only the host and approved attendees can publish memories.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+
+        if (isEventStarted || memories.isNotEmpty()) {
+            when {
+                isLoading -> EventNotesLoadingRow("Loading memories...")
+                errorMessage != null -> Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+                memories.isEmpty() -> Text(
+                    text = "No memories published yet. Be the first to share a highlight!",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 6.dp)
+                )
+                else -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        memories.forEach { memory ->
+                            EventNoteCard(
+                                entry = memory,
+                                isMemory = true,
+                                isOwn = memory.authorId == currentUserId,
+                                canDelete = memory.authorId == currentUserId || isHost,
+                                isSubmitting = isSubmitting,
+                                onEdit = {
+                                    editingMemory = memory
+                                    editDraft = memory.text
+                                },
+                                onDelete = { deleteConfirmId = memory.id }
+                            )
+                        }
+                    }
+                    if (hasMore) {
+                        TextButton(
+                            enabled = !isLoading,
+                            onClick = onLoadMore,
+                            modifier = Modifier.testTag("event_memories_load_more_button")
+                        ) {
+                            Text("Load earlier notes")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    editingMemory?.let { target ->
+        EditEventNoteDialog(
+            title = "Edit memory",
+            draft = editDraft,
+            onDraftChange = { editDraft = it },
+            onDismiss = { editingMemory = null },
+            onSave = { updated ->
+                editingMemory = null
+                onEditMemory(target.id, updated)
+            }
+        )
+    }
+
+    deleteConfirmId?.let { targetId ->
+        DeleteEventNoteDialog(
+            title = "Delete memory?",
+            body = "This event memory will be permanently removed.",
+            onDismiss = { deleteConfirmId = null },
+            onConfirm = {
+                deleteConfirmId = null
+                onDeleteMemory(targetId)
+            }
+        )
+    }
+}
+
+@Composable
+fun PreStartConversationSection(
+    comments: List<EventComment>,
+    isLoading: Boolean,
+    errorMessage: String?,
+    isHistorical: Boolean,
+    canPostComment: Boolean,
+    hasMore: Boolean,
+    isHost: Boolean,
+    currentUserId: String,
+    isSubmitting: Boolean,
+    onAddComment: (String) -> Unit,
+    onEditComment: (String, String) -> Unit,
+    onDeleteComment: (String) -> Unit,
+    onLoadMore: () -> Unit
+) {
+    var commentText by remember { mutableStateOf("") }
+    var editingComment by remember { mutableStateOf<EventComment?>(null) }
+    var editDraft by remember { mutableStateOf("") }
+    var deleteConfirmId by remember { mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("pre_start_conversation_section")
+    ) {
+        HorizontalDivider()
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.ChatBubbleOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = "Pre-Start Conversation (${comments.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = if (isHistorical) {
+                "Archived discussion from before the event started. New experiences belong in Event Memories above."
+            } else {
+                "Ask questions, coordinate arrival times, and plan before the event starts."
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -200,10 +422,12 @@ fun EventCommentsSection(
                 OutlinedTextField(
                     value = commentText,
                     onValueChange = { commentText = it.take(500) },
-                    label = { Text("Share a memory or comment...") },
+                    label = { Text("Add a pre-start comment...") },
                     maxLines = 3,
                     supportingText = { Text("${commentText.length}/500") },
-                    modifier = Modifier.weight(1f).testTag("event_comment_input")
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("event_comment_input")
                 )
                 Button(
                     enabled = !isSubmitting && commentText.trim().isNotEmpty(),
@@ -222,14 +446,16 @@ fun EventCommentsSection(
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))
-        } else {
+        } else if (!isHistorical) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
             ) {
                 Text(
-                    text = "Only the host and approved attendees can post comments on this event.",
+                    text = "Only the host and approved attendees can comment before the event starts.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(10.dp)
@@ -238,100 +464,46 @@ fun EventCommentsSection(
         }
 
         when {
-            isLoading -> {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Loading comments...", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            errorMessage != null -> {
-                Text(
-                    text = errorMessage,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-            comments.isEmpty() -> {
-                Text(
-                    text = "No memories shared yet. Be the first to leave a note!",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(vertical = 6.dp)
-                )
-            }
+            isLoading -> EventNotesLoadingRow("Loading conversation...")
+            errorMessage != null -> Text(
+                text = errorMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error
+            )
+            comments.isEmpty() -> Text(
+                text = if (isHistorical) {
+                    "No pre-start conversation messages were posted."
+                } else {
+                    "No messages yet. Ask a question or coordinate arrival times!"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 6.dp)
+            )
             else -> {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     comments.forEach { comment ->
-                        val isOwn = comment.authorId == currentUserId
-                        val canDelete = isOwn || isHost
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = if (isOwn) "${comment.authorName} (You)" else comment.authorName,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                        Text(
-                                            text = EventDateTimeFormatter.formatCommentTimestamp(comment.createdAt),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    Row {
-                                        if (isOwn) {
-                                            IconButton(
-                                                enabled = !isSubmitting,
-                                                onClick = {
-                                                    editingComment = comment
-                                                    editDraft = comment.text
-                                                }
-                                            ) {
-                                                Icon(
-                                                    Icons.Rounded.Edit,
-                                                    contentDescription = "Edit comment",
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                        }
-                                        if (canDelete) {
-                                            IconButton(
-                                                enabled = !isSubmitting,
-                                                onClick = { deleteConfirmId = comment.id }
-                                            ) {
-                                                Icon(
-                                                    Icons.Rounded.DeleteOutline,
-                                                    contentDescription = if (isOwn) "Delete comment" else "Moderate comment",
-                                                    tint = MaterialTheme.colorScheme.error,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(
-                                    text = comment.text,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
-                        }
+                        EventNoteCard(
+                            entry = comment,
+                            isMemory = false,
+                            isOwn = comment.authorId == currentUserId,
+                            canDelete = comment.authorId == currentUserId || isHost,
+                            isSubmitting = isSubmitting,
+                            onEdit = {
+                                editingComment = comment
+                                editDraft = comment.text
+                            },
+                            onDelete = { deleteConfirmId = comment.id }
+                        )
+                    }
+                }
+                if (hasMore) {
+                    TextButton(
+                        enabled = !isLoading,
+                        onClick = onLoadMore,
+                        modifier = Modifier.testTag("pre_start_load_more_button")
+                    ) {
+                        Text("Load more messages")
                     }
                 }
             }
@@ -339,51 +511,178 @@ fun EventCommentsSection(
     }
 
     editingComment?.let { target ->
-        AlertDialog(
-            onDismissRequest = { editingComment = null },
-            title = { Text("Edit comment") },
-            text = {
-                OutlinedTextField(
-                    value = editDraft,
-                    onValueChange = { editDraft = it.take(500) },
-                    minLines = 2,
-                    maxLines = 4,
-                    supportingText = { Text("${editDraft.length}/500") },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = editDraft.trim().isNotEmpty(),
-                    onClick = {
-                        val updated = editDraft.trim()
-                        editingComment = null
-                        onEditComment(target.id, updated)
-                    }
-                ) { Text("Save") }
-            },
-            dismissButton = {
-                TextButton(onClick = { editingComment = null }) { Text("Cancel") }
+        EditEventNoteDialog(
+            title = "Edit comment",
+            draft = editDraft,
+            onDraftChange = { editDraft = it },
+            onDismiss = { editingComment = null },
+            onSave = { updated ->
+                editingComment = null
+                onEditComment(target.id, updated)
             }
         )
     }
 
     deleteConfirmId?.let { targetId ->
-        AlertDialog(
-            onDismissRequest = { deleteConfirmId = null },
-            title = { Text("Delete comment?") },
-            text = { Text("This text memory will be permanently removed.") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        deleteConfirmId = null
-                        onDeleteComment(targetId)
-                    }
-                ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteConfirmId = null }) { Text("Cancel") }
+        DeleteEventNoteDialog(
+            title = "Delete comment?",
+            body = "This pre-start comment will be permanently removed.",
+            onDismiss = { deleteConfirmId = null },
+            onConfirm = {
+                deleteConfirmId = null
+                onDeleteComment(targetId)
             }
         )
     }
+}
+
+@Composable
+private fun EventNotesLoadingRow(label: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(label, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun EventNoteCard(
+    entry: EventComment,
+    isMemory: Boolean,
+    isOwn: Boolean,
+    canDelete: Boolean,
+    isSubmitting: Boolean,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = if (isMemory) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        },
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isOwn) "${entry.authorName} (You)" else entry.authorName,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = EventDateTimeFormatter.formatCommentTimestamp(entry.createdAt),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Row {
+                    if (isOwn) {
+                        IconButton(
+                            enabled = !isSubmitting,
+                            onClick = onEdit
+                        ) {
+                            Icon(
+                                Icons.Rounded.Edit,
+                                contentDescription = if (isMemory) "Edit memory" else "Edit comment",
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    if (canDelete) {
+                        IconButton(
+                            enabled = !isSubmitting,
+                            onClick = onDelete
+                        ) {
+                            Icon(
+                                Icons.Rounded.DeleteOutline,
+                                contentDescription = when {
+                                    isOwn && isMemory -> "Delete memory"
+                                    isOwn -> "Delete comment"
+                                    isMemory -> "Moderate memory"
+                                    else -> "Moderate comment"
+                                },
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = entry.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
+private fun EditEventNoteDialog(
+    title: String,
+    draft: String,
+    onDraftChange: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { onDraftChange(it.take(500)) },
+                minLines = 2,
+                maxLines = 4,
+                supportingText = { Text("${draft.length}/500") },
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            TextButton(
+                enabled = draft.trim().isNotEmpty(),
+                onClick = { onSave(draft.trim()) }
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun DeleteEventNoteDialog(
+    title: String,
+    body: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = { Text(body) },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("Delete", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }

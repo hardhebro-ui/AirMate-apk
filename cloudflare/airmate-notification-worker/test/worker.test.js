@@ -1035,3 +1035,362 @@ test("POST /v1/notifications/test sends self-only rate-limited push and rejects 
   assert.equal(sent.length, 2);
 });
 
+test("EVENT_COMPLETED verifies host and status, rejects EVENT_UPDATED on completed events, and notifies approved attendees once", async () => {
+  const fs = makeFakeFirestore({
+    "events/ev_active": {
+      hostId: "host_1",
+      hostName: "Maya",
+      title: "Sunday Run",
+      status: "ACTIVE",
+    },
+    "events/ev_done": {
+      hostId: "host_1",
+      hostName: "Maya",
+      title: "Sunday Run",
+      status: "COMPLETED",
+    },
+    "events/ev_done/attendees/att_1": { status: "APPROVED" },
+    "events/ev_done/attendees/att_pending": { status: "PENDING" },
+    "users/att_1/fcmTokens/tok_1": { token: "token_att1_valid_1234567890" },
+    "users/att_pending/fcmTokens/tok_p": { token: "token_pending_valid_1234567" },
+  });
+
+  const sent = [];
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async (args) => {
+      const h = args.authorizationHeader || "";
+      return { uid: h.includes("other") ? "not_host" : "host_1" };
+    },
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    fetchFn: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ name: "projects/project-life-1066c/messages/evdone" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const makeReq = (body, token = "host_token") =>
+    new Request("https://worker.example/v1/notifications/dispatch", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+    });
+
+  // Non-host rejected with 403
+  assert.equal(
+    (await handler.fetch(makeReq({ eventType: "EVENT_COMPLETED", sourceIds: { eventId: "ev_done" } }, "other"), makeEnv())).status,
+    403
+  );
+
+  // Active event cannot dispatch EVENT_COMPLETED -> 409
+  assert.equal(
+    (await handler.fetch(makeReq({ eventType: "EVENT_COMPLETED", sourceIds: { eventId: "ev_active" } }), makeEnv())).status,
+    409
+  );
+
+  // Completed event cannot dispatch EVENT_UPDATED -> 409
+  assert.equal(
+    (await handler.fetch(makeReq({ eventType: "EVENT_UPDATED", sourceIds: { eventId: "ev_done" } }), makeEnv())).status,
+    409
+  );
+
+  // Valid host dispatch notifies approved attendee only (not pending attendee or host)
+  const okRes = await handler.fetch(
+    makeReq({ eventType: "EVENT_COMPLETED", sourceIds: { eventId: "ev_done" }, idempotencyKey: "complete_ev_done" }),
+    makeEnv()
+  );
+  assert.equal(okRes.status, 200);
+  const okJson = await okRes.json();
+  assert.equal(okJson.count, 1);
+  assert.equal(okJson.outcomes[0].status, "SENT");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].message.token, "token_att1_valid_1234567890");
+  assert.equal(sent[0].message.data.category, "EVENT_COMPLETED");
+  assert.equal(sent[0].message.data.secondaryId, "COMPLETED");
+  assert.equal(sent[0].message.notification.title, "Event completed");
+
+  // Duplicate dispatch is skipped safely
+  const dupJson = await (
+    await handler.fetch(
+      makeReq({ eventType: "EVENT_COMPLETED", sourceIds: { eventId: "ev_done" }, idempotencyKey: "complete_ev_done" }),
+      makeEnv()
+    )
+  ).json();
+  assert.equal(dupJson.outcomes[0].status, "DUPLICATE_SKIPPED");
+  assert.equal(sent.length, 1);
+});
+
+test("POST /v1/account/cleanup rejects client UID, stale auth_time, and unauthenticated requests", async () => {
+  const fs = makeFakeFirestore();
+  let nowSec = 1_800_000_000;
+  let authClaim = { uid: "alice", authTime: nowSec - 60 };
+  let rejectAuth = false;
+
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => {
+      if (rejectAuth) {
+        const err = new Error("Token expired");
+        err.status = 401;
+        throw err;
+      }
+      return authClaim;
+    },
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    nowProvider: () => new Date(nowSec * 1000),
+  });
+
+  const makeReq = (body, method = "POST") =>
+    new Request("https://worker.example.com/v1/account/cleanup", {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer valid_token",
+      },
+      body: method === "POST" ? JSON.stringify(body) : undefined,
+    });
+
+  // Wrong HTTP method rejected
+  assert.equal((await handler.fetch(makeReq({}, "GET"), makeEnv())).status, 405);
+
+  // Client-supplied UID or path strictly rejected (never trusted)
+  assert.equal((await handler.fetch(makeReq({ uid: "bob" }), makeEnv())).status, 400);
+  assert.equal((await handler.fetch(makeReq({ userId: "bob" }), makeEnv())).status, 400);
+  assert.equal((await handler.fetch(makeReq({ path: "users/bob" }), makeEnv())).status, 400);
+
+  // Unauthenticated token rejected with 401
+  rejectAuth = true;
+  assert.equal((await handler.fetch(makeReq({}), makeEnv())).status, 401);
+  rejectAuth = false;
+
+  // Stale auth_time (> 15 minutes old) rejected with 403 RECENT_LOGIN_REQUIRED
+  authClaim = { uid: "alice", authTime: nowSec - 901 };
+  const staleRes = await handler.fetch(makeReq({}), makeEnv());
+  assert.equal(staleRes.status, 403);
+  const staleJson = await staleRes.json();
+  assert.equal(staleJson.errorCode, "RECENT_LOGIN_REQUIRED");
+});
+
+test("POST /v1/account/cleanup removes only authenticated user's invitations, event comments, and post likes while preserving other users' content and decrementing likesCount atomically", async () => {
+  const fs = makeFakeFirestore({
+    // Invitations
+    "eventInvitations/ev1_alice": { eventId: "ev1", hostId: "bob", inviteeId: "alice", status: "PENDING" },
+    "eventInvitations/ev1_charlie": { eventId: "ev1", hostId: "bob", inviteeId: "charlie", status: "PENDING" },
+    // Events & comments
+    "events/ev1": { hostId: "bob", title: "Bob's Event", status: "ACTIVE" },
+    "events/ev1/comments/c_alice": { eventId: "ev1", authorId: "alice", text: "See you there!" },
+    "events/ev1/comments/c_bob": { eventId: "ev1", authorId: "bob", text: "Welcome everyone!" },
+    // Posts & likes
+    "posts/p1": { authorId: "bob", likesCount: 2, text: "Great sunset" },
+    "posts/p1/likes/alice": { postId: "p1", userId: "alice" },
+    "posts/p1/likes/bob": { postId: "p1", userId: "bob" },
+    "posts/p_zero": { authorId: "charlie", likesCount: 0, text: "Zero count guard" },
+    "posts/p_zero/likes/alice": { postId: "p_zero", userId: "alice" },
+    // Conversations & messages (must NEVER be touched)
+    "conversations/dm_alice_bob": { participantUids: ["alice", "bob"] },
+    "conversations/dm_alice_bob/messages/m1": { senderId: "alice", text: "hi" },
+    // Reports (must NEVER be touched)
+    "reports/rep_1": { reporterId: "alice", targetType: "USER", targetId: "bad" },
+  });
+
+  // Attach cleanup helpers matching FirestoreRestClient contract
+  fs.listEventInvitationsForInvitee = async (uid, limit) => {
+    const out = [];
+    for (const [path, entry] of fs._docs.entries()) {
+      if (path.startsWith("eventInvitations/") && entry.data.inviteeId === uid) {
+        out.push({ id: path.split("/").pop(), path, data: { ...entry.data } });
+      }
+    }
+    return out.slice(0, limit);
+  };
+  fs.listEventCommentsByAuthor = async (uid, limit) => {
+    const out = [];
+    for (const [path, entry] of fs._docs.entries()) {
+      if (/^events\/[^/]+\/comments\/[^/]+$/.test(path) && entry.data.authorId === uid) {
+        out.push({ id: path.split("/").pop(), path, data: { ...entry.data } });
+      }
+    }
+    return out.slice(0, limit);
+  };
+  fs.listPostLikesByUser = async (uid, limit) => {
+    const out = [];
+    for (const [path, entry] of fs._docs.entries()) {
+      if (/^posts\/[^/]+\/likes\/[^/]+$/.test(path) && entry.data.userId === uid) {
+        out.push({ id: path.split("/").pop(), path, data: { ...entry.data } });
+      }
+    }
+    return out.slice(0, limit);
+  };
+  fs.commitDeletes = async (paths) => {
+    for (const p of paths) fs._docs.delete(p);
+    return paths.length;
+  };
+  fs.deletePostLikeAndDecrementCount = async (postId, uid) => {
+    const likePath = `posts/${postId}/likes/${uid}`;
+    if (!fs._docs.delete(likePath)) return false;
+    const post = fs._docs.get(`posts/${postId}`);
+    if (post && typeof post.data.likesCount === "number" && post.data.likesCount > 0) {
+      post.data.likesCount -= 1;
+    }
+    return true;
+  };
+
+  const nowSec = 1_800_000_000;
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => ({ uid: "alice", authTime: nowSec - 30 }),
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    nowProvider: () => new Date(nowSec * 1000),
+  });
+
+  const makeReq = () =>
+    new Request("https://worker.example.com/v1/account/cleanup", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer fresh_alice_token",
+      },
+      body: "{}",
+    });
+
+  // First pass deletes strictly Alice's references
+  const res1 = await handler.fetch(makeReq(), makeEnv());
+  assert.equal(res1.status, 200);
+  const j1 = await res1.json();
+  assert.equal(j1.ok, true);
+  assert.equal(j1.hasMore, false);
+  assert.deepEqual(j1.deleted, {
+    inviteeInvitations: 1,
+    eventComments: 1,
+    postLikes: 2,
+  });
+  // Verify no UID or token leaked in response
+  assert.ok(!JSON.stringify(j1).includes("alice"));
+  assert.ok(!JSON.stringify(j1).includes("fresh_alice_token"));
+
+  // Deleted references gone
+  assert.equal(fs._docs.has("eventInvitations/ev1_alice"), false);
+  assert.equal(fs._docs.has("events/ev1/comments/c_alice"), false);
+  assert.equal(fs._docs.has("posts/p1/likes/alice"), false);
+  assert.equal(fs._docs.has("posts/p_zero/likes/alice"), false);
+
+  // likesCount decremented safely and never goes negative
+  assert.equal(fs._docs.get("posts/p1").data.likesCount, 1);
+  assert.equal(fs._docs.get("posts/p_zero").data.likesCount, 0);
+
+  // Other users' content, conversations, and reports completely preserved
+  assert.equal(fs._docs.has("eventInvitations/ev1_charlie"), true);
+  assert.equal(fs._docs.has("events/ev1"), true);
+  assert.equal(fs._docs.has("events/ev1/comments/c_bob"), true);
+  assert.equal(fs._docs.has("posts/p1"), true);
+  assert.equal(fs._docs.has("posts/p1/likes/bob"), true);
+  assert.equal(fs._docs.has("conversations/dm_alice_bob"), true);
+  assert.equal(fs._docs.has("conversations/dm_alice_bob/messages/m1"), true);
+  assert.equal(fs._docs.has("reports/rep_1"), true);
+
+  // Idempotent retry returns zeros cleanly
+  const res2 = await handler.fetch(makeReq(), makeEnv());
+  assert.equal(res2.status, 200);
+  const j2 = await res2.json();
+  assert.deepEqual(j2.deleted, {
+    inviteeInvitations: 0,
+    eventComments: 0,
+    postLikes: 0,
+  });
+  assert.equal(j2.hasMore, false);
+  assert.equal(fs._docs.get("posts/p1").data.likesCount, 1);
+});
+
+test("FirestoreRestClient commitDeletes rejects disallowed paths and list helpers enforce collection scoping", async () => {
+  const rest = new FirestoreRestClient({
+    projectId: PROJECT_ID,
+    accessToken: "fake",
+    fetchFn: async () => new Response("{}", { status: 200 }),
+  });
+
+  await assert.rejects(
+    () => rest.commitDeletes(["users/bob"]),
+    (err) => err && err.status === 400
+  );
+  await assert.rejects(
+    () => rest.commitDeletes(["conversations/dm_1/messages/m1"]),
+    (err) => err && err.status === 400
+  );
+  await assert.rejects(
+    () => rest.commitDeletes(["reports/rep_1"]),
+    (err) => err && err.status === 400
+  );
+  await assert.rejects(
+    () => rest.deletePostLikeAndDecrementCount("../secret", "alice"),
+    (err) => err && err.status === 400
+  );
+});
+
+test("POST /v1/account/cleanup reports hasMore=true when batch limit reached", async () => {
+  const fs = makeFakeFirestore();
+  for (let i = 0; i < 25; i += 1) {
+    fs._docs.set(`eventInvitations/ev_${i}_alice`, {
+      data: {
+        eventId: `ev_${i}`,
+        hostId: "bob",
+        inviteeId: "alice",
+        status: "PENDING",
+      },
+    });
+  }
+  fs._docs.set("eventInvitations/ev_extra_alice", {
+    data: {
+      eventId: "ev_extra",
+      hostId: "bob",
+      inviteeId: "alice",
+      status: "PENDING",
+    },
+  });
+
+  fs.listEventInvitationsForInvitee = async (uid, limit) => {
+    const out = [];
+    for (const [path, entry] of fs._docs.entries()) {
+      if (path.startsWith("eventInvitations/") && entry.data.inviteeId === uid) {
+        out.push({ id: path.split("/").pop(), path, data: { ...entry.data } });
+      }
+    }
+    return out.slice(0, limit);
+  };
+  fs.listEventCommentsByAuthor = async () => [];
+  fs.listPostLikesByUser = async () => [];
+  fs.commitDeletes = async (paths) => {
+    for (const p of paths) fs._docs.delete(p);
+    return paths.length;
+  };
+  fs.deletePostLikeAndDecrementCount = async () => false;
+
+  const nowSec = 1_800_000_000;
+  const handler = createWorkerHandler({
+    verifyFirebaseIdToken: async () => ({ uid: "alice", authTime: nowSec - 10 }),
+    getGoogleAccessToken: async () => "fake_oauth",
+    createFirestore: () => fs,
+    nowProvider: () => new Date(nowSec * 1000),
+  });
+  const makeReq = () =>
+    new Request("https://worker.example.com/v1/account/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer tok" },
+      body: "{}",
+    });
+
+  const j1 = await (await handler.fetch(makeReq(), makeEnv())).json();
+  assert.equal(j1.hasMore, true);
+  assert.equal(j1.deleted.inviteeInvitations, 25);
+
+  const j2 = await (await handler.fetch(makeReq(), makeEnv())).json();
+  assert.equal(j2.hasMore, false);
+  assert.equal(j2.deleted.inviteeInvitations, 1);
+});
+
+

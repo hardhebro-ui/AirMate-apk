@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Directions
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Flag
@@ -47,6 +48,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -79,16 +81,19 @@ import com.example.activities.categoryColor
 import com.example.activities.categoryIcon
 import com.example.common.SaathAvatar
 import com.example.common.SampleDataBadge
+import com.example.domain.EventInteractionPolicy
 import com.example.domain.EventLifecycle
 import com.example.domain.EventLifecycleState
 import com.example.domain.MeetupLifecycle
-import com.example.events.EventCommentsSection
+import com.example.events.EventMemoriesSection
 import com.example.events.HostInvitationsSection
+import com.example.events.PreStartConversationSection
 import com.example.models.CompanyActivity
 import com.example.models.DistanceFilter
 import com.example.models.EventAttendee
 import com.example.models.EventComment
 import com.example.models.EventInvitation
+import com.example.models.MapMarkerItem
 import com.example.models.SocialEvent
 import com.example.models.UserAvailability
 import com.example.ui.theme.LocalSaathColors
@@ -107,6 +112,7 @@ fun EventDetailSheet(
     invitations: List<EventInvitation>,
     comments: List<EventComment>,
     commentsLoading: Boolean,
+    commentsHasMore: Boolean = false,
     commentsError: String?,
     isActionInProgress: Boolean,
     onDismiss: () -> Unit,
@@ -115,13 +121,16 @@ fun EventDetailSheet(
     onApproveAttendee: (String) -> Unit,
     onDeclineAttendee: (String) -> Unit,
     onEditEventClick: () -> Unit,
+    onStartEventConfirm: () -> Unit = {},
     onCancelEventConfirm: () -> Unit,
     onCompleteEventConfirm: () -> Unit,
     onInviteByUsername: (String) -> Unit,
     onRevokeInvitation: (String) -> Unit,
     onAddComment: (String) -> Unit,
-    onEditComment: (String, String) -> Unit,
-    onDeleteComment: (String) -> Unit,
+    onPublishMemory: (String) -> Unit = {},
+    onEditComment: (String, String, Boolean) -> Unit,
+    onDeleteComment: (String, Boolean) -> Unit,
+    onLoadMoreComments: () -> Unit = {},
     onReportWithReason: (String) -> Unit,
     onBlockHost: (String) -> Unit
 ) {
@@ -130,6 +139,7 @@ fun EventDetailSheet(
     val accent = categoryColor(event.category)
     val extended = LocalSaathColors.current
     var showFullDetails by remember { mutableStateOf(false) }
+    var showStartConfirmDialog by remember { mutableStateOf(false) }
     var showCancelConfirmDialog by remember { mutableStateOf(false) }
     var showCompleteConfirmDialog by remember { mutableStateOf(false) }
     var showReportDialog by remember { mutableStateOf(false) }
@@ -142,7 +152,15 @@ fun EventDetailSheet(
     val isEventFull = lifecycle.state == EventLifecycleState.FULL
     val isEventOpen = lifecycle.isJoinable && !lifecycle.isTerminal
     val myStatus = myAttendance?.status
-    val canPostComment = !event.sampleData && (isHost || myStatus == "APPROVED")
+    val interactionAccess = EventInteractionPolicy.evaluateAccess(
+        event = event,
+        isHost = isHost,
+        isApprovedAttendee = myStatus == "APPROVED",
+        nowMillis = nowMillis
+    )
+    val classifiedComments = remember(comments, event.startedAt, event.startTimestamp, event.startTimeMillis) {
+        EventInteractionPolicy.partitionComments(comments, event)
+    }
     val bannerImg = remember(bannerBitmap) { bannerBitmap?.takeIf { !it.isRecycled }?.asImageBitmap() }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
@@ -508,6 +526,20 @@ fun EventDetailSheet(
                         }
                     }
                 }
+                if (interactionAccess.canStartEvent) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        enabled = !isActionInProgress,
+                        onClick = { showStartConfirmDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("event_start_button")
+                    ) {
+                        Icon(Icons.Rounded.CheckCircle, null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Start Event Now")
+                    }
+                }
             }
 
             // Host-only attendee approval section
@@ -632,23 +664,101 @@ fun EventDetailSheet(
                 }
             }
 
-            // Text-based event memories via comments (Build 03B)
+            // Separated Pre-Start Conversation & Event Memories (Task 4)
             if (!event.sampleData) {
-                Spacer(modifier = Modifier.height(18.dp))
-                EventCommentsSection(
-                    comments = comments,
-                    isLoading = commentsLoading,
-                    errorMessage = commentsError,
-                    canPostComment = canPostComment,
-                    isHost = isHost,
-                    currentUserId = currentUserId,
-                    isSubmitting = isActionInProgress,
-                    onAddComment = onAddComment,
-                    onEditComment = onEditComment,
-                    onDeleteComment = onDeleteComment
-                )
+                if (interactionAccess.isEventStarted) {
+                    Spacer(modifier = Modifier.height(18.dp))
+                    EventMemoriesSection(
+                        memories = classifiedComments.memories,
+                        isLoading = commentsLoading,
+                        errorMessage = commentsError,
+                        isEventStarted = true,
+                        canPublishMemory = interactionAccess.canPublishMemory,
+                        unavailableReason = interactionAccess.memoryUnavailableReason,
+                        hasMore = commentsHasMore,
+                        isHost = isHost,
+                        currentUserId = currentUserId,
+                        isSubmitting = isActionInProgress,
+                        onPublishMemory = onPublishMemory,
+                        onEditMemory = { id, text -> onEditComment(id, text, true) },
+                        onDeleteMemory = { id -> onDeleteComment(id, true) },
+                        onLoadMore = onLoadMoreComments
+                    )
+                    Spacer(modifier = Modifier.height(18.dp))
+                    PreStartConversationSection(
+                        comments = classifiedComments.conversation,
+                        isLoading = commentsLoading,
+                        errorMessage = commentsError,
+                        isHistorical = true,
+                        canPostComment = false,
+                        hasMore = commentsHasMore,
+                        isHost = isHost,
+                        currentUserId = currentUserId,
+                        isSubmitting = isActionInProgress,
+                        onAddComment = onAddComment,
+                        onEditComment = { id, text -> onEditComment(id, text, false) },
+                        onDeleteComment = { id -> onDeleteComment(id, false) },
+                        onLoadMore = onLoadMoreComments
+                    )
+                } else {
+                    Spacer(modifier = Modifier.height(18.dp))
+                    PreStartConversationSection(
+                        comments = classifiedComments.conversation,
+                        isLoading = commentsLoading,
+                        errorMessage = commentsError,
+                        isHistorical = false,
+                        canPostComment = interactionAccess.canPostConversation,
+                        hasMore = commentsHasMore,
+                        isHost = isHost,
+                        currentUserId = currentUserId,
+                        isSubmitting = isActionInProgress,
+                        onAddComment = onAddComment,
+                        onEditComment = { id, text -> onEditComment(id, text, false) },
+                        onDeleteComment = { id -> onDeleteComment(id, false) },
+                        onLoadMore = onLoadMoreComments
+                    )
+                    Spacer(modifier = Modifier.height(18.dp))
+                    EventMemoriesSection(
+                        memories = classifiedComments.memories,
+                        isLoading = commentsLoading,
+                        errorMessage = commentsError,
+                        isEventStarted = false,
+                        canPublishMemory = false,
+                        unavailableReason = interactionAccess.memoryUnavailableReason,
+                        hasMore = false,
+                        isHost = isHost,
+                        currentUserId = currentUserId,
+                        isSubmitting = isActionInProgress,
+                        onPublishMemory = onPublishMemory,
+                        onEditMemory = { id, text -> onEditComment(id, text, true) },
+                        onDeleteMemory = { id -> onDeleteComment(id, true) },
+                        onLoadMore = onLoadMoreComments
+                    )
+                }
             }
         }
+    }
+
+    if (showStartConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showStartConfirmDialog = false },
+            title = { Text("Start this event now?") },
+            text = {
+                Text("This records the official server start time and unlocks Event Memories for you and approved attendees. Pre-Start Conversation stays preserved separately.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showStartConfirmDialog = false
+                        onStartEventConfirm()
+                    },
+                    modifier = Modifier.testTag("confirm_start_event_button")
+                ) { Text("Start Event") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStartConfirmDialog = false }) { Text("Not Yet") }
+            }
+        )
     }
 
     if (showCancelConfirmDialog) {
@@ -1340,50 +1450,108 @@ private fun shareEventSummary(context: Context, event: SocialEvent, lifecycleLab
 @Composable
 fun SearchOverlaySheet(
     query: String,
-    resultCount: Int,
+    airMateMarkers: List<MapMarkerItem>,
+    placesState: PlacesSearchUiState,
     onQueryChange: (String) -> Unit,
+    onClearQuery: () -> Unit,
+    onSelectAirMateMarker: (MapMarkerItem) -> Unit,
+    onSelectPlaceSuggestion: (PlaceSuggestion) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val suggestions = listOf("Coffee", "Music", "Movies", "Dinner", "Walking", "Gaming")
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    val quickTerms = listOf("Coffee", "Music", "Movies", "Dinner", "Walking", "Gaming")
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp)
         ) {
-            Text("Search AirMate", style = MaterialTheme.typography.titleLarge)
-            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Search AirMate & Places",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.testTag("map_search_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Close search"
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
             OutlinedTextField(
                 value = query,
                 onValueChange = onQueryChange,
-                leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                placeholder = { Text("Find people, events and activities") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                trailingIcon = {
+                    if (query.isNotBlank()) {
+                        IconButton(
+                            onClick = onClearQuery,
+                            modifier = Modifier.testTag("map_search_clear_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear search"
+                            )
+                        }
+                    }
+                },
+                placeholder = { Text("Events, people, restaurants, addresses...") },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("map_search_input")
             )
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                suggestions.forEach { term ->
+                quickTerms.forEach { term ->
                     FilterChip(
                         selected = query.equals(term, ignoreCase = true),
-                        onClick = { onQueryChange(if (query.equals(term, ignoreCase = true)) "" else term) },
+                        onClick = {
+                            if (query.equals(term, ignoreCase = true)) {
+                                onClearQuery()
+                            } else {
+                                onQueryChange(term)
+                            }
+                        },
                         label = { Text(term) }
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                "$resultCount matching places on the map",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+            Spacer(modifier = Modifier.height(14.dp))
+            AirMateSearchMatchesSection(
+                markers = airMateMarkers,
+                query = query.trim(),
+                onSelectMarker = onSelectAirMateMarker
             )
             Spacer(modifier = Modifier.height(16.dp))
-            Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
-                Text("View Results")
+            PlacesResultsSection(
+                placesState = placesState,
+                query = query.trim(),
+                onSelectSuggestion = onSelectPlaceSuggestion
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            Button(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("map_search_view_results_button")
+            ) {
+                Text("View AirMate Results (${airMateMarkers.size})")
             }
         }
     }

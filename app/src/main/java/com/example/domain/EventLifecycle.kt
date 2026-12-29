@@ -74,6 +74,8 @@ object EventLifecycle {
     const val DEFAULT_DURATION_MILLIS: Long = 3L * 60L * 60L * 1000L       // fallback 3h when end unset
 
     fun resolveStartMillis(event: SocialEvent): Long? {
+        val started = event.startedAt?.toDate()?.time
+        if (started != null && started > 0L) return started
         val raw = event.startTimeMillis
         if (raw != null && raw > 0L) return raw
         return event.startTimestamp?.toDate()?.time?.takeIf { it > 0L }

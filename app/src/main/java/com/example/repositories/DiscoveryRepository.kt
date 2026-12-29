@@ -6,6 +6,8 @@ import com.example.common.EncodedImage
 import com.example.common.OperationType
 import com.example.common.handleFirestoreError
 import com.example.common.sanitizePublicPhotoUrl
+import com.example.domain.EventCommentKind
+import com.example.domain.EventInteractionPolicy
 import com.example.domain.MeetupLifecycle
 import com.example.location.LocationHelper
 import com.example.models.CompanyActivity
@@ -14,6 +16,7 @@ import com.example.models.EventBannerDoc
 import com.example.models.EventCategory
 import com.example.models.EventComment
 import com.example.models.EventInvitation
+import com.example.models.EventMemory
 import com.example.models.MediaType
 import com.example.models.PostBookmark
 import com.example.models.SocialEvent
@@ -49,6 +52,16 @@ data class PublicEventsSnapshotResult(
     val skippedMalformedCount: Int,
     val fromCache: Boolean,
     val hasPendingWrites: Boolean
+)
+
+data class EventCommentsPage(
+    val comments: List<EventComment>,
+    val hasMore: Boolean
+)
+
+data class EventMemoriesPage(
+    val memories: List<EventMemory>,
+    val hasMore: Boolean
 )
 
 class DiscoveryRepository(
@@ -92,6 +105,8 @@ class DiscoveryRepository(
             ?: (data["endTimestamp"] as? Timestamp)?.toDate()?.time
         val startTs = data["startTimestamp"] as? Timestamp
         val endTs = data["endTimestamp"] as? Timestamp
+        val startedAt = data["startedAt"] as? Timestamp
+        val cancelledAt = data["cancelledAt"] as? Timestamp
         val createdAt = data["createdAt"] as? Timestamp
         val updatedAt = data["updatedAt"] as? Timestamp
         return SocialEvent(
@@ -113,6 +128,7 @@ class DiscoveryRepository(
             endTimeMillis = endMillis,
             startTimestamp = startTs,
             endTimestamp = endTs,
+            startedAt = startedAt,
             venueLabel = data["venueLabel"] as? String,
             contributionDetails = data["contributionDetails"] as? String,
             rules = data["rules"] as? String,
@@ -120,6 +136,7 @@ class DiscoveryRepository(
             bannerUrl = data["bannerUrl"] as? String,
             requiresApproval = data["requiresApproval"] as? Boolean ?: false,
             status = (data["status"] as? String)?.trim()?.uppercase()?.ifBlank { "ACTIVE" } ?: "ACTIVE",
+            cancelledAt = cancelledAt,
             createdAt = createdAt,
             updatedAt = updatedAt
         )
@@ -1018,10 +1035,19 @@ class DiscoveryRepository(
                 if (!snap.exists() || snap.getString("hostId") != uid) {
                     throw IllegalStateException("Only the event host can cancel this event.")
                 }
+                val currentStatus = snap.getString("status") ?: "ACTIVE"
+                if (currentStatus == "COMPLETED") {
+                    throw IllegalStateException("Completed events cannot be cancelled.")
+                }
+                if (currentStatus == "CANCELLED") {
+                    // Preserve original server-controlled cancelledAt immutably for retention accuracy.
+                    return@runTransaction
+                }
                 tx.update(
                     eventRef,
                     mapOf(
                         "status" to "CANCELLED",
+                        "cancelledAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
@@ -1059,6 +1085,50 @@ class DiscoveryRepository(
                     eventRef,
                     mapOf(
                         "status" to "COMPLETED",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_COMPLETED,
+                sourceIds = mapOf("eventId" to eventId),
+                idempotencyKey = "complete_$eventId"
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Marks an active event as started using a server timestamp (`FieldValue.serverTimestamp()`).
+     * Enforced in `firestore.rules`: host-only, ACTIVE-only, immutable once set.
+     */
+    suspend fun startEvent(eventId: String): Result<Unit> {
+        val path = "events/$eventId"
+        return try {
+            val uid = requireUserId()
+            require(eventId.isNotBlank()) { "Invalid event ID." }
+            val eventRef = db.collection("events").document(eventId)
+            db.runTransaction { tx ->
+                val snap = tx.get(eventRef)
+                if (!snap.exists() || snap.getString("hostId") != uid) {
+                    throw IllegalStateException("Only the event host can start this event.")
+                }
+                val currentStatus = snap.getString("status") ?: "ACTIVE"
+                if (currentStatus != "ACTIVE") {
+                    throw IllegalStateException("Only active events can be started.")
+                }
+                if (snap.getTimestamp("startedAt") != null) {
+                    return@runTransaction
+                }
+                tx.update(
+                    eventRef,
+                    mapOf(
+                        "startedAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
@@ -1183,23 +1253,53 @@ class DiscoveryRepository(
         }
     }
 
-    // --- Text-Based Event Memories via Comments (events/{eventId}/comments/{commentId}) ---
+    // --- Pre-Start Conversation & Event Memories (events/{eventId}/comments + eventMemories) ---
 
-    fun observeEventComments(eventId: String): Flow<List<EventComment>> =
-        db.collection("events")
+    fun observeEventComments(eventId: String, limitCount: Long = 50L): Flow<List<EventComment>> =
+        observeEventCommentsPage(eventId, limitCount).map { it.comments }
+
+    fun observeEventCommentsPage(eventId: String, limitCount: Long = 50L): Flow<EventCommentsPage> {
+        val safeLimit = limitCount.coerceIn(10L, 500L)
+        return db.collection("events")
             .document(eventId)
             .collection("comments")
             .orderBy("createdAt", Query.Direction.ASCENDING)
-            .limit(100)
+            .limit(safeLimit)
             .snapshots()
             .map { snap ->
-                snap.toObjects(EventComment::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                val list = snap.toObjects(EventComment::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                EventCommentsPage(
+                    comments = list,
+                    hasMore = snap.documents.size >= safeLimit && safeLimit < 500L
+                )
             }
+    }
+
+    /**
+     * Single-field query (`authorId == userId`) requiring zero composite indexes and zero N+1 calls.
+     * Sorted newest-first client-side; expands limit cleanly for pagination.
+     */
+    fun observeMyEventMemories(userId: String, limitCount: Long = 30L): Flow<EventMemoriesPage> {
+        val safeLimit = limitCount.coerceIn(10L, 300L)
+        return db.collection("eventMemories")
+            .whereEqualTo("authorId", userId)
+            .limit(safeLimit)
+            .snapshots()
+            .map { snap ->
+                val list = snap.toObjects(EventMemory::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                EventMemoriesPage(
+                    memories = list,
+                    hasMore = snap.documents.size >= safeLimit && safeLimit < 300L
+                )
+            }
+    }
 
     suspend fun addEventComment(
         eventId: String,
         authorName: String,
-        text: String
+        text: String,
+        kind: EventCommentKind = EventCommentKind.CONVERSATION
     ): Result<String> {
         var path = "events/$eventId/comments"
         return try {
@@ -1214,6 +1314,7 @@ class DiscoveryRepository(
                 "authorId" to uid,
                 "authorName" to authorName.trim().ifBlank { "AirMate Member" }.take(80),
                 "text" to clean,
+                "kind" to kind.raw,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -1235,25 +1336,120 @@ class DiscoveryRepository(
         }
     }
 
+    /**
+     * Publishes a post-start Event Memory atomically to BOTH:
+     * 1. `events/{eventId}/comments/{id}` with `kind = "MEMORY"` (event detail stream, moderation, private events)
+     * 2. `eventMemories/{id}` (same ID; Profile -> Memories tab with zero N+1 queries)
+     *
+     * Final lifecycle/start-time enforcement happens on the Firestore server against `request.time`.
+     */
+    suspend fun publishEventMemory(
+        event: SocialEvent,
+        authorName: String,
+        text: String
+    ): Result<String> {
+        var path = "events/${event.id}/comments"
+        return try {
+            val uid = requireUserId()
+            require(event.id.isNotBlank() && !event.sampleData) { "Invalid event." }
+            val clean = text.trim()
+            require(clean.isNotEmpty()) { "Memory cannot be empty." }
+            require(clean.length <= 500) { "Memory must be 500 characters or fewer." }
+            require(!event.status.equals("CANCELLED", ignoreCase = true)) {
+                EventInteractionPolicy.MEMORIES_CANCELLED_MESSAGE
+            }
+            val safeAuthorName = authorName.trim().ifBlank { "AirMate Member" }.take(80)
+            val safeVisibility = if (event.visibility.equals("PRIVATE", ignoreCase = true)) "PRIVATE" else "PUBLIC"
+
+            val commentRef = db.collection("events").document(event.id).collection("comments").document()
+            val memoryRef = db.collection("eventMemories").document(commentRef.id)
+            path = commentRef.path
+
+            val commentPayload = mapOf(
+                "eventId" to event.id,
+                "authorId" to uid,
+                "authorName" to safeAuthorName,
+                "text" to clean,
+                "kind" to EventCommentKind.MEMORY.raw,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            val memoryPayload = mapOf(
+                "eventId" to event.id,
+                "eventTitle" to event.title.trim().take(100),
+                "authorId" to uid,
+                "authorName" to safeAuthorName,
+                "caption" to clean,
+                "visibility" to safeVisibility,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+
+            db.batch()
+                .set(commentRef, commentPayload)
+                .set(memoryRef, memoryPayload)
+                .commit()
+                .await()
+
+            notificationDispatcher?.dispatchAsync(
+                eventType = DispatchEventType.EVENT_COMMENT,
+                sourceIds = mapOf(
+                    "eventId" to event.id,
+                    "commentId" to commentRef.id
+                ),
+                idempotencyKey = "mem_${commentRef.id}"
+            )
+            Result.success(commentRef.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun updateEventComment(
         eventId: String,
         commentId: String,
-        text: String
+        text: String,
+        syncEventMemory: Boolean = false
     ): Result<Unit> {
         val path = "events/$eventId/comments/$commentId"
         return try {
-            requireUserId()
+            val uid = requireUserId()
             val clean = text.trim()
             require(clean.isNotEmpty()) { "Comment cannot be empty." }
             require(clean.length <= 500) { "Comment must be 500 characters or fewer." }
-            db.collection("events").document(eventId).collection("comments").document(commentId)
-                .update(
+            val commentRef = db.collection("events").document(eventId).collection("comments").document(commentId)
+            if (syncEventMemory) {
+                val memoryRef = db.collection("eventMemories").document(commentId)
+                db.runTransaction { tx ->
+                    val memSnap = tx.get(memoryRef)
+                    tx.update(
+                        commentRef,
+                        mapOf(
+                            "text" to clean,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    if (memSnap.exists() && memSnap.getString("authorId") == uid) {
+                        tx.update(
+                            memoryRef,
+                            mapOf(
+                                "caption" to clean,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
+                    }
+                }.await()
+            } else {
+                commentRef.update(
                     mapOf(
                         "text" to clean,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                )
-                .await()
+                ).await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1263,13 +1459,27 @@ class DiscoveryRepository(
         }
     }
 
-    suspend fun deleteEventComment(eventId: String, commentId: String): Result<Unit> {
+    suspend fun deleteEventComment(
+        eventId: String,
+        commentId: String,
+        syncEventMemory: Boolean = false
+    ): Result<Unit> {
         val path = "events/$eventId/comments/$commentId"
         return try {
             requireUserId()
-            db.collection("events").document(eventId).collection("comments").document(commentId)
-                .delete()
-                .await()
+            val commentRef = db.collection("events").document(eventId).collection("comments").document(commentId)
+            if (syncEventMemory) {
+                val memoryRef = db.collection("eventMemories").document(commentId)
+                db.runTransaction { tx ->
+                    val memSnap = tx.get(memoryRef)
+                    tx.delete(commentRef)
+                    if (memSnap.exists()) {
+                        tx.delete(memoryRef)
+                    }
+                }.await()
+            } else {
+                commentRef.delete().await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

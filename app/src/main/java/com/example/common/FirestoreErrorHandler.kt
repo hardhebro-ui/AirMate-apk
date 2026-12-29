@@ -123,6 +123,8 @@ fun friendlyFirestoreErrorMessage(
             }
         FirebaseFirestoreException.Code.UNAVAILABLE ->
             "Can't reach AirMate right now. Check your internet connection and try again."
+        FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ->
+            "Request timed out. Check your internet connection and try again."
         else -> throwable.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
     }
 }

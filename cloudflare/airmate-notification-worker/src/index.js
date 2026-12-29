@@ -5,12 +5,18 @@
  *   GET  /health                     -> Lightweight health check (no secrets or Firestore reads)
  *   POST /v1/notifications/dispatch  -> Authenticated event dispatch with full Firestore verification
  *   POST /v1/notifications/test      -> Authenticated self-only live push check (rate-limited)
+ *   POST /v1/account/cleanup         -> Authenticated owner-only cross-collection deletion cleanup
  */
 
 import { AuthError, verifyFirebaseIdToken } from "./firebaseAuth.js";
 import { getGoogleAccessToken } from "./googleOAuth.js";
 import { FirestoreRestClient } from "./firestoreRest.js";
 import { handleDispatchEvent, ValidationError } from "./eventHandlers.js";
+import { AccountCleanupError, handleAccountCleanup } from "./accountCleanup.js";
+import {
+  parseBooleanFlag,
+  runCancelledEventCleanup,
+} from "./cancelledEventCleanup.js";
 import {
   deliverVerifiedNotification,
   deterministicDedupeKey,
@@ -68,7 +74,8 @@ export function createWorkerHandler(deps = {}) {
 
       const isDispatchRoute = url.pathname === "/v1/notifications/dispatch";
       const isTestRoute = url.pathname === "/v1/notifications/test";
-      if (!isDispatchRoute && !isTestRoute) {
+      const isAccountCleanupRoute = url.pathname === "/v1/account/cleanup";
+      if (!isDispatchRoute && !isTestRoute && !isAccountCleanupRoute) {
         return jsonResponse({ ok: false, error: "Not found" }, 404);
       }
 
@@ -106,6 +113,17 @@ export function createWorkerHandler(deps = {}) {
           if (FORBIDDEN_TEST_KEYS.has(key)) {
             return jsonResponse({ ok: false, error: `Disallowed request field: ${key}` }, 400);
           }
+        }
+      }
+
+      if (isAccountCleanupRoute) {
+        if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+          return jsonResponse({ ok: false, error: "Request body must be a JSON object" }, 400);
+        }
+        // Reject ALL client-supplied fields (never accept uid/userId/path/collection from client).
+        const suppliedKeys = Object.keys(parsedBody);
+        if (suppliedKeys.length > 0) {
+          return jsonResponse({ ok: false, error: "Request body must be empty" }, 400);
         }
       }
 
@@ -160,6 +178,54 @@ export function createWorkerHandler(deps = {}) {
         accessToken,
         fetchFn,
       });
+
+      if (isAccountCleanupRoute) {
+        try {
+          const result = await handleAccountCleanup({
+            authUid: authClaims.uid,
+            authTime: authClaims.authTime,
+            nowSec: Math.floor(nowProvider().getTime() / 1000),
+            firestore,
+          });
+          console.log(
+            JSON.stringify({
+              event: "account_cleanup_pass",
+              projectId,
+              hasMore: result.hasMore,
+              deleted: result.deleted,
+            })
+          );
+          return jsonResponse(result, 200);
+        } catch (err) {
+          const status =
+            err instanceof AccountCleanupError || (err && Number.isInteger(err.status))
+              ? err.status
+              : 500;
+          const errorCode =
+            (err && typeof err.errorCode === "string" && err.errorCode) || "CLEANUP_ERROR";
+          const safeMessage =
+            status >= 400 && status < 500
+              ? err.message
+              : "Temporary account cleanup failure";
+          console.error(
+            JSON.stringify({
+              event: "account_cleanup_error",
+              projectId,
+              status,
+              errorCode,
+            })
+          );
+          return jsonResponse(
+            {
+              ok: false,
+              error: safeMessage,
+              errorCode,
+              retryable: status === 429 || status >= 500,
+            },
+            status
+          );
+        }
+      }
 
       if (isTestRoute) {
         try {
@@ -301,6 +367,95 @@ export function createWorkerHandler(deps = {}) {
           },
           status
         );
+      }
+    },
+
+    async scheduled(_controller, env, ctx) {
+      const projectId = (env && env.FIREBASE_PROJECT_ID) || "project-life-1066c";
+      const databaseId = (env && env.FIRESTORE_DATABASE_ID) || "(default)";
+      const enabled = parseBooleanFlag(env && env.CANCELLED_EVENT_CLEANUP_ENABLED, false);
+
+      if (!enabled) {
+        console.log(
+          JSON.stringify({
+            event: "cancelled_event_cleanup_disabled",
+            projectId,
+          })
+        );
+        return;
+      }
+
+      const task = (async () => {
+        const nowMs = nowProvider().getTime();
+        let accessToken;
+        try {
+          accessToken = await getAccessTokenFn({
+            serviceAccountJson: env && env.AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON,
+            fetchFn,
+            nowMs,
+          });
+        } catch (err) {
+          const errorCode =
+            (err && typeof err.errorCode === "string" && err.errorCode) || "OAUTH_ERROR";
+          console.error(
+            JSON.stringify({
+              event: "cancelled_event_cleanup_oauth_error",
+              projectId,
+              errorCode,
+            })
+          );
+          return;
+        }
+
+        const firestore = createFirestoreFn({
+          projectId,
+          databaseId,
+          accessToken,
+          fetchFn,
+        });
+
+        try {
+          const report = await runCancelledEventCleanup({
+            firestore,
+            env: env || {},
+            nowMs,
+            initialSubrequestsUsed: 1, // Account conservatively for OAuth token exchange
+          });
+          console.log(
+            JSON.stringify({
+              event: "cancelled_event_cleanup_run",
+              projectId,
+              status: report.status,
+              dryRun: report.dryRun,
+              retentionDays: report.retentionDays,
+              hasMore: report.hasMore,
+              subrequestsUsed: report.subrequestsUsed,
+              eventsEvaluated: report.eventsEvaluated,
+              eventsEligible: report.eventsEligible,
+              eventsDeleted: report.eventsDeleted,
+              skipped: report.skipped,
+              deletedChildren: report.deletedChildren,
+              anomalyCount: report.anomalies.length,
+              errorCount: report.errors.length,
+            })
+          );
+        } catch (err) {
+          const errorCode =
+            (err && typeof err.name === "string" && err.name) || "CLEANUP_FAILED";
+          console.error(
+            JSON.stringify({
+              event: "cancelled_event_cleanup_failed",
+              projectId,
+              errorCode,
+            })
+          );
+        }
+      })();
+
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(task);
+      } else {
+        await task;
       }
     },
   };

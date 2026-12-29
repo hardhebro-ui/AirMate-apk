@@ -6,9 +6,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.common.friendlyFirestoreErrorMessage
 import com.example.data.SaathSampleData
+import com.example.domain.EventCommentKind
+import com.example.domain.EventInteractionPolicy
 import com.example.domain.MeetupLifecycle
 import com.example.events.EventFormState
 import com.example.location.CoarseLocation
+import com.example.location.LocalDeviceLocation
 import com.example.location.LocationFetchResult
 import com.example.location.LocationHelper
 import com.example.models.CompanyActivity
@@ -47,6 +50,8 @@ data class MapUiState(
     val usingSampleData: Boolean = false,
     val centerLat: Double = SaathSampleData.DEFAULT_CENTER_LAT,
     val centerLng: Double = SaathSampleData.DEFAULT_CENTER_LNG,
+    /** Device-local accurate fix used solely for local My Location camera & indicator. Never written to Firestore. */
+    val localDeviceLocation: LocalDeviceLocation? = null,
     val isUsingFallbackLocation: Boolean = true,
     val locationPermissionGranted: Boolean = false,
     val locationLabel: String = "Preview city (approx. area)",
@@ -78,6 +83,7 @@ data class MapUiState(
     val eventInvitations: List<EventInvitation> = emptyList(),
     val eventComments: List<EventComment> = emptyList(),
     val commentsLoading: Boolean = false,
+    val commentsHasMore: Boolean = false,
     val commentsError: String? = null,
     val selectedEventBanner: Bitmap? = null,
     val selectedPersonAvatar: Bitmap? = null,
@@ -85,7 +91,10 @@ data class MapUiState(
     val editActivityError: String? = null,
     val isActionInProgress: Boolean = false,
     val nowMillis: Long = System.currentTimeMillis(),
-    val blockedUserIds: Set<String> = emptySet()
+    val blockedUserIds: Set<String> = emptySet(),
+    val placesSearchState: PlacesSearchUiState = PlacesSearchUiState(),
+    val selectedPlace: SelectedMapPlace? = null,
+    val placeCameraRequest: PlaceCameraRequest? = null
 ) {
     val hasActiveFilters: Boolean
         get() = selectedFilter != MapFilterChip.ALL ||
@@ -108,6 +117,7 @@ private data class MapControlsState(
     val allowSampleFallback: Boolean = false,
     val centerLat: Double = SaathSampleData.DEFAULT_CENTER_LAT,
     val centerLng: Double = SaathSampleData.DEFAULT_CENTER_LNG,
+    val localDeviceLocation: LocalDeviceLocation? = null,
     val isUsingFallbackLocation: Boolean = true,
     val locationPermissionGranted: Boolean = false,
     val locationLabel: String = "Preview city (approx. area)",
@@ -143,17 +153,44 @@ private data class EventDetailState(
     val invitations: List<EventInvitation> = emptyList(),
     val comments: List<EventComment> = emptyList(),
     val commentsLoading: Boolean = false,
+    val commentsHasMore: Boolean = false,
     val commentsError: String? = null,
     val bannerBitmap: Bitmap? = null,
     val personAvatarBitmap: Bitmap? = null
 )
 
+private data class PlacesUiBundle(
+    val searchState: PlacesSearchUiState = PlacesSearchUiState(),
+    val selectedPlace: SelectedMapPlace? = null,
+    val cameraRequest: PlaceCameraRequest? = null
+)
+
+private object UnavailablePlacesDataSource : PlacesSearchDataSource {
+    override fun isAvailable(): Boolean = false
+    override suspend fun autocomplete(
+        query: String,
+        viewportBounds: MapViewportBounds?,
+        sessionToken: String
+    ): Result<List<PlaceSuggestion>> = Result.failure(PlacesSdkException(PlacesSearchError.ApiKeyMissing))
+
+    override suspend fun fetchPlaceDetails(
+        placeId: String,
+        sessionToken: String
+    ): Result<SelectedMapPlace> = Result.failure(PlacesSdkException(PlacesSearchError.ApiKeyMissing))
+}
+
 class MapViewModel(
     private val discoveryRepository: DiscoveryRepository,
     private val inboxRepository: InboxRepository,
     private val userRepository: UserRepository,
-    private val currentUserId: String
+    private val currentUserId: String,
+    placesSearchDataSource: PlacesSearchDataSource? = null
 ) : ViewModel() {
+
+    private val placesController = PlacesSearchController(
+        dataSource = placesSearchDataSource ?: UnavailablePlacesDataSource,
+        scope = viewModelScope
+    )
 
     private val _controls = MutableStateFlow(MapControlsState())
     private val _liveEvents = MutableStateFlow<List<SocialEvent>>(emptyList())
@@ -168,9 +205,12 @@ class MapViewModel(
     private val _eventInvitations = MutableStateFlow<List<EventInvitation>>(emptyList())
     private val _eventComments = MutableStateFlow<List<EventComment>>(emptyList())
     private val _commentsLoading = MutableStateFlow(false)
+    private val _commentsHasMore = MutableStateFlow(false)
     private val _commentsError = MutableStateFlow<String?>(null)
     private val _selectedEventBanner = MutableStateFlow<Bitmap?>(null)
     private val _selectedPersonAvatar = MutableStateFlow<Bitmap?>(null)
+    private var commentsLimit: Long = DEFAULT_COMMENTS_PAGE_SIZE
+    private var observedCommentsEventId: String? = null
 
     private var eventsStreamJob: Job? = null
     private var activitiesStreamJob: Job? = null
@@ -193,16 +233,20 @@ class MapViewModel(
         EventDetailState(myAttendance = mine, attendees = att, invitations = inv, comments = com)
     }
 
+    private val _commentsMeta = combine(_commentsLoading, _commentsHasMore, _commentsError) { loading, hasMore, err ->
+        Triple(loading, hasMore, err)
+    }
+
     private val _detailState = combine(
         _detailTop,
-        _commentsLoading,
-        _commentsError,
+        _commentsMeta,
         _selectedEventBanner,
         _selectedPersonAvatar
-    ) { top, loading, err, banner, avatar ->
+    ) { top, meta, banner, avatar ->
         top.copy(
-            commentsLoading = loading,
-            commentsError = err,
+            commentsLoading = meta.first,
+            commentsHasMore = meta.second,
+            commentsError = meta.third,
             bannerBitmap = banner,
             personAvatarBitmap = avatar
         )
@@ -218,12 +262,21 @@ class MapViewModel(
         DiscoveryStreamsBundle(ev, act, ppl, blocked, now)
     }
 
+    private val _placesBundle = combine(
+        placesController.searchState,
+        placesController.selectedPlace,
+        placesController.placeCameraRequest
+    ) { searchState, selectedPlace, cameraRequest ->
+        PlacesUiBundle(searchState, selectedPlace, cameraRequest)
+    }
+
     val uiState: StateFlow<MapUiState> = combine(
         _controls,
         _streamsData,
         _loadFlags,
-        _detailState
-    ) { ctrl, streams, flags, detail ->
+        _detailState,
+        _placesBundle
+    ) { ctrl, streams, flags, detail, places ->
         val eventFilterResult = EventDiscoveryFilter.filterEvents(
             rawEvents = streams.events,
             blockedUserIds = streams.blockedUserIds,
@@ -373,6 +426,7 @@ class MapViewModel(
             usingSampleData = anySampleShown,
             centerLat = ctrl.centerLat,
             centerLng = ctrl.centerLng,
+            localDeviceLocation = ctrl.localDeviceLocation,
             isUsingFallbackLocation = ctrl.isUsingFallbackLocation,
             locationPermissionGranted = ctrl.locationPermissionGranted,
             locationLabel = ctrl.locationLabel,
@@ -404,6 +458,7 @@ class MapViewModel(
             eventInvitations = detail.invitations,
             eventComments = detail.comments.filter { it.authorId !in streams.blockedUserIds },
             commentsLoading = detail.commentsLoading,
+            commentsHasMore = detail.commentsHasMore,
             commentsError = detail.commentsError,
             selectedEventBanner = detail.bannerBitmap,
             selectedPersonAvatar = detail.personAvatarBitmap,
@@ -411,7 +466,10 @@ class MapViewModel(
             editActivityError = ctrl.editActivityError,
             isActionInProgress = ctrl.isActionInProgress,
             nowMillis = streams.nowMillis,
-            blockedUserIds = streams.blockedUserIds
+            blockedUserIds = streams.blockedUserIds,
+            placesSearchState = places.searchState,
+            selectedPlace = places.selectedPlace,
+            placeCameraRequest = places.cameraRequest
         )
     }.stateIn(
         scope = viewModelScope,
@@ -550,7 +608,37 @@ class MapViewModel(
     fun selectDistance(distance: DistanceFilter) { _controls.value = _controls.value.copy(distanceFilter = distance) }
     fun setShowPastAndCancelled(show: Boolean) { _controls.value = _controls.value.copy(showPastAndCancelled = show) }
     fun toggleShowPastAndCancelled() { _controls.value = _controls.value.copy(showPastAndCancelled = !_controls.value.showPastAndCancelled) }
-    fun updateSearchQuery(query: String) { _controls.value = _controls.value.copy(searchQuery = query) }
+    fun updateSearchQuery(query: String) {
+        _controls.value = _controls.value.copy(searchQuery = query)
+        placesController.onQueryChanged(query)
+    }
+
+    fun onMapViewportBoundsChanged(bounds: MapViewportBounds?) {
+        placesController.onViewportBoundsChanged(bounds)
+    }
+
+    fun selectPlaceSuggestion(
+        suggestion: PlaceSuggestion,
+        onPlaceSelected: () -> Unit = {}
+    ) {
+        placesController.selectSuggestion(suggestion) { place, _ ->
+            _controls.value = _controls.value.copy(
+                searchQuery = place.name,
+                isListMode = false
+            )
+            onPlaceSelected()
+        }
+    }
+
+    fun clearSearch() {
+        _controls.value = _controls.value.copy(searchQuery = "")
+        placesController.clearSearch()
+    }
+
+    fun clearSelectedPlace() {
+        placesController.clearSelectedPlace()
+    }
+
     fun resetFilters() {
         _controls.value = _controls.value.copy(
             selectedFilter = MapFilterChip.ALL,
@@ -559,6 +647,7 @@ class MapViewModel(
             showPastAndCancelled = false,
             searchQuery = ""
         )
+        placesController.clearSearch()
     }
     fun expandRadiusToMax() { _controls.value = _controls.value.copy(distanceFilter = DistanceFilter.KM_25) }
     fun toggleListMode() { _controls.value = _controls.value.copy(isListMode = !_controls.value.isListMode) }
@@ -597,7 +686,10 @@ class MapViewModel(
         _eventInvitations.value = emptyList()
         _eventComments.value = emptyList()
         _commentsLoading.value = false
+        _commentsHasMore.value = false
         _commentsError.value = null
+        commentsLimit = DEFAULT_COMMENTS_PAGE_SIZE
+        observedCommentsEventId = null
         _selectedEventBanner.value = null
         _selectedPersonAvatar.value = null
 
@@ -625,22 +717,8 @@ class MapViewModel(
                                 .collect { _eventInvitations.value = it }
                         }
                     }
-                    _commentsLoading.value = true
-                    commentsJob = viewModelScope.launch {
-                        discoveryRepository.observeEventComments(event.id)
-                            .catch { err ->
-                                _commentsLoading.value = false
-                                _commentsError.value = friendlyFirestoreErrorMessage(
-                                    err,
-                                    "Could not load event comments."
-                                )
-                            }
-                            .collect { list ->
-                                _commentsLoading.value = false
-                                _commentsError.value = null
-                                _eventComments.value = list
-                            }
-                    }
+                    observedCommentsEventId = event.id
+                    subscribeToEventComments(event.id, commentsLimit)
                     // Lazy-load Base64 event banner only when opening EventDetailSheet
                     if (event.hasBanner || event.bannerUrl == null) {
                         mediaFetchJob = viewModelScope.launch {
@@ -666,11 +744,20 @@ class MapViewModel(
 
     fun onLocationResult(result: LocationFetchResult) {
         when (result) {
-            is LocationFetchResult.Success -> onLocationUpdated(granted = true, coarse = result.location)
-            LocationFetchResult.PermissionDenied -> onLocationUpdated(granted = false, coarse = null)
+            is LocationFetchResult.Success -> onLocationUpdated(
+                granted = true,
+                coarse = result.location,
+                localDevice = result.localDevice
+            )
+            LocationFetchResult.PermissionDenied -> onLocationUpdated(
+                granted = false,
+                coarse = null,
+                localDevice = null
+            )
             LocationFetchResult.LocationDisabled -> {
                 _controls.value = _controls.value.copy(
                     locationPermissionGranted = true,
+                    localDeviceLocation = null,
                     locationLabel = "Device location off • Preview area"
                 )
             }
@@ -683,11 +770,17 @@ class MapViewModel(
         }
     }
 
-    fun onLocationUpdated(granted: Boolean, coarse: CoarseLocation?) {
+    fun onLocationUpdated(
+        granted: Boolean,
+        coarse: CoarseLocation?,
+        localDevice: LocalDeviceLocation? = null
+    ) {
+        // Public discovery center ALWAYS stores the coarsened (~1.1 km) coordinate only.
         _controls.value = _controls.value.copy(
             locationPermissionGranted = granted,
             centerLat = coarse?.lat ?: _controls.value.centerLat,
             centerLng = coarse?.lng ?: _controls.value.centerLng,
+            localDeviceLocation = if (granted) (localDevice ?: _controls.value.localDeviceLocation) else null,
             isUsingFallbackLocation = if (coarse != null) false else _controls.value.isUsingFallbackLocation,
             locationLabel = coarse?.label ?: if (granted) "Approx. area active" else "Location off • Preview city"
         )
@@ -1021,14 +1114,76 @@ class MapViewModel(
         }
     }
 
+    private fun subscribeToEventComments(eventId: String, limit: Long) {
+        commentsJob?.cancel()
+        if (_eventComments.value.isEmpty()) {
+            _commentsLoading.value = true
+        }
+        commentsJob = viewModelScope.launch {
+            discoveryRepository.observeEventCommentsPage(eventId, limit)
+                .catch { err ->
+                    _commentsLoading.value = false
+                    _commentsError.value = friendlyFirestoreErrorMessage(
+                        err,
+                        "Could not load event conversation."
+                    )
+                }
+                .collect { page ->
+                    _commentsLoading.value = false
+                    _commentsError.value = null
+                    _eventComments.value = page.comments
+                    _commentsHasMore.value = page.hasMore
+                }
+        }
+    }
+
+    fun loadMoreEventComments() {
+        val eventId = observedCommentsEventId ?: return
+        if (!_commentsHasMore.value || _commentsLoading.value) return
+        commentsLimit = (commentsLimit + DEFAULT_COMMENTS_PAGE_SIZE).coerceAtMost(500L)
+        subscribeToEventComments(eventId, commentsLimit)
+    }
+
+    fun startEvent(event: SocialEvent) {
+        if (event.sampleData || event.id.isBlank() || _controls.value.isActionInProgress) return
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val res = discoveryRepository.startEvent(event.id)
+            val nowTs = com.google.firebase.Timestamp.now()
+            val updatedMarker = if (res.isSuccess) {
+                val cur = _controls.value.selectedMarker
+                if (cur is MapMarkerItem.EventMarker && cur.event.id == event.id && cur.event.startedAt == null) {
+                    MapMarkerItem.EventMarker(cur.event.copy(startedAt = nowTs))
+                } else {
+                    cur
+                }
+            } else {
+                _controls.value.selectedMarker
+            }
+            _controls.value = _controls.value.copy(
+                isActionInProgress = false,
+                selectedMarker = updatedMarker,
+                statusMessage = if (res.isSuccess) "Event started. Memories are now unlocked."
+                else res.exceptionOrNull()?.let {
+                    friendlyFirestoreErrorMessage(it, "Could not start event.")
+                } ?: "Could not start event."
+            )
+        }
+    }
+
     fun addEventComment(eventId: String, authorName: String, text: String) {
         if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
-            val res = discoveryRepository.addEventComment(eventId, authorName, text)
+            val res = discoveryRepository.addEventComment(
+                eventId = eventId,
+                authorName = authorName,
+                text = text,
+                kind = EventCommentKind.CONVERSATION
+            )
             _controls.value = _controls.value.copy(
                 isActionInProgress = false,
-                statusMessage = if (res.isSuccess) "Memory posted."
+                statusMessage = if (res.isSuccess) "Comment posted."
                 else res.exceptionOrNull()?.let {
                     friendlyFirestoreErrorMessage(it, "Could not post comment.")
                 } ?: "Could not post comment."
@@ -1036,32 +1191,76 @@ class MapViewModel(
         }
     }
 
-    fun updateEventComment(eventId: String, commentId: String, text: String) {
+    fun publishEventMemory(event: SocialEvent, authorName: String, text: String) {
         if (_controls.value.isActionInProgress) return
+        val isHost = event.hostId == currentUserId
+        val isApproved = _myAttendance.value?.status == "APPROVED"
+        val access = EventInteractionPolicy.evaluateAccess(
+            event = event,
+            isHost = isHost,
+            isApprovedAttendee = isApproved,
+            nowMillis = _nowMillis.value
+        )
+        if (!access.canPublishMemory) {
+            _controls.value = _controls.value.copy(
+                statusMessage = access.memoryUnavailableReason ?: EventInteractionPolicy.MEMORIES_LOCKED_MESSAGE
+            )
+            return
+        }
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
-            val res = discoveryRepository.updateEventComment(eventId, commentId, text)
+            val res = discoveryRepository.publishEventMemory(event, authorName, text)
             _controls.value = _controls.value.copy(
                 isActionInProgress = false,
-                statusMessage = if (res.isSuccess) "Comment updated."
+                statusMessage = if (res.isSuccess) "Memory published."
                 else res.exceptionOrNull()?.let {
-                    friendlyFirestoreErrorMessage(it, "Could not update comment.")
-                } ?: "Could not update comment."
+                    friendlyFirestoreErrorMessage(it, EventInteractionPolicy.MEMORIES_LOCKED_MESSAGE)
+                } ?: EventInteractionPolicy.MEMORIES_LOCKED_MESSAGE
             )
         }
     }
 
-    fun deleteEventComment(eventId: String, commentId: String) {
+    fun updateEventComment(eventId: String, commentId: String, text: String, isMemory: Boolean = false) {
         if (_controls.value.isActionInProgress) return
         viewModelScope.launch {
             _controls.value = _controls.value.copy(isActionInProgress = true)
-            val res = discoveryRepository.deleteEventComment(eventId, commentId)
+            val res = discoveryRepository.updateEventComment(
+                eventId = eventId,
+                commentId = commentId,
+                text = text,
+                syncEventMemory = isMemory
+            )
             _controls.value = _controls.value.copy(
                 isActionInProgress = false,
-                statusMessage = if (res.isSuccess) "Comment removed."
-                else res.exceptionOrNull()?.let {
-                    friendlyFirestoreErrorMessage(it, "Could not delete comment.")
-                } ?: "Could not delete comment."
+                statusMessage = if (res.isSuccess) {
+                    if (isMemory) "Memory updated." else "Comment updated."
+                } else {
+                    res.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not update comment.")
+                    } ?: "Could not update comment."
+                }
+            )
+        }
+    }
+
+    fun deleteEventComment(eventId: String, commentId: String, isMemory: Boolean = false) {
+        if (_controls.value.isActionInProgress) return
+        viewModelScope.launch {
+            _controls.value = _controls.value.copy(isActionInProgress = true)
+            val res = discoveryRepository.deleteEventComment(
+                eventId = eventId,
+                commentId = commentId,
+                syncEventMemory = isMemory
+            )
+            _controls.value = _controls.value.copy(
+                isActionInProgress = false,
+                statusMessage = if (res.isSuccess) {
+                    if (isMemory) "Memory removed." else "Comment removed."
+                } else {
+                    res.exceptionOrNull()?.let {
+                        friendlyFirestoreErrorMessage(it, "Could not delete comment.")
+                    } ?: "Could not delete comment."
+                }
             )
         }
     }
@@ -1164,6 +1363,7 @@ class MapViewModel(
 
     private companion object {
         const val TAG = "MapVM"
+        const val DEFAULT_COMMENTS_PAGE_SIZE = 50L
     }
 }
 

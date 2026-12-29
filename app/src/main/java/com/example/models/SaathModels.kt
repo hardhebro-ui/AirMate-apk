@@ -125,6 +125,8 @@ data class SocialEvent(
     val endTimeMillis: Long? = null,
     val startTimestamp: Timestamp? = null,
     val endTimestamp: Timestamp? = null,
+    /** Server-stamped timestamp when the host explicitly starts the event (immutable once set). */
+    val startedAt: Timestamp? = null,
     val venueLabel: String? = null,
     val contributionDetails: String? = null,
     val rules: String? = null,
@@ -132,6 +134,8 @@ data class SocialEvent(
     val bannerUrl: String? = null,
     val requiresApproval: Boolean = false,
     val status: String = "ACTIVE",
+    /** Server-stamped timestamp when the event transitions to CANCELLED (immutable while cancelled). */
+    val cancelledAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
     // Client-only metadata for separating demo preview data from live Firestore records
@@ -190,6 +194,8 @@ data class EventComment(
     val authorId: String = "",
     val authorName: String = "",
     val text: String = "",
+    /** Optional discriminator: "CONVERSATION" (Pre-Start) or "MEMORY" (post-start). Null for legacy comments. */
+    val kind: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )

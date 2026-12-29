@@ -3,6 +3,7 @@ package com.example.repositories
 import android.graphics.Bitmap
 import com.example.common.Base64ImageHelper
 import com.example.common.EncodedImage
+import com.example.common.ImageProcessingPolicy
 import com.example.common.OperationType
 import com.example.common.handleFirestoreError
 import com.example.common.sanitizePublicPhotoUrl
@@ -24,12 +25,21 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Date
+
+interface ProfileImageStore {
+    suspend fun saveProfileImage(uid: String, encoded: EncodedImage): Result<Bitmap?>
+    suspend fun getProfileImageBitmap(uid: String, forceRefresh: Boolean = false): Result<Bitmap?>
+    suspend fun deleteProfileImage(uid: String): Result<Unit>
+}
+
+class ProfileUploadTimeoutException(message: String) : IllegalStateException(message)
 
 class UserRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth
-) {
+) : ProfileImageStore {
     private fun requireUserId(): String =
         auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
@@ -351,7 +361,7 @@ class UserRepository(
         }
     }
 
-    suspend fun saveProfileImage(uid: String, encoded: EncodedImage): Result<Bitmap?> {
+    override suspend fun saveProfileImage(uid: String, encoded: EncodedImage): Result<Bitmap?> {
         val path = "profileImages/$uid"
         return try {
             val activeUid = requireUserId()
@@ -360,11 +370,24 @@ class UserRepository(
             require(encoded.byteSize in 1..Base64ImageHelper.PROFILE_MAX_BYTES) {
                 "Profile photo must be 150 KB or smaller."
             }
-            require(encoded.imageBase64.length <= Base64ImageHelper.PROFILE_MAX_BASE64_CHARS) {
-                "Encoded profile photo exceeds size limit."
+            require(
+                ImageProcessingPolicy.isValidEncodedBase64(
+                    base64 = encoded.imageBase64,
+                    byteSize = encoded.byteSize,
+                    maxBytes = Base64ImageHelper.PROFILE_MAX_BYTES,
+                    maxBase64Chars = Base64ImageHelper.PROFILE_MAX_BASE64_CHARS
+                )
+            ) {
+                "Encoded profile photo failed size or format validation."
             }
-            require(encoded.width in 1..Base64ImageHelper.PROFILE_MAX_WIDTH &&
-                encoded.height in 1..Base64ImageHelper.PROFILE_MAX_HEIGHT) {
+            require(
+                ImageProcessingPolicy.isValidEncodedDimensions(
+                    width = encoded.width,
+                    height = encoded.height,
+                    maxWidth = Base64ImageHelper.PROFILE_MAX_WIDTH,
+                    maxHeight = Base64ImageHelper.PROFILE_MAX_HEIGHT
+                )
+            ) {
                 "Profile photo dimensions must be at most 512x512 px."
             }
             val payload = mapOf(
@@ -376,13 +399,25 @@ class UserRepository(
                 "height" to encoded.height.toLong(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            db.collection("profileImages").document(uid).set(payload).await()
+            // Bound wait time so weak/offline mobile data does not spin forever in the preview dialog.
+            val completed = withTimeoutOrNull(PROFILE_IMAGE_UPLOAD_TIMEOUT_MS) {
+                db.collection("profileImages").document(uid).set(payload).await()
+                true
+            }
+            if (completed == null) {
+                throw ProfileUploadTimeoutException(
+                    "Upload timed out. Check your internet connection and tap Retry. Your previous photo was kept."
+                )
+            }
             val bitmap = Base64ImageHelper.decodeBase64ToBitmap(
                 encoded.imageBase64,
                 Base64ImageHelper.PROFILE_MAX_BYTES
             )
             if (bitmap != null) {
                 Base64ImageHelper.putCachedProfileBitmap(uid, bitmap)
+            } else {
+                // Never leave a stale bitmap cached after a successful server overwrite.
+                Base64ImageHelper.removeCachedProfileBitmap(uid)
             }
             Result.success(bitmap)
         } catch (e: CancellationException) {
@@ -393,7 +428,7 @@ class UserRepository(
         }
     }
 
-    suspend fun getProfileImageBitmap(uid: String, forceRefresh: Boolean = false): Result<Bitmap?> {
+    override suspend fun getProfileImageBitmap(uid: String, forceRefresh: Boolean): Result<Bitmap?> {
         val path = "profileImages/$uid"
         return try {
             requireUserId()
@@ -415,6 +450,8 @@ class UserRepository(
             )
             if (bitmap != null) {
                 Base64ImageHelper.putCachedProfileBitmap(uid, bitmap)
+            } else {
+                Base64ImageHelper.removeCachedProfileBitmap(uid)
             }
             Result.success(bitmap)
         } catch (e: CancellationException) {
@@ -425,12 +462,20 @@ class UserRepository(
         }
     }
 
-    suspend fun deleteProfileImage(uid: String): Result<Unit> {
+    override suspend fun deleteProfileImage(uid: String): Result<Unit> {
         val path = "profileImages/$uid"
         return try {
             val activeUid = requireUserId()
             check(activeUid == uid) { "Signed-in user changed." }
-            db.collection("profileImages").document(uid).delete().await()
+            val completed = withTimeoutOrNull(PROFILE_IMAGE_UPLOAD_TIMEOUT_MS) {
+                db.collection("profileImages").document(uid).delete().await()
+                true
+            }
+            if (completed == null) {
+                throw ProfileUploadTimeoutException(
+                    "Remove request timed out. Check your internet connection and try again."
+                )
+            }
             Base64ImageHelper.removeCachedProfileBitmap(uid)
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -439,6 +484,10 @@ class UserRepository(
             handleFirestoreError(e, OperationType.DELETE, path)
             Result.failure(e)
         }
+    }
+
+    private companion object {
+        const val PROFILE_IMAGE_UPLOAD_TIMEOUT_MS = 25_000L
     }
 
     suspend fun updateAvailability(

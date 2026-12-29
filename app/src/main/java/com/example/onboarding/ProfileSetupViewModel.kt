@@ -1,6 +1,8 @@
 package com.example.onboarding
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.common.Base64ImageHelper
@@ -81,6 +83,7 @@ class ProfileSetupViewModel(
     val uiState: StateFlow<ProfileSetupUiState> = _uiState.asStateFlow()
 
     private var usernameCheckJob: Job? = null
+    private var activePhotoJob: Job? = null
 
     init {
         val initialUsername = _uiState.value.username
@@ -174,6 +177,32 @@ class ProfileSetupViewModel(
                 cityError = null,
                 generalError = null
             )
+        }
+    }
+
+    fun processAndStageProfilePhoto(appContext: Context, uri: Uri) {
+        if (activePhotoJob?.isActive == true || _uiState.value.isSavingPhoto) return
+        val safeContext = appContext.applicationContext ?: appContext
+        activePhotoJob = viewModelScope.launch {
+            _uiState.update { it.copy(isSavingPhoto = true, photoError = null) }
+            try {
+                val result = Base64ImageHelper.processProfileImage(safeContext, uri)
+                result.fold(
+                    onSuccess = { encoded -> onEncodedPhotoReady(encoded) },
+                    onFailure = { err ->
+                        onPhotoSaveFailed(
+                            err.localizedMessage?.takeIf { it.isNotBlank() }
+                                ?: "Could not process that image. Please try another JPEG, PNG, or WebP photo."
+                        )
+                    }
+                )
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(isSavingPhoto = false) }
+                throw e
+            } finally {
+                activePhotoJob = null
+                _uiState.update { it.copy(isSavingPhoto = false) }
+            }
         }
     }
 

@@ -202,4 +202,22 @@ class NotificationDispatchLogicTest {
             NotificationDispatchLogic.parseHealthResponse(503, """{"ok": true}""")
         )
     }
+
+    @Test
+    fun eventCompleted_serializesCleanPayloadAndUniqueWorkName() {
+        val req = NotificationDispatchRequest(
+            eventType = DispatchEventType.EVENT_COMPLETED,
+            sourceIds = mapOf("eventId" to "ev_789"),
+            idempotencyKey = "complete_ev_789"
+        )
+        val json = NotificationDispatchLogic.toSafeJsonPayload(req)
+        assertTrue(json.contains("\"eventType\":\"EVENT_COMPLETED\""))
+        assertTrue(json.contains("\"eventId\":\"ev_789\""))
+        assertTrue(json.contains("\"idempotencyKey\":\"complete_ev_789\""))
+
+        val workName = NotificationDispatchLogic.buildUniqueWorkName(req)
+        assertTrue(workName.startsWith("airmate_notif_"))
+        val cancelReq = req.copy(eventType = DispatchEventType.EVENT_CANCELLED, idempotencyKey = "cancel_ev_789")
+        assertNotEquals(workName, NotificationDispatchLogic.buildUniqueWorkName(cancelReq))
+    }
 }

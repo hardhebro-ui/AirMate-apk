@@ -114,4 +114,8 @@ class AppPreferencesRepository(private val context: Context) {
             }
         }
     }
+
+    suspend fun clearUserPreferences() {
+        context.airMatePrefsDataStore.edit { prefs -> prefs.clear() }
+    }
 }

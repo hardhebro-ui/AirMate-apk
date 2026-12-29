@@ -41,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.common.ErrorBanner
 import com.example.common.SaathAvatar
 import com.example.models.UserAccount
 import com.example.onboarding.OnboardingOptions
@@ -56,6 +57,9 @@ fun EditProfileSheet(
     profileBitmap: Bitmap?,
     isSaving: Boolean,
     isUpdatingPhoto: Boolean,
+    photoError: String? = null,
+    onDismissPhotoError: () -> Unit = {},
+    onRetryPhoto: (() -> Unit)? = null,
     onPickPhoto: () -> Unit,
     onRemovePhoto: () -> Unit,
     onSave: (displayName: String, bio: String, city: String, interests: List<String>) -> Unit,
@@ -92,6 +96,15 @@ fun EditProfileSheet(
                 fontWeight = FontWeight.Bold
             )
 
+            photoError?.let { err ->
+                ErrorBanner(
+                    message = err,
+                    onDismiss = onDismissPhotoError,
+                    onRetry = if (!isUpdatingPhoto) (onRetryPhoto ?: onPickPhoto) else null,
+                    retryLabel = "Retry"
+                )
+            }
+
             // Photo row
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -112,9 +125,18 @@ fun EditProfileSheet(
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.testTag("edit_profile_pick_photo")
                         ) {
-                            Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (profileBitmap != null) "Replace" else "Add photo")
+                            if (isUpdatingPhoto) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Processing...")
+                            } else {
+                                Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (profileBitmap != null) "Replace" else "Add photo")
+                            }
                         }
                         if (profileBitmap != null) {
                             TextButton(

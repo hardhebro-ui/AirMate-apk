@@ -1,0 +1,140 @@
+name: Test Firestore Security Rules (Emulator)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "firestore.rules"
+      - "firestore.indexes.json"
+      - "firestore.test.js"
+      - "firebase.json"
+      - ".github/workflows/firestore-rules-test.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "firestore.rules"
+      - "firestore.indexes.json"
+      - "firestore.test.js"
+      - "firebase.json"
+      - ".github/workflows/firestore-rules-test.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firestore-rules-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-rules:
+    name: Firestore Emulator Rules Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    env:
+      FIREBASE_PROJECT_ID: project-life-1066c
+      FIRESTORE_EMULATOR_HOST: "127.0.0.1:8085"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate firebase.json and firestore.indexes.json syntax
+        run: |
+          set -euo pipefail
+          python3 -m json.tool firebase.json > /dev/null
+          python3 -m json.tool firestore.indexes.json > /dev/null
+          test -f firestore.rules
+          test -f firestore.test.js
+          echo "Firebase configuration files validated."
+
+      - name: Cache Firestore Emulator binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/firebase/emulators
+          key: firebase-emulators-${{ runner.os }}-15.38.1
+
+      - name: Install emulator test dependencies (no lockfile changes)
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund \
+            firebase-tools@15.38.1 \
+            @firebase/rules-unit-testing@5.0.1 \
+            firebase@12.19.0
+
+      - name: Run Firestore Emulator rules test suite
+        run: |
+          set -euo pipefail
+          RESULTS_FILE="$(mktemp)"
+          trap 'rm -f "$RESULTS_FILE"' EXIT
+
+          npx --no-install firebase emulators:exec \
+            --only firestore \
+            --project "$FIREBASE_PROJECT_ID" \
+            "GCP_PROJECT=$FIREBASE_PROJECT_ID FIRESTORE_EMULATOR_HOST=$FIRESTORE_EMULATOR_HOST node --test --test-reporter=tap firestore.test.js" \
+            2>&1 | tee "$RESULTS_FILE"
+
+          # Verify test totals explicitly and publish a clean job summary.
+          SUMMARY_JSON=$(python3 - "$RESULTS_FILE" <<'PY'
+          import json, re, sys
+          with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+              text = f.read()
+          def extract(label):
+              m = re.findall(rf"^#\s*{label}\s+(\d+)\s*$", text, re.MULTILINE)
+              return int(m[-1]) if m else 0
+          tests = extract("tests")
+          passed = extract("pass")
+          failed = extract("fail")
+          cancelled = extract("cancelled")
+          skipped = extract("skipped")
+          data = {
+              "tests": tests,
+              "pass": passed,
+              "fail": failed,
+              "cancelled": cancelled,
+              "skipped": skipped,
+          }
+          print(json.dumps(data))
+          if tests < 37 or failed > 0 or cancelled > 0 or passed != tests:
+              sys.stderr.write(
+                  f"ERROR: Unexpected Firestore rules test totals: {data} (expected >=37 tests, 0 failures)\n"
+              )
+              sys.exit(1)
+          PY
+          )
+
+          echo "VERIFIED_TOTALS=$SUMMARY_JSON"
+          {
+            echo "### Firestore Security Rules Test Results"
+            echo ""
+            echo "- **Project ID (emulator):** \`$FIREBASE_PROJECT_ID\`"
+            echo "- **Emulator host:** \`$FIRESTORE_EMULATOR_HOST\` (from \`firebase.json\`)"
+            echo "- **Dependencies:** \`firebase-tools@15.38.1\`, \`@firebase/rules-unit-testing@5.0.1\`, \`firebase@12.19.0\`"
+            echo "- **Totals:** \`$SUMMARY_JSON\`"
+            echo "- **Deployment:** None (test-only workflow)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload emulator debug log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firestore-emulator-debug-log
+          path: |
+            firebase-debug.log
+            firestore-debug.log
+          if-no-files-found: ignore
+          retention-days: 7

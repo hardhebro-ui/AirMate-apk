@@ -539,9 +539,9 @@ test("Event RSVP enforces approval-required status, open active events, and host
     })
   );
 
-  // Cancelled event
-  await assertSucceeds(
-    aliceDb.collection("events").doc("evt_cancelled").set({
+  // Cancelled event (seeded with server-side cancelledAt)
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("events").doc("evt_cancelled").set({
       hostId: ALICE_UID,
       hostName: "Alice",
       title: "Cancelled Picnic",
@@ -556,10 +556,11 @@ test("Event RSVP enforces approval-required status, open active events, and host
       scheduledLabel: "Sun 1 PM",
       requiresApproval: false,
       status: "CANCELLED",
+      cancelledAt: now,
       createdAt: now,
       updatedAt: now,
-    })
-  );
+    });
+  });
 
   // Bob cannot self-approve on requiresApproval event
   await assertFails(
@@ -1043,11 +1044,21 @@ test("Private events, invitations, banners, and RSVP access are strictly enforce
     })
   );
 
-  // Host can edit event details and cancel; cancelling blocks new RSVPs while preserving doc
+  // Host can edit event details and cancel; cancelling requires server-controlled cancelledAt and blocks new RSVPs
+  const firebaseCompat = require("firebase/compat/app");
+  require("firebase/compat/firestore");
+  await assertFails(
+    aliceDb.collection("events").doc("evt_priv").update({
+      title: "Updated Birthday Dinner",
+      status: "CANCELLED",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
   await assertSucceeds(
     aliceDb.collection("events").doc("evt_priv").update({
       title: "Updated Birthday Dinner",
       status: "CANCELLED",
+      cancelledAt: firebaseCompat.firestore.FieldValue.serverTimestamp(),
       updatedAt: new Date(Date.now() - 500),
     })
   );
@@ -2484,7 +2495,7 @@ test("Build 03G: fcmTokens support owner-only multi-device CRUD and block outsid
   );
 });
 
-test("Build 03G: notificationPreferences are strictly owner-only default doc and non-deletable", async () => {
+test("Build 03G: notificationPreferences are strictly owner-only default doc and owner-deletable for account deletion", async () => {
   const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
   const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
   const now = new Date(Date.now() - 2000);
@@ -2524,14 +2535,15 @@ test("Build 03G: notificationPreferences are strictly owner-only default doc and
     })
   );
 
-  // Delete -> denied
-  await assertFails(prefRef.delete());
-
-  // Outsider read & write -> denied
+  // Outsider read, update, and delete -> denied
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("notificationPreferences").doc("default").get());
   await assertFails(
     bobDb.collection("users").doc(ALICE_UID).collection("notificationPreferences").doc("default").update({ enabled: false, updatedAt: now })
   );
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("notificationPreferences").doc("default").delete());
+
+  // Owner delete of default doc (account deletion cleanup) -> allowed
+  await assertSucceeds(prefRef.delete());
 });
 
 test("Build 03G: notifications enforce extended schema, owner-only access, and block cross-user spoofing", async () => {
@@ -2950,4 +2962,336 @@ test("Build 03K: bidirectional cross-account event discovery (A -> B and B -> A)
   await assertFails(unauthDb.collection("events").where("visibility", "==", "PUBLIC").limit(250).get());
 });
 
+test("Task 4: Pre-Start Conversation and Event Memories enforce server-time lifecycle and timestamp integrity", async () => {
+  const firebaseCompat = require("firebase/compat/app");
+  require("firebase/compat/firestore");
+  const serverNow = () => firebaseCompat.firestore.FieldValue.serverTimestamp();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const nowMs = Date.now();
+  const pastCreated = new Date(nowMs - 5000);
+  const futureStartMs = nowMs + 2 * 60 * 60 * 1000;
+  const futureEndMs = nowMs + 5 * 60 * 60 * 1000;
 
+  const baseEvent = (overrides = {}) => ({
+    hostId: ALICE_UID,
+    hostName: "Alice",
+    title: "Evening Walk & Coffee",
+    description: "Meet at the main gate.",
+    category: "COFFEE",
+    areaLabel: "Central Park",
+    coarseLat: 37.77,
+    coarseLng: -122.43,
+    visibility: "PUBLIC",
+    attendeeCount: 1,
+    maxAttendees: 10,
+    scheduledLabel: "Today, later",
+    startTimeMillis: futureStartMs,
+    endTimeMillis: futureEndMs,
+    startTimestamp: new Date(futureStartMs),
+    endTimestamp: new Date(futureEndMs),
+    requiresApproval: false,
+    status: "ACTIVE",
+    createdAt: pastCreated,
+    updatedAt: pastCreated,
+    ...overrides,
+  });
+
+  // 1. Fabricated past startedAt on create is rejected
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t4_forged").set(
+      baseEvent({ startedAt: new Date(nowMs - 60000) })
+    )
+  );
+
+  // 2. Inconsistent startTimestamp vs startTimeMillis is rejected
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t4_mismatch").set(
+      baseEvent({
+        startTimeMillis: futureStartMs,
+        startTimestamp: new Date(nowMs - 60000),
+      })
+    )
+  );
+
+  // 3. Valid upcoming event created + Bob joins as APPROVED attendee
+  await assertSucceeds(aliceDb.collection("events").doc("evt_t4_main").set(baseEvent()));
+  await assertSucceeds(
+    bobDb.collection("events").doc("evt_t4_main").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_t4_main",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "APPROVED",
+      createdAt: pastCreated,
+      updatedAt: pastCreated,
+    })
+  );
+
+  // 4. Pre-Start Conversation comment succeeds before event start
+  await assertSucceeds(
+    bobDb.collection("events").doc("evt_t4_main").collection("comments").doc("c_pre_1").set({
+      eventId: "evt_t4_main",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      text: "What gate are we meeting at?",
+      kind: "CONVERSATION",
+      createdAt: pastCreated,
+      updatedAt: pastCreated,
+    })
+  );
+
+  // 5. Event Memory (both comments kind=MEMORY and eventMemories) REJECTED before event starts
+  await assertFails(
+    bobDb.collection("events").doc("evt_t4_main").collection("comments").doc("m_early_cmt").set({
+      eventId: "evt_t4_main",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      text: "Trying to post early memory",
+      kind: "MEMORY",
+      createdAt: serverNow(),
+      updatedAt: serverNow(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("eventMemories").doc("m_early_mem").set({
+      eventId: "evt_t4_main",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      caption: "Trying to bypass UI via eventMemories",
+      visibility: "PUBLIC",
+      createdAt: serverNow(),
+    })
+  );
+
+  // 6. Host cannot backdate startTimestamp or forge startedAt in the past to unlock memories early
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t4_main").update({
+      startTimeMillis: nowMs - 60000,
+      startTimestamp: new Date(nowMs - 60000),
+      updatedAt: serverNow(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t4_main").update({
+      startedAt: new Date(nowMs - 60000),
+      updatedAt: serverNow(),
+    })
+  );
+
+  // 7. Missing startTimestamp / startedAt event rejects memory publication
+  const noStartEvent = baseEvent();
+  delete noStartEvent.startTimeMillis;
+  delete noStartEvent.endTimeMillis;
+  delete noStartEvent.startTimestamp;
+  delete noStartEvent.endTimestamp;
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_t4_nostart").set(noStartEvent)
+  );
+  await assertFails(
+    aliceDb.collection("eventMemories").doc("m_nostart").set({
+      eventId: "evt_t4_nostart",
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      caption: "No start time set yet",
+      visibility: "PUBLIC",
+      createdAt: serverNow(),
+    })
+  );
+
+  // 8. Host explicitly starts event with serverTimestamp(); startedAt is then immutable
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_t4_main").update({
+      startedAt: serverNow(),
+      updatedAt: serverNow(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t4_main").update({
+      startedAt: serverNow(),
+      updatedAt: serverNow(),
+    })
+  );
+
+  // 9. Post-start Memory accepted with server timestamp for host & approved attendee
+  await assertSucceeds(
+    bobDb.collection("events").doc("evt_t4_main").collection("comments").doc("m_ok_1").set({
+      eventId: "evt_t4_main",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      text: "Awesome walk!",
+      kind: "MEMORY",
+      createdAt: serverNow(),
+      updatedAt: serverNow(),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("eventMemories").doc("m_ok_1").set({
+      eventId: "evt_t4_main",
+      eventTitle: "Evening Walk & Coffee",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      caption: "Awesome walk!",
+      visibility: "PUBLIC",
+      createdAt: serverNow(),
+      updatedAt: serverNow(),
+    })
+  );
+
+  // 10. Manipulated client createdAt on post-start memory is rejected
+  await assertFails(
+    bobDb.collection("eventMemories").doc("m_bad_ts").set({
+      eventId: "evt_t4_main",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      caption: "Backdated memory",
+      visibility: "PUBLIC",
+      createdAt: new Date(nowMs - 3600000),
+    })
+  );
+
+  // 11. Unauthorized non-participant (Charlie) cannot publish memory
+  await assertFails(
+    charlieDb.collection("eventMemories").doc("m_charlie").set({
+      eventId: "evt_t4_main",
+      authorId: CHARLIE_UID,
+      authorName: "Charlie",
+      caption: "Wasn't invited",
+      visibility: "PUBLIC",
+      createdAt: serverNow(),
+    })
+  );
+
+  // 12. Comment kind cannot be mutated on edit; ownership & host moderation stay intact
+  await assertFails(
+    bobDb.collection("events").doc("evt_t4_main").collection("comments").doc("c_pre_1").update({
+      text: "Trying to promote comment to memory",
+      kind: "MEMORY",
+      updatedAt: serverNow(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("events").doc("evt_t4_main").collection("comments").doc("m_ok_1").update({
+      text: "Changed mind",
+      kind: "CONVERSATION",
+      updatedAt: serverNow(),
+    })
+  );
+  await assertSucceeds(
+    bobDb.collection("events").doc("evt_t4_main").collection("comments").doc("c_pre_1").update({
+      text: "Updated question: main or east gate?",
+      updatedAt: serverNow(),
+    })
+  );
+  await assertFails(
+    charlieDb.collection("events").doc("evt_t4_main").collection("comments").doc("c_pre_1").delete()
+  );
+  await assertSucceeds(
+    aliceDb.collection("eventMemories").doc("m_ok_1").delete()
+  );
+
+  // 13. Cancelled event requires server-controlled cancelledAt and rejects new memories even if startedAt was previously set
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t4_main").update({
+      status: "CANCELLED",
+      updatedAt: serverNow(),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_t4_main").update({
+      status: "CANCELLED",
+      cancelledAt: serverNow(),
+      updatedAt: serverNow(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("eventMemories").doc("m_after_cancel").set({
+      eventId: "evt_t4_main",
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      caption: "Should be blocked on cancelled event",
+      visibility: "PUBLIC",
+      createdAt: serverNow(),
+    })
+  );
+});
+
+test("Task 6: cancelledAt enforces server-controlled timestamps, immutability, and server-only maintenanceState", async () => {
+  const firebaseCompat = require("firebase/compat/app");
+  require("firebase/compat/firestore");
+  const serverNow = () => firebaseCompat.firestore.FieldValue.serverTimestamp();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const past = new Date(Date.now() - 60_000);
+
+  const validEvent = (overrides = {}) => ({
+    hostId: ALICE_UID,
+    hostName: "Alice",
+    title: "Evening Coffee Meetup",
+    description: "Casual hangout.",
+    category: "COFFEE",
+    areaLabel: "SoMa",
+    coarseLat: 37.78,
+    coarseLng: -122.4,
+    visibility: "PUBLIC",
+    attendeeCount: 1,
+    maxAttendees: 10,
+    scheduledLabel: "Tomorrow 6 PM",
+    status: "ACTIVE",
+    createdAt: past,
+    updatedAt: past,
+    ...overrides,
+  });
+
+  // Cannot create CANCELLED event without cancelledAt or with backdated cancelledAt
+  await assertFails(aliceDb.collection("events").doc("evt_t6_no_ts").set(validEvent({ status: "CANCELLED" })));
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t6_past_ts").set(validEvent({ status: "CANCELLED", cancelledAt: past }))
+  );
+  // Cannot attach cancelledAt to ACTIVE event
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t6_active_ts").set(validEvent({ status: "ACTIVE", cancelledAt: serverNow() }))
+  );
+
+  // Create ACTIVE event, reject forged cancelledAt or missing cancelledAt on cancel
+  await assertSucceeds(aliceDb.collection("events").doc("evt_t6_main").set(validEvent()));
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t6_main").update({ status: "CANCELLED", updatedAt: serverNow() })
+  );
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t6_main").update({
+      status: "CANCELLED",
+      cancelledAt: past,
+      updatedAt: serverNow(),
+    })
+  );
+  // Non-host cannot cancel
+  await assertFails(
+    bobDb.collection("events").doc("evt_t6_main").update({
+      status: "CANCELLED",
+      cancelledAt: serverNow(),
+      updatedAt: serverNow(),
+    })
+  );
+  // Valid host cancellation with serverTimestamp()
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_t6_main").update({
+      status: "CANCELLED",
+      cancelledAt: serverNow(),
+      updatedAt: serverNow(),
+    })
+  );
+  // Existing cancelledAt cannot be overwritten or removed while CANCELLED
+  await assertFails(
+    aliceDb.collection("events").doc("evt_t6_main").update({
+      status: "CANCELLED",
+      cancelledAt: serverNow(),
+      updatedAt: serverNow(),
+    })
+  );
+  // maintenanceState is strictly server-only (denied to clients)
+  await assertFails(aliceDb.collection("maintenanceState").doc("cancelledEventCleanup").get());
+  await assertFails(
+    aliceDb.collection("maintenanceState").doc("cancelledEventCleanup").set({ lockedUntil: null })
+  );
+});

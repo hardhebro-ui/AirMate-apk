@@ -1,6 +1,8 @@
 package com.example.authentication
 
 import android.util.Log
+import com.example.account.AccountDeletionErrorCode
+import com.example.account.DeletionReauthOutcome
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.auth.EmailAuthProvider
@@ -220,6 +222,79 @@ object EmailAuthManager {
                 "stage=link_password event=failure class=${e.javaClass.simpleName} code=${(e as? FirebaseAuthException)?.errorCode ?: "none"}"
             )
             Result.failure(IllegalStateException(friendlyEmailAuthError(e, isSignUp = true)))
+        }
+    }
+
+    /**
+     * Reauthenticates the currently signed-in Email/Password user prior to sensitive actions
+     * such as permanent account deletion. Never logs passwords or credentials.
+     */
+    suspend fun reauthenticateWithPassword(password: String): DeletionReauthOutcome {
+        val user = Firebase.auth.currentUser
+            ?: return DeletionReauthOutcome.Failure(
+                message = "You must be signed in to verify your identity.",
+                code = AccountDeletionErrorCode.NOT_SIGNED_IN
+            )
+        val email = user.email
+            ?: return DeletionReauthOutcome.Failure(
+                message = "No email address is attached to this account.",
+                code = AccountDeletionErrorCode.INVALID_CREDENTIALS
+            )
+        if (!connectedProviders(user).hasPassword) {
+            return DeletionReauthOutcome.Failure(
+                message = "This account uses Google Sign-In. Please verify with Google instead.",
+                code = AccountDeletionErrorCode.INVALID_CREDENTIALS
+            )
+        }
+        if (password.isBlank()) {
+            return DeletionReauthOutcome.Failure(
+                message = "Please enter your password to continue.",
+                code = AccountDeletionErrorCode.INVALID_CREDENTIALS
+            )
+        }
+        return try {
+            val credential = EmailAuthProvider.getCredential(email, password)
+            user.reauthenticate(credential).await()
+            Log.i(AUTH_LOG_TAG, "stage=reauth_password event=success")
+            DeletionReauthOutcome.Success
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseNetworkException) {
+            Log.w(AUTH_LOG_TAG, "stage=reauth_password event=network_error")
+            DeletionReauthOutcome.Failure(
+                message = "Network error while verifying your password. Please reconnect and try again.",
+                code = AccountDeletionErrorCode.NETWORK_ERROR
+            )
+        } catch (e: FirebaseAuthRecentLoginRequiredException) {
+            DeletionReauthOutcome.Failure(
+                message = "Your session expired. Please sign out, sign back in, and try again.",
+                code = AccountDeletionErrorCode.RECENT_LOGIN_REQUIRED
+            )
+        } catch (e: FirebaseAuthInvalidCredentialsException) {
+            Log.w(AUTH_LOG_TAG, "stage=reauth_password event=invalid_credentials")
+            DeletionReauthOutcome.Failure(
+                message = "Incorrect password. Please check your password and try again.",
+                code = AccountDeletionErrorCode.INVALID_CREDENTIALS
+            )
+        } catch (e: FirebaseAuthException) {
+            Log.w(AUTH_LOG_TAG, "stage=reauth_password event=failure code=${e.errorCode}")
+            val code = when (e.errorCode) {
+                "ERROR_WRONG_PASSWORD", "ERROR_INVALID_CREDENTIAL" -> AccountDeletionErrorCode.INVALID_CREDENTIALS
+                "ERROR_USER_MISMATCH" -> AccountDeletionErrorCode.USER_MISMATCH
+                "ERROR_NETWORK_REQUEST_FAILED" -> AccountDeletionErrorCode.NETWORK_ERROR
+                "ERROR_REQUIRES_RECENT_LOGIN" -> AccountDeletionErrorCode.RECENT_LOGIN_REQUIRED
+                else -> AccountDeletionErrorCode.UNKNOWN
+            }
+            DeletionReauthOutcome.Failure(
+                message = friendlyEmailAuthError(e, isSignUp = false),
+                code = code
+            )
+        } catch (e: Exception) {
+            Log.w(AUTH_LOG_TAG, "stage=reauth_password event=failure class=${e.javaClass.simpleName}")
+            DeletionReauthOutcome.Failure(
+                message = friendlyEmailAuthError(e, isSignUp = false),
+                code = AccountDeletionErrorCode.UNKNOWN
+            )
         }
     }
 

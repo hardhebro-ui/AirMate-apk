@@ -14,12 +14,15 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import com.example.R
+import com.example.account.AccountDeletionErrorCode
+import com.example.account.DeletionReauthOutcome
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseNetworkException
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
@@ -463,6 +466,155 @@ fun onGoogleSignInClicked(
                 "${sanitizeAuthMessage(e.localizedMessage).takeUnless { it == "none" } ?: "Sign in failed. Please try again."} (${e.javaClass.simpleName})"
             )
         }
+    }
+}
+
+/**
+ * Reauthenticates the currently signed-in Google user using Credential Manager.
+ * Always calls [com.google.firebase.auth.FirebaseUser.reauthenticate] (never signInWithCredential)
+ * so picking a different Google account fails safely with USER_MISMATCH rather than switching accounts.
+ */
+suspend fun reauthenticateWithGoogle(
+    context: Context,
+    credentialManager: CredentialManager
+): DeletionReauthOutcome {
+    val currentUser = Firebase.auth.currentUser
+        ?: return DeletionReauthOutcome.Failure(
+            message = "You must be signed in to verify your identity.",
+            code = AccountDeletionErrorCode.NOT_SIGNED_IN
+        )
+    val activity = context.findActivity()
+        ?: return DeletionReauthOutcome.Failure(
+            message = "Unable to launch Google verification without an Activity context.",
+            code = AccountDeletionErrorCode.UNKNOWN
+        )
+    val clientId = try {
+        context.getString(R.string.default_web_client_id)
+    } catch (_: Exception) {
+        return DeletionReauthOutcome.Failure(
+            message = "Google Sign-In configuration is missing on this build.",
+            code = AccountDeletionErrorCode.UNKNOWN
+        )
+    }
+    if (clientId.isBlank()) {
+        return DeletionReauthOutcome.Failure(
+            message = "Google Sign-In configuration is empty on this build.",
+            code = AccountDeletionErrorCode.UNKNOWN
+        )
+    }
+
+    val primaryRequest = GetCredentialRequest.Builder()
+        .addCredentialOption(GetSignInWithGoogleOption.Builder(serverClientId = clientId).build())
+        .build()
+
+    val cred = try {
+        credentialManager.getCredential(activity, primaryRequest).credential
+    } catch (e: GetCredentialCancellationException) {
+        if (!isLikelyAccountReauthFailure(e)) {
+            Log.w(AUTH_LOG_TAG, "stage=reauth_google event=cancelled type=${e.type}")
+            return DeletionReauthOutcome.Cancelled
+        }
+        try {
+            val fallbackRequest = GetCredentialRequest.Builder()
+                .addCredentialOption(
+                    GetGoogleIdOption.Builder()
+                        .setFilterByAuthorizedAccounts(false)
+                        .setServerClientId(clientId)
+                        .setAutoSelectEnabled(false)
+                        .build()
+                )
+                .build()
+            credentialManager.getCredential(activity, fallbackRequest).credential
+        } catch (_: GetCredentialCancellationException) {
+            return DeletionReauthOutcome.Cancelled
+        } catch (fbCoroutineCancel: CancellationException) {
+            throw fbCoroutineCancel
+        } catch (fbErr: Exception) {
+            Log.w(AUTH_LOG_TAG, "stage=reauth_google event=fallback_failed class=${fbErr.javaClass.simpleName}")
+            return DeletionReauthOutcome.Failure(
+                message = "Could not verify your Google account. Please check your connection and try again.",
+                code = AccountDeletionErrorCode.INVALID_CREDENTIALS
+            )
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: GetCredentialException) {
+        Log.w(AUTH_LOG_TAG, "stage=reauth_google event=cm_failed type=${e.type}")
+        return DeletionReauthOutcome.Failure(
+            message = friendlyCredentialExceptionMessage(e),
+            code = AccountDeletionErrorCode.INVALID_CREDENTIALS
+        )
+    } catch (e: Exception) {
+        Log.w(AUTH_LOG_TAG, "stage=reauth_google event=failed class=${e.javaClass.simpleName}")
+        return DeletionReauthOutcome.Failure(
+            message = "Could not verify your Google account. Please try again.",
+            code = AccountDeletionErrorCode.UNKNOWN
+        )
+    }
+
+    if (cred !is CustomCredential || cred.type != TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+        return DeletionReauthOutcome.Failure(
+            message = "Unexpected credential returned by Google Sign-In.",
+            code = AccountDeletionErrorCode.INVALID_CREDENTIALS
+        )
+    }
+    val googleCred = try {
+        GoogleIdTokenCredential.createFrom(cred.data)
+    } catch (_: GoogleIdTokenParsingException) {
+        return DeletionReauthOutcome.Failure(
+            message = "Could not read Google verification response. Please try again.",
+            code = AccountDeletionErrorCode.INVALID_CREDENTIALS
+        )
+    }
+    if (googleCred.idToken.isBlank()) {
+        return DeletionReauthOutcome.Failure(
+            message = "Google returned an empty verification token. Please try again.",
+            code = AccountDeletionErrorCode.INVALID_CREDENTIALS
+        )
+    }
+
+    val expectedEmail = currentUser.email?.trim()?.lowercase()
+    val pickedEmail = googleCred.id.trim().lowercase()
+    if (!expectedEmail.isNullOrBlank() && pickedEmail.isNotBlank() && expectedEmail != pickedEmail) {
+        Log.w(AUTH_LOG_TAG, "stage=reauth_google event=email_mismatch")
+        return DeletionReauthOutcome.Failure(
+            message = "Please choose the same Google account that is currently signed in to AirMate.",
+            code = AccountDeletionErrorCode.USER_MISMATCH
+        )
+    }
+
+    return try {
+        currentUser.reauthenticate(GoogleAuthProvider.getCredential(googleCred.idToken, null)).await()
+        Log.i(AUTH_LOG_TAG, "stage=reauth_google event=success")
+        DeletionReauthOutcome.Success
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: FirebaseNetworkException) {
+        DeletionReauthOutcome.Failure(
+            message = "Network error while verifying with Google. Please reconnect and try again.",
+            code = AccountDeletionErrorCode.NETWORK_ERROR
+        )
+    } catch (e: FirebaseAuthException) {
+        Log.w(AUTH_LOG_TAG, "stage=reauth_google event=firebase_failure code=${e.errorCode}")
+        val code = when (e.errorCode) {
+            "ERROR_USER_MISMATCH" -> AccountDeletionErrorCode.USER_MISMATCH
+            "ERROR_INVALID_CREDENTIAL" -> AccountDeletionErrorCode.INVALID_CREDENTIALS
+            "ERROR_NETWORK_REQUEST_FAILED" -> AccountDeletionErrorCode.NETWORK_ERROR
+            "ERROR_REQUIRES_RECENT_LOGIN" -> AccountDeletionErrorCode.RECENT_LOGIN_REQUIRED
+            else -> AccountDeletionErrorCode.UNKNOWN
+        }
+        val msg = if (code == AccountDeletionErrorCode.USER_MISMATCH) {
+            "Please select the same Google account currently signed in to AirMate."
+        } else {
+            friendlyFirebaseAuthMessage(e)
+        }
+        DeletionReauthOutcome.Failure(message = msg, code = code)
+    } catch (e: Exception) {
+        Log.w(AUTH_LOG_TAG, "stage=reauth_google event=firebase_failure class=${e.javaClass.simpleName}")
+        DeletionReauthOutcome.Failure(
+            message = "Could not verify your Google account. Please try again.",
+            code = AccountDeletionErrorCode.UNKNOWN
+        )
     }
 }
 

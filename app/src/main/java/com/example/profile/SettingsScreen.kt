@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Info
@@ -72,8 +73,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.account.AccountDeletionState
+import com.example.account.DeleteAccountFlowDialog
 import com.example.authentication.AuthValidation
 import com.example.authentication.EmailAuthManager
+import com.example.common.ErrorBanner
 import com.example.domain.AvailabilityDuration
 import com.example.models.DistanceFilter
 import com.example.preferences.AppPreferences
@@ -99,6 +103,12 @@ fun SettingsScreen(
     onOpenNotificationSettings: () -> Unit,
     onOpenAppUpdates: () -> Unit,
     hasUpdateAvailable: Boolean = false,
+    accountDeletionState: AccountDeletionState = AccountDeletionState.Idle,
+    onDeleteAccountWithPassword: (String) -> Unit = {},
+    onDeleteAccountWithGoogle: () -> Unit = {},
+    onRetryDeleteAccount: () -> Unit = {},
+    onResetDeleteAccountState: () -> Unit = {},
+    onResetDeleteAccountToReauth: () -> Unit = onResetDeleteAccountState,
     onSignOutClick: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
@@ -132,6 +142,7 @@ fun SettingsScreen(
     var showTermsDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
     var showBlockedUsers by remember { mutableStateOf(false) }
+    var showDeleteAccountDialog by remember { mutableStateOf(false) }
 
     BackHandler(onBack = onBack)
 
@@ -209,6 +220,39 @@ fun SettingsScreen(
                         ) {
                             Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.weight(1f))
                             TextButton(onClick = { feedbackError = null }) { Text("OK") }
+                        }
+                    }
+                }
+            }
+            state.photoError?.let { msg ->
+                item(key = "settings_photo_err") {
+                    ErrorBanner(
+                        message = msg,
+                        onDismiss = { profileViewModel.clearPhotoMessages() },
+                        onRetry = {
+                            if (!profileViewModel.retryStagedPhotoUpload()) {
+                                onPickPhotoClick()
+                            }
+                        },
+                        retryLabel = "Retry"
+                    )
+                }
+            }
+            state.photoStatusMessage?.let { msg ->
+                item(key = "settings_photo_msg") {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = extended.availableGreen.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, extended.availableGreen.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = extended.availableGreen, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { profileViewModel.clearPhotoMessages() }) { Text("OK") }
                         }
                     }
                 }
@@ -316,6 +360,18 @@ fun SettingsScreen(
                         onClick = { showSignOutDialog = true },
                         tag = "settings_sign_out"
                     )
+                    SettingsDivider()
+                    SettingsActionRow(
+                        icon = Icons.Rounded.DeleteForever,
+                        title = "Delete account",
+                        subtitle = "Permanently remove your account and personal data",
+                        isDestructive = true,
+                        onClick = {
+                            onResetDeleteAccountState()
+                            showDeleteAccountDialog = true
+                        },
+                        tag = "settings_delete_account"
+                    )
                 }
             }
 
@@ -333,8 +389,17 @@ fun SettingsScreen(
                     SettingsActionRow(
                         icon = Icons.Rounded.PhotoCamera,
                         title = "Change profile picture",
-                        subtitle = "Compressed JPEG • max 150 KB, stored privately",
-                        onClick = onPickPhotoClick,
+                        subtitle = if (state.isUpdatingPhoto) {
+                            "Processing or uploading photo…"
+                        } else {
+                            "Compressed JPEG • max 150 KB, stored privately"
+                        },
+                        trailing = if (state.isUpdatingPhoto) {
+                            { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) }
+                        } else {
+                            null
+                        },
+                        onClick = { if (!state.isUpdatingPhoto) onPickPhotoClick() },
                         tag = "settings_change_photo"
                     )
                 }
@@ -679,6 +744,26 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = { showTermsDialog = false }) { Text("Close") }
             }
+        )
+    }
+
+    if (showDeleteAccountDialog) {
+        DeleteAccountFlowDialog(
+            email = currentUser.email,
+            providers = providers,
+            deletionState = accountDeletionState,
+            onDismiss = {
+                if (accountDeletionState !is AccountDeletionState.Deleting &&
+                    accountDeletionState !is AccountDeletionState.Reauthenticating
+                ) {
+                    showDeleteAccountDialog = false
+                    onResetDeleteAccountState()
+                }
+            },
+            onResetToReauth = onResetDeleteAccountToReauth,
+            onConfirmPasswordDeletion = onDeleteAccountWithPassword,
+            onConfirmGoogleDeletion = onDeleteAccountWithGoogle,
+            onRetryDeletionAfterReauth = onRetryDeleteAccount
         )
     }
 }

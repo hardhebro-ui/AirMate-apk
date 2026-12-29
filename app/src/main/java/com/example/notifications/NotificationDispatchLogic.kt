@@ -9,6 +9,7 @@ enum class DispatchEventType {
     EVENT_RSVP_STATUS,
     EVENT_UPDATED,
     EVENT_CANCELLED,
+    EVENT_COMPLETED,
     EVENT_INVITATION,
     EVENT_INVITATION_RESPONSE,
     EVENT_COMMENT,
@@ -46,6 +47,7 @@ object NotificationDispatchLogic {
     private const val DISPATCH_PATH = "/v1/notifications/dispatch"
     private const val HEALTH_PATH = "/health"
     private const val TEST_PATH = "/v1/notifications/test"
+    private const val ACCOUNT_CLEANUP_PATH = "/v1/account/cleanup"
     const val MAX_RETRY_ATTEMPTS = 4
 
     /**
@@ -82,6 +84,11 @@ object NotificationDispatchLogic {
     fun buildTestEndpoint(rawBaseUrl: String?): String? {
         val base = normalizeWorkerBaseUrl(rawBaseUrl) ?: return null
         return "$base$TEST_PATH"
+    }
+
+    fun buildAccountCleanupEndpoint(rawBaseUrl: String?): String? {
+        val base = normalizeWorkerBaseUrl(rawBaseUrl) ?: return null
+        return "$base$ACCOUNT_CLEANUP_PATH"
     }
 
     fun parseHealthResponse(statusCode: Int, rawBody: String?): WorkerHealthStatus {

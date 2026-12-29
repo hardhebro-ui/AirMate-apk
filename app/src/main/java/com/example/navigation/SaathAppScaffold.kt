@@ -1,6 +1,7 @@
 package com.example.navigation
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
@@ -90,6 +91,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.account.AccountDeletionCoordinator
+import com.example.account.AccountDeletionState
+import com.example.account.DeletionReauthOutcome
+import com.example.account.FirestoreAccountDeletionDataSource
+import com.example.authentication.EmailAuthManager
+import com.example.authentication.reauthenticateWithGoogle
 import com.example.authentication.signOutFromSaath
 import com.example.common.Base64ImageHelper
 import com.example.common.SaathAvatar
@@ -119,6 +126,7 @@ import com.example.preferences.AppPreferences
 import com.example.preferences.AppPreferencesRepository
 import com.example.preferences.AppThemeMode
 import com.example.profile.EditProfileSheet
+import com.example.profile.ProfilePhotoPreviewDialog
 import com.example.profile.ProfileScreen
 import com.example.profile.ProfileViewModel
 import com.example.profile.SettingsScreen
@@ -187,6 +195,31 @@ fun SaathAppScaffold(
     val inboxRepo = remember(db, notificationDispatcher) {
         InboxRepository(db, Firebase.auth, notificationDispatcher)
     }
+    val preferencesRepo = remember(context) {
+        AppPreferencesRepository(context.applicationContext)
+    }
+    val accountDeletionCoordinator = remember(user.uid, db, preferencesRepo, credentialManager) {
+        AccountDeletionCoordinator(
+            FirestoreAccountDeletionDataSource(
+                context = context.applicationContext,
+                db = db,
+                auth = Firebase.auth,
+                preferencesRepository = preferencesRepo,
+                credentialManager = credentialManager
+            )
+        )
+    }
+    val accountDeletionState by accountDeletionCoordinator.state.collectAsStateWithLifecycle()
+
+    LaunchedEffect(accountDeletionState) {
+        if (accountDeletionState is AccountDeletionState.Success) {
+            showSettings = false
+            showNotificationSettings = false
+            showAppUpdates = false
+            showEditProfile = false
+            activeChat = null
+        }
+    }
 
     val mapViewModel: MapViewModel = viewModel(
         key = "map_${user.uid}",
@@ -198,7 +231,8 @@ fun SaathAppScaffold(
                     DiscoveryRepository(fs, Firebase.auth, notificationDispatcher),
                     InboxRepository(fs, Firebase.auth, notificationDispatcher),
                     UserRepository(fs, Firebase.auth),
-                    user.uid
+                    user.uid,
+                    com.example.map.GooglePlacesDataSource(app)
                 )
             }
         }
@@ -347,31 +381,34 @@ fun SaathAppScaffold(
     val photoUrl = sanitizePublicPhotoUrl(profileState.account?.photoUrl)
         ?: sanitizePublicPhotoUrl(user.photoUrl?.toString())
 
-    // Shared photo picker for Settings and EditProfileSheet (routes into ProfileScreen's preview-before-save dialog).
+    // Shared photo picker for Settings and EditProfileSheet (routes into ProfilePhotoPreviewDialog above current screen).
+    val sharedFallbackDocPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            profileViewModel.processAndStageProfilePhoto(context.applicationContext, uri)
+        }
+    }
+
     val sharedPhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            profileViewModel.setProcessingPhoto(true)
-            scope.launch {
-                val res = Base64ImageHelper.processProfileImage(context, uri)
-                res.fold(
-                    onSuccess = { encoded ->
-                        profileViewModel.stageProfileImagePreview(encoded)
-                        if (showSettings) {
-                            showSettings = false
-                            val profileIdx = TOP_LEVEL_ROUTES.indexOf(SaathRoutes.PROFILE).takeIf { it >= 0 } ?: 3
-                            if (pagerState.currentPage != profileIdx) {
-                                pagerState.scrollToPage(profileIdx)
-                            }
-                        }
-                    },
-                    onFailure = { err ->
-                        profileViewModel.setPhotoError(
-                            err.localizedMessage ?: "Could not process selected photo."
-                        )
-                    }
-                )
+            profileViewModel.processAndStageProfilePhoto(context.applicationContext, uri)
+        }
+    }
+
+    fun launchSharedPhotoPicker() {
+        if (profileState.isUpdatingPhoto) return
+        try {
+            sharedPhotoPicker.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        } catch (_: ActivityNotFoundException) {
+            try {
+                sharedFallbackDocPicker.launch(arrayOf("image/*"))
+            } catch (_: ActivityNotFoundException) {
+                profileViewModel.setPhotoError("No photo picker app is available on this device.")
             }
         }
     }
@@ -623,14 +660,56 @@ fun SaathAppScaffold(
                     showSettings = false
                     showEditProfile = true
                 },
-                onPickPhotoClick = {
-                    sharedPhotoPicker.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
-                },
+                onPickPhotoClick = { launchSharedPhotoPicker() },
                 onOpenNotificationSettings = { showNotificationSettings = true },
                 onOpenAppUpdates = { showAppUpdates = true },
                 hasUpdateAvailable = updateState.hasUpdateBadge,
+                accountDeletionState = accountDeletionState,
+                onDeleteAccountWithPassword = { password ->
+                    scope.launch {
+                        accountDeletionCoordinator.markReauthenticating()
+                        when (val reauth = EmailAuthManager.reauthenticateWithPassword(password)) {
+                            DeletionReauthOutcome.Success -> {
+                                accountDeletionCoordinator.executeDeletion(
+                                    expectedUid = user.uid,
+                                    onBeforeDataCleanup = { notificationViewModel.cancelListeners() }
+                                )
+                            }
+                            DeletionReauthOutcome.Cancelled -> accountDeletionCoordinator.recordReauthCancelled()
+                            is DeletionReauthOutcome.Failure -> accountDeletionCoordinator.recordReauthFailure(reauth)
+                        }
+                    }
+                },
+                onDeleteAccountWithGoogle = {
+                    scope.launch {
+                        accountDeletionCoordinator.markReauthenticating()
+                        when (val reauth = reauthenticateWithGoogle(context, credentialManager)) {
+                            DeletionReauthOutcome.Success -> {
+                                accountDeletionCoordinator.executeDeletion(
+                                    expectedUid = user.uid,
+                                    onBeforeDataCleanup = { notificationViewModel.cancelListeners() }
+                                )
+                            }
+                            DeletionReauthOutcome.Cancelled -> accountDeletionCoordinator.recordReauthCancelled()
+                            is DeletionReauthOutcome.Failure -> accountDeletionCoordinator.recordReauthFailure(reauth)
+                        }
+                    }
+                },
+                onRetryDeleteAccount = {
+                    scope.launch {
+                        accountDeletionCoordinator.executeDeletion(
+                            expectedUid = user.uid,
+                            onBeforeDataCleanup = { notificationViewModel.cancelListeners() }
+                        )
+                    }
+                },
+                onResetDeleteAccountState = {
+                    // Preserves completedSteps if partial cleanup already ran so retry stays safe.
+                    accountDeletionCoordinator.resetErrorIfIdle()
+                },
+                onResetDeleteAccountToReauth = {
+                    accountDeletionCoordinator.resetErrorIfIdle()
+                },
                 onSignOutClick = {
                     showSettings = false
                     showNotificationSettings = false
@@ -724,11 +803,14 @@ fun SaathAppScaffold(
             profileBitmap = profileState.profileBitmap,
             isSaving = profileState.isSavingProfile,
             isUpdatingPhoto = profileState.isUpdatingPhoto,
-            onPickPhoto = {
-                sharedPhotoPicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
+            photoError = profileState.photoError,
+            onDismissPhotoError = { profileViewModel.clearPhotoMessages() },
+            onRetryPhoto = {
+                if (!profileViewModel.retryStagedPhotoUpload()) {
+                    launchSharedPhotoPicker()
+                }
             },
+            onPickPhoto = { launchSharedPhotoPicker() },
             onRemovePhoto = { profileViewModel.deleteProfileImage() },
             onSave = { name, bio, city, interests ->
                 profileViewModel.updateProfileDetails(
@@ -740,6 +822,24 @@ fun SaathAppScaffold(
                 )
             },
             onDismiss = { showEditProfile = false }
+        )
+    }
+
+    // Shared preview-before-save dialog sits cleanly above Profile, EditProfileSheet, and SettingsScreen
+    // so unsaved Edit Profile fields are preserved and upload errors + Retry stay visible inside the dialog.
+    val pendingPreviewBmp = profileState.pendingPreviewBitmap
+    val pendingPreviewEnc = profileState.pendingPreviewImage
+    if (pendingPreviewBmp != null && pendingPreviewEnc != null) {
+        ProfilePhotoPreviewDialog(
+            displayName = displayName,
+            previewBitmap = pendingPreviewBmp,
+            encodedImage = pendingPreviewEnc,
+            isUploading = profileState.isUpdatingPhoto,
+            errorMessage = profileState.photoError,
+            onConfirmSave = { profileViewModel.confirmSaveStagedImage() },
+            onRetry = { profileViewModel.retryStagedPhotoUpload() },
+            onDismissError = { profileViewModel.clearPhotoMessages() },
+            onDiscard = { profileViewModel.discardStagedImage() }
         )
     }
 

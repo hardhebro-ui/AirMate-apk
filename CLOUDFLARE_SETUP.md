@@ -146,8 +146,25 @@ Docs:
 - `SAFETY_REPORT_ACK` (non-confidential confirmation to reporter)
 
 **Not scheduled on Cloudflare Workers yet:**
-- Approaching **meetup time reminders** (mentioned as a Cloud Functions scheduled job in Build 03G) require a server-side schedule such as a Cloudflare Cron Trigger plus a Firestore composite index on `meetings(status, expiresAt)`. No continuous Firestore polling or Cron Trigger is enabled in this build.
+- Approaching **meetup time reminders** (mentioned as a Cloud Functions scheduled job in Build 03G) require a server-side schedule plus a Firestore composite index on `meetings(status, expiresAt)`.
 - **Feed post comments** do not yet exist in the AirMate client schema or Firestore rules.
+
+## Scheduled Cancelled-Event Cleanup (Task 6 — Disabled / Dry-Run by Default)
+
+A daily Cloudflare Cron Trigger (`0 3 * * *` — 1 of 5 allowed on Workers Free) is configured in `wrangler.toml` to clean up `CANCELLED` events **after** a configurable retention period without deleting safety reports, unrelated events, conversations, friendships, or user profiles.
+
+| Variable (`wrangler.toml` `[vars]`) | Default | Purpose |
+| --- | --- | --- |
+| `CANCELLED_EVENT_RETENTION_DAYS` | `"30"` | Retention window (1–3650 days) after server-controlled `cancelledAt` |
+| `CANCELLED_EVENT_CLEANUP_ENABLED` | `"false"` | Master switch; when `"false"`, the Cron handler exits immediately with 0 Firestore calls |
+| `CLEANUP_DRY_RUN` | `"true"` | Reports eligible events/children/batches without deleting any documents |
+
+- **Subrequest budget:** Capped at `40` subrequests/run (leaving headroom below Workers Free's 50-subrequest limit). Progress and a distributed lease lock live in `maintenanceState/cancelledEventCleanup` so large events and backlogs resume cleanly across runs.
+- **Required Firestore indexes** (defined in `firestore.indexes.json`, deploy only when approved):
+  - `events`: `(status ASC, cancelledAt ASC)`
+  - `notifications`: `(targetType ASC, targetId ASC)`
+- **Activation order:** Deploy updated `firestore.rules` + `firestore.indexes.json` → deploy Worker with `CLEANUP_DRY_RUN = "true"` and `CANCELLED_EVENT_CLEANUP_ENABLED = "true"` to inspect dry-run logs → only then set `CLEANUP_DRY_RUN = "false"` after explicit approval.
+- **Account Deletion endpoint preserved:** `POST /v1/account/cleanup` remains unchanged and independent from scheduled event cleanup.
 
 ## Duplicate Prevention vs. Exactly-Once Delivery
 

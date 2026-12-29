@@ -285,10 +285,13 @@ class NotificationCenterViewModelTest {
         )
         advanceUntilIdle()
 
-        assertTrue(NotificationDiagnostics.hasUnsupportedLiveType(listOf("EVENT", "MESSAGE")))
-        assertTrue(NotificationDiagnostics.hasUnsupportedLiveType(listOf("FEED")))
-        assertTrue(NotificationDiagnostics.hasUnsupportedLiveType(listOf("SAFETY")))
-        assertFalse(NotificationDiagnostics.hasUnsupportedLiveType(listOf("EVENT", "MEETUP", "FRIEND", "SYSTEM")))
+        assertTrue(NotificationDiagnostics.hasUnsupportedLiveType(listOf("EVENT", "LEGACY_UNKNOWN")))
+        assertTrue(NotificationDiagnostics.hasUnsupportedLiveType(listOf("PROMO")))
+        assertFalse(
+            NotificationDiagnostics.hasUnsupportedLiveType(
+                listOf("EVENT", "MEETUP", "FRIEND", "MESSAGE", "FEED", "SAFETY", "SYSTEM")
+            )
+        )
 
         // Single mark-read failure reverts optimistic state and does not corrupt alertsErrorMessage.
         vm.markRead("n_msg")

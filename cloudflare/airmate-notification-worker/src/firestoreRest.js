@@ -378,4 +378,392 @@ export class FirestoreRestClient {
   createNotificationAtomic(dedupeKey, record) {
     return this._createDocAtomic("notifications", dedupeKey, record);
   }
+
+  // --- Allowlisted account-cleanup helpers (fixed paths & owner-scoped filters only) ---
+
+  _relativePathFromName(name) {
+    if (typeof name !== "string") return "";
+    const marker = "/documents/";
+    const idx = name.indexOf(marker);
+    return idx >= 0 ? name.slice(idx + marker.length) : "";
+  }
+
+  async _runQuery(parentRelativePath, structuredQuery) {
+    const base = parentRelativePath ? `${this.baseUrl}/${parentRelativePath}` : this.baseUrl;
+    const res = await this.fetchFn(`${base}:runQuery`, {
+      method: "POST",
+      headers: this._headers(),
+      body: JSON.stringify({ structuredQuery }),
+    });
+    if (!res.ok) {
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore query failed (HTTP ${res.status}, ${errorCode})`);
+      err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
+      throw err;
+    }
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    const results = [];
+    for (const row of rows) {
+      if (row && row.document) {
+        results.push({
+          id: docIdFromName(row.document.name),
+          path: this._relativePathFromName(row.document.name),
+          data: decodeFirestoreFields(row.document.fields),
+        });
+      }
+    }
+    return results;
+  }
+
+  listEventInvitationsForInvitee(inviteeId, limit = 25) {
+    const safeUid = assertSafeId(inviteeId, "inviteeId");
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 25), 50);
+    return this._runQuery("", {
+      from: [{ collectionId: "eventInvitations" }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "inviteeId" },
+          op: "EQUAL",
+          value: { stringValue: safeUid },
+        },
+      },
+      limit: safeLimit,
+    });
+  }
+
+  listEventCommentsByAuthor(authorId, limit = 25) {
+    const safeUid = assertSafeId(authorId, "authorId");
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 25), 50);
+    return this._runQuery("", {
+      from: [{ collectionId: "comments", allDescendants: true }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "authorId" },
+          op: "EQUAL",
+          value: { stringValue: safeUid },
+        },
+      },
+      limit: safeLimit,
+    });
+  }
+
+  listPostLikesByUser(userId, limit = 10) {
+    const safeUid = assertSafeId(userId, "userId");
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 10), 25);
+    return this._runQuery("", {
+      from: [{ collectionId: "likes", allDescendants: true }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "userId" },
+          op: "EQUAL",
+          value: { stringValue: safeUid },
+        },
+      },
+      limit: safeLimit,
+    });
+  }
+
+  async commitDeletes(relativePaths) {
+    if (!Array.isArray(relativePaths) || relativePaths.length === 0) return 0;
+    const allowedPathRegex =
+      /^(eventInvitations\/[a-zA-Z0-9_-]{1,128}|events\/[a-zA-Z0-9_-]{1,128}\/comments\/[a-zA-Z0-9_-]{1,128})$/;
+    for (const relPath of relativePaths) {
+      if (typeof relPath !== "string" || !allowedPathRegex.test(relPath)) {
+        const err = new Error("Disallowed document path for batch delete");
+        err.status = 400;
+        throw err;
+      }
+    }
+    const writes = relativePaths.map((relPath) => ({
+      delete: `projects/${this.projectId}/databases/${this.databaseId}/documents/${relPath}`,
+    }));
+    const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      this.projectId
+    )}/databases/${encodeURIComponent(this.databaseId)}/documents:commit`;
+    const res = await this.fetchFn(commitUrl, {
+      method: "POST",
+      headers: this._headers(),
+      body: JSON.stringify({ writes }),
+    });
+    if (!res.ok) {
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore batch delete failed (HTTP ${res.status}, ${errorCode})`);
+      err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
+      throw err;
+    }
+    return writes.length;
+  }
+
+  async deletePostLikeAndDecrementCount(postId, userId) {
+    const safePostId = assertSafeId(postId, "postId");
+    const safeUid = assertSafeId(userId, "userId");
+    const docRoot = `projects/${this.projectId}/databases/${this.databaseId}/documents`;
+    const likeName = `${docRoot}/posts/${safePostId}/likes/${safeUid}`;
+    const postDoc = await this.getPost(safePostId);
+    const shouldDecrement =
+      postDoc !== null &&
+      typeof postDoc.data.likesCount === "number" &&
+      postDoc.data.likesCount > 0;
+
+    const writes = [
+      {
+        delete: likeName,
+        currentDocument: { exists: true },
+      },
+    ];
+    if (shouldDecrement) {
+      writes.push({
+        transform: {
+          document: `${docRoot}/posts/${safePostId}`,
+          fieldTransforms: [
+            {
+              fieldPath: "likesCount",
+              increment: { integerValue: "-1" },
+            },
+          ],
+        },
+      });
+    }
+
+    const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      this.projectId
+    )}/databases/${encodeURIComponent(this.databaseId)}/documents:commit`;
+    const res = await this.fetchFn(commitUrl, {
+      method: "POST",
+      headers: this._headers(),
+      body: JSON.stringify({ writes }),
+    });
+    // Concurrent delete / already absent -> treat as idempotent no-op.
+    if (res.status === 404 || res.status === 400 || res.status === 409 || res.status === 412) {
+      return false;
+    }
+    if (!res.ok) {
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore like cleanup failed (HTTP ${res.status}, ${errorCode})`);
+      err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
+      throw err;
+    }
+    return true;
+  }
+
+  // --- Allowlisted cancelled-event retention cleanup helpers (fixed paths only) ---
+
+  getMaintenanceState(stateId) {
+    if (stateId !== "cancelledEventCleanup") {
+      const err = new Error("Disallowed maintenance state ID");
+      err.status = 400;
+      throw err;
+    }
+    return this._getDoc(`maintenanceState/${stateId}`);
+  }
+
+  createMaintenanceStateAtomic(stateId, payload) {
+    if (stateId !== "cancelledEventCleanup") {
+      const err = new Error("Disallowed maintenance state ID");
+      err.status = 400;
+      throw err;
+    }
+    return this._createDocAtomic("maintenanceState", stateId, payload);
+  }
+
+  patchMaintenanceState(stateId, fieldsObj, updateTimePrecondition = null) {
+    if (stateId !== "cancelledEventCleanup") {
+      const err = new Error("Disallowed maintenance state ID");
+      err.status = 400;
+      throw err;
+    }
+    return this._patchDoc(`maintenanceState/${stateId}`, fieldsObj, updateTimePrecondition);
+  }
+
+  listCancelledEventsBeforeCutoff(cutoffIso, limit = 5, cursor = null) {
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 5), 10);
+    const structuredQuery = {
+      from: [{ collectionId: "events" }],
+      where: {
+        compositeFilter: {
+          op: "AND",
+          filters: [
+            {
+              fieldFilter: {
+                field: { fieldPath: "status" },
+                op: "EQUAL",
+                value: { stringValue: "CANCELLED" },
+              },
+            },
+            {
+              fieldFilter: {
+                field: { fieldPath: "cancelledAt" },
+                op: "LESS_THAN_OR_EQUAL",
+                value: { timestampValue: cutoffIso },
+              },
+            },
+          ],
+        },
+      },
+      orderBy: [
+        { field: { fieldPath: "cancelledAt" }, direction: "ASCENDING" },
+        { field: { fieldPath: "__name__" }, direction: "ASCENDING" },
+      ],
+      limit: safeLimit,
+    };
+
+    if (cursor && cursor.cancelledAt && cursor.id) {
+      const safeCursorId = assertSafeId(cursor.id, "cursor eventId");
+      structuredQuery.startAt = {
+        before: false,
+        values: [
+          { timestampValue: cursor.cancelledAt },
+          {
+            referenceValue: `projects/${this.projectId}/databases/${this.databaseId}/documents/events/${safeCursorId}`,
+          },
+        ],
+      };
+    }
+
+    return this._runQuery("", structuredQuery);
+  }
+
+  listCancelledEventsPage(limit = 10) {
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 10), 25);
+    return this._runQuery("", {
+      from: [{ collectionId: "events" }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "status" },
+          op: "EQUAL",
+          value: { stringValue: "CANCELLED" },
+        },
+      },
+      limit: safeLimit,
+    });
+  }
+
+  listEventAttendeesPage(eventId, limit = 20) {
+    const safeEventId = assertSafeId(eventId, "eventId");
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 20), 30);
+    return this._runQuery(`events/${safeEventId}`, {
+      from: [{ collectionId: "attendees" }],
+      limit: safeLimit,
+    });
+  }
+
+  listEventCommentsPage(eventId, limit = 20) {
+    const safeEventId = assertSafeId(eventId, "eventId");
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 20), 30);
+    return this._runQuery(`events/${safeEventId}`, {
+      from: [{ collectionId: "comments" }],
+      limit: safeLimit,
+    });
+  }
+
+  listEventMemoriesByEventId(eventId, limit = 20) {
+    const safeEventId = assertSafeId(eventId, "eventId");
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 20), 30);
+    return this._runQuery("", {
+      from: [{ collectionId: "eventMemories" }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "eventId" },
+          op: "EQUAL",
+          value: { stringValue: safeEventId },
+        },
+      },
+      limit: safeLimit,
+    });
+  }
+
+  listEventInvitationsByEventId(eventId, limit = 20) {
+    const safeEventId = assertSafeId(eventId, "eventId");
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 20), 30);
+    return this._runQuery("", {
+      from: [{ collectionId: "eventInvitations" }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "eventId" },
+          op: "EQUAL",
+          value: { stringValue: safeEventId },
+        },
+      },
+      limit: safeLimit,
+    });
+  }
+
+  listEventNotificationsByEventId(eventId, limit = 20) {
+    const safeEventId = assertSafeId(eventId, "eventId");
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 20), 30);
+    return this._runQuery("", {
+      from: [{ collectionId: "notifications" }],
+      where: {
+        compositeFilter: {
+          op: "AND",
+          filters: [
+            {
+              fieldFilter: {
+                field: { fieldPath: "targetType" },
+                op: "EQUAL",
+                value: { stringValue: "EVENT" },
+              },
+            },
+            {
+              fieldFilter: {
+                field: { fieldPath: "targetId" },
+                op: "EQUAL",
+                value: { stringValue: safeEventId },
+              },
+            },
+          ],
+        },
+      },
+      limit: safeLimit,
+    });
+  }
+
+  deleteEventBanner(eventId) {
+    return this._deleteDoc(`eventBanners/${assertSafeId(eventId, "eventId")}`);
+  }
+
+  deleteEventDoc(eventId) {
+    return this._deleteDoc(`events/${assertSafeId(eventId, "eventId")}`);
+  }
+
+  /**
+   * Batch deletes ONLY allowlisted child documents belonging to cancelled events.
+   * Strictly forbids reports, users, publicProfiles, conversations, meetings, friendships,
+   * posts, activities, and parent events/{eventId} documents.
+   */
+  async commitEventCleanupDeletes(relativePaths) {
+    if (!Array.isArray(relativePaths) || relativePaths.length === 0) return 0;
+    const allowedChildRegex =
+      /^(events\/[a-zA-Z0-9_-]{1,128}\/(attendees|comments)\/[a-zA-Z0-9_-]{1,128}|eventMemories\/[a-zA-Z0-9_-]{1,128}|eventInvitations\/[a-zA-Z0-9_-]{1,128}|notifications\/[a-zA-Z0-9_-]{1,128})$/;
+    for (const relPath of relativePaths) {
+      if (typeof relPath !== "string" || !allowedChildRegex.test(relPath)) {
+        const err = new Error("Disallowed document path for event cleanup batch delete");
+        err.status = 400;
+        throw err;
+      }
+    }
+    const writes = relativePaths.map((relPath) => ({
+      delete: `projects/${this.projectId}/databases/${this.databaseId}/documents/${relPath}`,
+    }));
+    const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      this.projectId
+    )}/databases/${encodeURIComponent(this.databaseId)}/documents:commit`;
+    const res = await this.fetchFn(commitUrl, {
+      method: "POST",
+      headers: this._headers(),
+      body: JSON.stringify({ writes }),
+    });
+    if (!res.ok) {
+      const errorCode = await extractSafeGoogleErrorCode(res);
+      const err = new Error(`Firestore event cleanup batch delete failed (HTTP ${res.status}, ${errorCode})`);
+      err.status = res.status >= 500 || res.status === 429 ? 503 : 502;
+      err.errorCode = errorCode;
+      throw err;
+    }
+    return writes.length;
+  }
 }

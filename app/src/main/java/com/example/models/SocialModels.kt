@@ -46,7 +46,9 @@ data class EventMemory(
     val caption: String = "",
     val mediaUrl: String? = null,
     val visibility: String = "PUBLIC",
+    val eventTitle: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
     val sampleData: Boolean = false,
     @DrawableRes val sampleImageRes: Int? = null,
     val sampleEventTitle: String = ""

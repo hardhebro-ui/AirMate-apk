@@ -1,5 +1,6 @@
 package com.example.onboarding
 
+import android.content.ActivityNotFoundException
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -110,21 +111,33 @@ fun ProfileSetupScreen(
     val scope = rememberCoroutineScope()
     var showDatePicker by remember { mutableStateOf(false) }
 
+    val fallbackDocPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.processAndStageProfilePhoto(context.applicationContext, uri)
+        }
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            viewModel.onPhotoSaveStarted()
-            scope.launch {
-                val result = Base64ImageHelper.processProfileImage(context, uri)
-                result.fold(
-                    onSuccess = { encoded -> viewModel.onEncodedPhotoReady(encoded) },
-                    onFailure = { err ->
-                        viewModel.onPhotoSaveFailed(
-                            err.localizedMessage ?: "Could not process that image. Please try another JPEG, PNG, or WebP photo."
-                        )
-                    }
-                )
+            viewModel.processAndStageProfilePhoto(context.applicationContext, uri)
+        }
+    }
+
+    fun launchPhotoSelection() {
+        if (state.isSavingPhoto) return
+        try {
+            photoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        } catch (_: ActivityNotFoundException) {
+            try {
+                fallbackDocPickerLauncher.launch(arrayOf("image/*"))
+            } catch (_: ActivityNotFoundException) {
+                viewModel.onPhotoSaveFailed("No photo picker app is available on this device.")
             }
         }
     }
@@ -329,11 +342,7 @@ fun ProfileSetupScreen(
                         OnboardingStep.IDENTITY -> IdentityStepContent(
                             state = state,
                             hasGooglePhoto = viewModel.hasGooglePhoto,
-                            onPickPhoto = {
-                                photoPickerLauncher.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
-                            },
+                            onPickPhoto = { launchPhotoSelection() },
                             onUseGooglePhoto = viewModel::onUseGooglePhoto,
                             onRemovePhoto = viewModel::onRemoveCustomPhoto,
                             onFullNameChanged = viewModel::onFullNameChanged,

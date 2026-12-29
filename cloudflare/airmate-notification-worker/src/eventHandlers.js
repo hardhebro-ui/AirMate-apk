@@ -44,6 +44,7 @@ export const SUPPORTED_EVENT_TYPES = new Set([
   "EVENT_RSVP_STATUS",
   "EVENT_UPDATED",
   "EVENT_CANCELLED",
+  "EVENT_COMPLETED",
   "EVENT_INVITATION",
   "EVENT_INVITATION_RESPONSE",
   "EVENT_COMMENT",
@@ -313,7 +314,8 @@ export async function handleDispatchEvent({
     }
 
     case "EVENT_UPDATED":
-    case "EVENT_CANCELLED": {
+    case "EVENT_CANCELLED":
+    case "EVENT_COMPLETED": {
       const eventId = assertSafeId(sourceIds.eventId, "eventId");
       const ev = await firestore.getEvent(eventId);
       if (!ev) throw new ValidationError("Event not found", 404);
@@ -321,11 +323,18 @@ export async function handleDispatchEvent({
         throw new ValidationError("Only the event host can notify attendees", 403);
       }
       const isCancelled = eventType === "EVENT_CANCELLED";
+      const isCompleted = eventType === "EVENT_COMPLETED";
       if (isCancelled && ev.data.status !== "CANCELLED") {
         throw new ValidationError("Event is not cancelled in Firestore", 409);
       }
-      if (!isCancelled && ev.data.status === "CANCELLED") {
+      if (isCompleted && ev.data.status !== "COMPLETED") {
+        throw new ValidationError("Event is not completed in Firestore", 409);
+      }
+      if (!isCancelled && !isCompleted && ev.data.status === "CANCELLED") {
         throw new ValidationError("Use EVENT_CANCELLED for cancelled events", 409);
+      }
+      if (!isCancelled && !isCompleted && ev.data.status === "COMPLETED") {
+        throw new ValidationError("Use EVENT_COMPLETED for completed events", 409);
       }
 
       const attendees = await firestore.listApprovedEventAttendees(eventId, MAX_EVENT_FANOUT_PER_REQUEST + 1);
@@ -337,7 +346,27 @@ export async function handleDispatchEvent({
 
       const hostName = sanitizeDisplayName(ev.data.hostName, await getDisplayName(firestore, authUid, "Host"));
       const eventTitle = truncate(ev.data.title || "Event", 60);
-      const versionToken = isCancelled ? "CANCELLED" : idempotencyKey || ev.updateTime || "UPDATED";
+      const category = isCancelled
+        ? "EVENT_CANCELLED"
+        : isCompleted
+          ? "EVENT_COMPLETED"
+          : "EVENT_UPDATED";
+      const title = isCancelled
+        ? "Event cancelled"
+        : isCompleted
+          ? "Event completed"
+          : "Event updated";
+      const bodyText = isCancelled
+        ? `${eventTitle} was cancelled by the host.`
+        : isCompleted
+          ? `${eventTitle} has ended. Open the event to share a memory.`
+          : `${eventTitle} details were updated. Check the latest time and spot.`;
+      const secondaryId = isCancelled ? "CANCELLED" : isCompleted ? "COMPLETED" : "UPDATED";
+      const versionToken = isCancelled
+        ? "CANCELLED"
+        : isCompleted
+          ? "COMPLETED"
+          : idempotencyKey || ev.updateTime || "UPDATED";
 
       // Sequential fan-out keeps Workers Free concurrent subrequests well within budget.
       const outcomes = [];
@@ -347,14 +376,12 @@ export async function handleDispatchEvent({
           actorId: authUid,
           actorName: hostName,
           type: "EVENT",
-          category: isCancelled ? "EVENT_CANCELLED" : "EVENT_UPDATED",
-          title: isCancelled ? "Event cancelled" : "Event updated",
-          body: isCancelled
-            ? `${eventTitle} was cancelled by the host.`
-            : `${eventTitle} details were updated. Check the latest time and spot.`,
+          category,
+          title,
+          body: bodyText,
           targetType: "EVENT",
           targetId: eventId,
-          secondaryId: isCancelled ? "CANCELLED" : "UPDATED",
+          secondaryId,
           dedupeKey: await deterministicDedupeKey([eventType, eventId, recipientId, versionToken]),
         });
         outcomes.push(res);

@@ -5,6 +5,14 @@ compatibility_date = "2025-01-01"
 [vars]
 FIREBASE_PROJECT_ID = "project-life-1066c"
 FIRESTORE_DATABASE_ID = "(default)"
+CANCELLED_EVENT_RETENTION_DAYS = "30"
+# Safety-by-default: keep disabled + dry-run until explicitly approved & deployed.
+CANCELLED_EVENT_CLEANUP_ENABLED = "false"
+CLEANUP_DRY_RUN = "true"
+
+# Daily low-frequency scheduled cleanup (1 of 5 free Cron Triggers allowed on Workers Free).
+[triggers]
+crons = ["0 3 * * *"]
 
 # Required Cloudflare Worker Secret (set via GitHub Actions deploy workflow, NEVER commit):
 #   AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON
