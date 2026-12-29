@@ -233,10 +233,14 @@ fun MapHomeScreen(
                         }
                     }
                     LocationFetchResult.Unavailable -> {
+                        val diagSuffix = LocationHelper.lastUnavailableDiagnostic
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { "\n($it)" }
+                            .orEmpty()
                         locationHintMessage = if (requireFreshFix) {
-                            "Couldn't get a fresh location fix yet. Check GPS or Google Location Accuracy and tap Locate to retry."
+                            "Couldn't get a fresh location fix yet. Check GPS or Google Location Accuracy and tap Locate to retry.$diagSuffix"
                         } else {
-                            "Couldn't get a location fix yet. Using preview area — tap Locate to retry."
+                            "Couldn't get a location fix yet. Using preview area — tap Locate to retry.$diagSuffix"
                         }
                         showEnablePermissionButton = false
                         if (requireFreshFix) {

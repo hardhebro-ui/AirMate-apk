@@ -101,7 +101,9 @@ export class FirestoreRestClient {
     this.projectId = projectId;
     this.databaseId = databaseId || "(default)";
     this.accessToken = accessToken;
-    this.fetchFn = fetchFn;
+    // Wrap fetchFn so Cloudflare Workers' native fetch is never called with `this === FirestoreRestClient`
+    // (which throws TypeError: Illegal invocation in workerd).
+    this.fetchFn = (url, init) => fetchFn(url, init);
     this.baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
       this.projectId
     )}/databases/${encodeURIComponent(this.databaseId)}/documents`;

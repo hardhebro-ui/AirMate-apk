@@ -315,10 +315,51 @@ class LocationAccuracyPolicyTest {
     }
 
     @Test
-    fun formatFixAgeLabel_formatsMinutesCleanly() {
+    fun formatFixAgeLabel_formatsMinutesAndHoursCleanly() {
         assertEquals("< 1 min", LocationAccuracyPolicy.formatFixAgeLabel(0L))
         assertEquals("< 1 min", LocationAccuracyPolicy.formatFixAgeLabel(45_000L))
         assertEquals("5 min", LocationAccuracyPolicy.formatFixAgeLabel(5 * 60_000L))
+        assertEquals("3 hr", LocationAccuracyPolicy.formatFixAgeLabel(3 * 60 * 60_000L))
         assertEquals("< 1 min", LocationAccuracyPolicy.formatFixAgeLabel(-5_000L))
+    }
+
+    @Test
+    fun isUsableLastResortFix_acceptsOlderOrMissingAccuracyButRejectsExtremeAndInvalid() {
+        val sixHourWifi = LocationFixSample(12.9716, 77.5946, 500f, 6 * 60 * 60_000L, "network")
+        assertTrue(LocationAccuracyPolicy.isUsableLastResortFix(sixHourWifi, LocationPermissionLevel.PRECISE))
+
+        val noAccuracy = sixHourWifi.copy(accuracyMeters = null)
+        assertTrue(LocationAccuracyPolicy.isUsableLastResortFix(noAccuracy, LocationPermissionLevel.PRECISE))
+
+        val tooOld = sixHourWifi.copy(ageMillis = LocationAccuracyPolicy.MAX_LAST_RESORT_AGE_MS + 1L)
+        assertFalse(LocationAccuracyPolicy.isUsableLastResortFix(tooOld, LocationPermissionLevel.PRECISE))
+
+        val tooWide = sixHourWifi.copy(accuracyMeters = LocationAccuracyPolicy.LAST_RESORT_MAX_ACCURACY_METERS + 1f)
+        assertFalse(LocationAccuracyPolicy.isUsableLastResortFix(tooWide, LocationPermissionLevel.PRECISE))
+
+        val nanLat = sixHourWifi.copy(lat = Double.NaN)
+        assertFalse(LocationAccuracyPolicy.isUsableLastResortFix(nanLat, LocationPermissionLevel.PRECISE))
+
+        assertFalse(LocationAccuracyPolicy.isUsableLastResortFix(sixHourWifi, LocationPermissionLevel.NONE))
+    }
+
+    @Test
+    fun pickBestLastResortFix_and_zoomCap_preferRecentAndAvoidFakeStreetZoom() {
+        val older = LocationFixSample(12.9700, 77.5900, 50f, 4 * 60 * 60_000L, "gps")
+        val withinHalfHour = LocationFixSample(12.9720, 77.5950, 400f, 15 * 60_000L, "network")
+        assertEquals(
+            withinHalfHour,
+            LocationAccuracyPolicy.pickBestLastResortFix(
+                listOf(older, withinHalfHour),
+                LocationPermissionLevel.PRECISE
+            )
+        )
+
+        val local = LocationAccuracyPolicy.toLocalDeviceLocation(
+            sample = older,
+            permissionLevel = LocationPermissionLevel.PRECISE,
+            isFromCache = true
+        )
+        assertEquals(LocationAccuracyPolicy.LAST_RESORT_ZOOM, local.recommendedZoom, 0.001f)
     }
 }

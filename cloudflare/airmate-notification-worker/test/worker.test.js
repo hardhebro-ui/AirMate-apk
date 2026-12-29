@@ -1393,4 +1393,23 @@ test("POST /v1/account/cleanup reports hasMore=true when batch limit reached", a
   assert.equal(j2.deleted.inviteeInvitations, 1);
 });
 
+test("FirestoreRestClient never invokes fetch with a class instance receiver (Cloudflare Workers Illegal invocation regression)", async () => {
+  let calls = 0;
+  function strictFetch(url) {
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError("Illegal invocation: incorrect 'this' receiver");
+    }
+    calls += 1;
+    assert.ok(String(url).includes("/users/alice/notificationPreferences/default"));
+    return Promise.resolve(new Response("{}", { status: 404 }));
+  }
 
+  const rest = new FirestoreRestClient({
+    projectId: PROJECT_ID,
+    accessToken: "fake_oauth",
+    fetchFn: strictFetch,
+  });
+  const doc = await rest.getNotificationPreferences("alice");
+  assert.equal(doc, null);
+  assert.equal(calls, 1);
+});

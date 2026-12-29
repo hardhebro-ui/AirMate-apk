@@ -52,7 +52,7 @@ export function createWorkerHandler(deps = {}) {
   const getAccessTokenFn = deps.getGoogleAccessToken || getGoogleAccessToken;
   const createFirestoreFn =
     deps.createFirestore || ((cfg) => new FirestoreRestClient(cfg));
-  const fetchFn = deps.fetchFn || fetch;
+  const fetchFn = deps.fetchFn || ((url, init) => fetch(url, init));
   const nowProvider = deps.nowProvider || (() => new Date());
 
   return {
@@ -283,7 +283,8 @@ export function createWorkerHandler(deps = {}) {
           const status = err && Number.isInteger(err.status) ? err.status : 500;
           const errorCode =
             (err && typeof err.errorCode === "string" && err.errorCode) || "INTERNAL_ERROR";
-          console.error(JSON.stringify({ event: "push_test_error", status, errorCode }));
+          const errorName = (err && typeof err.name === "string" && err.name.slice(0, 48)) || "Error";
+          console.error(JSON.stringify({ event: "push_test_error", status, errorCode, errorName }));
           return jsonResponse(
             {
               ok: false,
@@ -350,12 +351,14 @@ export function createWorkerHandler(deps = {}) {
           status >= 400 && status < 500
             ? err.message
             : "Temporary notification delivery failure";
+        const errorName = (err && typeof err.name === "string" && err.name.slice(0, 48)) || "Error";
         console.error(
           JSON.stringify({
             event: "dispatch_error",
             eventType: String(parsedBody.eventType || "").toUpperCase(),
             status,
             errorCode,
+            errorName,
           })
         );
         return jsonResponse(
