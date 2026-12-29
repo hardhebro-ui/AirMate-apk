@@ -362,4 +362,60 @@ class LocationAccuracyPolicyTest {
         )
         assertEquals(LocationAccuracyPolicy.LAST_RESORT_ZOOM, local.recommendedZoom, 0.001f)
     }
+
+    @Test
+    fun shouldStopParallelRace_stopsImmediatelyForAccurateFixAndWaitsSettleWindowForCoarseFix() {
+        val sharpGps = LocationFixSample(12.9716, 77.5946, 18f, 3_000L, "gps")
+        val coarseWifi = LocationFixSample(12.9720, 77.5950, 220f, 5_000L, "network")
+        val staleOnly = LocationFixSample(12.9700, 77.5900, 30f, 10 * 60_000L, "fused_cache")
+
+        assertFalse(
+            LocationAccuracyPolicy.shouldStopParallelRace(emptyList(), null, LocationPermissionLevel.PRECISE)
+        )
+        assertTrue(
+            LocationAccuracyPolicy.shouldStopParallelRace(listOf(sharpGps), 0L, LocationPermissionLevel.PRECISE)
+        )
+        assertFalse(
+            LocationAccuracyPolicy.shouldStopParallelRace(
+                listOf(coarseWifi),
+                LocationAccuracyPolicy.PARALLEL_ACQUIRE_SETTLE_MS - 1L,
+                LocationPermissionLevel.PRECISE
+            )
+        )
+        assertTrue(
+            LocationAccuracyPolicy.shouldStopParallelRace(
+                listOf(coarseWifi),
+                LocationAccuracyPolicy.PARALLEL_ACQUIRE_SETTLE_MS,
+                LocationPermissionLevel.PRECISE
+            )
+        )
+        // Stale-only fix should not prematurely cancel a live GPS cold start.
+        assertFalse(
+            LocationAccuracyPolicy.shouldStopParallelRace(
+                listOf(staleOnly),
+                LocationAccuracyPolicy.PARALLEL_ACQUIRE_SETTLE_MS + 1_000L,
+                LocationPermissionLevel.PRECISE
+            )
+        )
+    }
+
+    @Test
+    fun pickBestAnyFix_fallsThroughRecentToFallbackToLastResort() {
+        val lastResort = LocationFixSample(12.9700, 77.5900, null, 4 * 60 * 60_000L, "passive")
+        val fallback = LocationFixSample(12.9710, 77.5910, 800f, 15 * 60_000L, "network")
+        val recent = LocationFixSample(12.9720, 77.5920, 120f, 30_000L, "fused")
+
+        assertEquals(
+            recent,
+            LocationAccuracyPolicy.pickBestAnyFix(listOf(lastResort, fallback, recent), LocationPermissionLevel.PRECISE)
+        )
+        assertEquals(
+            fallback,
+            LocationAccuracyPolicy.pickBestAnyFix(listOf(lastResort, fallback), LocationPermissionLevel.PRECISE)
+        )
+        assertEquals(
+            lastResort,
+            LocationAccuracyPolicy.pickBestAnyFix(listOf(lastResort), LocationPermissionLevel.PRECISE)
+        )
+    }
 }

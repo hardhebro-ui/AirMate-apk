@@ -122,6 +122,7 @@ fun MapHomeScreen(
     var showEditActivitySheet by remember { mutableStateOf(false) }
     var locationHintMessage by remember { mutableStateOf<String?>(null) }
     var showEnablePermissionButton by remember { mutableStateOf(false) }
+    var showSearchAreaButton by remember { mutableStateOf(false) }
     var recenterTrigger by remember { mutableIntStateOf(0) }
     var recenterRequest by remember { mutableStateOf<MyLocationCameraRequest?>(null) }
     var isLocating by remember { mutableStateOf(false) }
@@ -171,6 +172,11 @@ fun MapHomeScreen(
         activeLocationIsFresh = requireFreshFix
         activeLocationJob = scope.launch {
             isLocating = requireFreshFix
+            if (requireFreshFix) {
+                locationHintMessage = "Finding your location (GPS & Wi-Fi)…"
+                showEnablePermissionButton = false
+                showSearchAreaButton = false
+            }
             try {
                 val result = LocationHelper.fetchCoarseLocationResult(
                     context = context,
@@ -185,21 +191,25 @@ fun MapHomeScreen(
                             localFix?.permissionLevel == LocationPermissionLevel.APPROXIMATE -> {
                                 locationHintMessage = "Approximate location is enabled. Street-level zoom requires Precise location in Android settings."
                                 showEnablePermissionButton = false
+                                showSearchAreaButton = false
                             }
                             localFix?.isFromCache == true &&
                                 localFix.ageMillis > LocationAccuracyPolicy.MAX_CACHED_AGE_MS -> {
                                 val ageLabel = LocationAccuracyPolicy.formatFixAgeLabel(localFix.ageMillis)
                                 locationHintMessage = "Showing your recent area ($ageLabel ago). Tap Locate for a live fix."
                                 showEnablePermissionButton = false
+                                showSearchAreaButton = false
                             }
                             localFix?.isLowAccuracy == true -> {
                                 val accLabel = localFix.accuracyMeters?.let { "±${it.toInt()} m" } ?: "low accuracy"
                                 locationHintMessage = "Location fix is approximate right now ($accLabel). Move near a window or outdoors and tap Locate again."
                                 showEnablePermissionButton = false
+                                showSearchAreaButton = false
                             }
                             else -> {
                                 locationHintMessage = null
                                 showEnablePermissionButton = false
+                                showSearchAreaButton = false
                             }
                         }
                         if (recenterOnSuccess) {
@@ -217,10 +227,12 @@ fun MapHomeScreen(
                     LocationFetchResult.PermissionDenied -> {
                         locationHintMessage = "Using approximate preview area. Enable location to discover nearby."
                         showEnablePermissionButton = true
+                        showSearchAreaButton = false
                     }
                     LocationFetchResult.LocationDisabled -> {
                         locationHintMessage = "Device location is turned off. Turn on Location services for nearby discovery."
                         showEnablePermissionButton = false
+                        showSearchAreaButton = true
                         if (requireFreshFix) {
                             val resolvable = LocationHelper.checkLocationSettingsResolution(context)
                             if (resolvable != null && locationRequestSeq == requestId) {
@@ -238,11 +250,12 @@ fun MapHomeScreen(
                             ?.let { "\n($it)" }
                             .orEmpty()
                         locationHintMessage = if (requireFreshFix) {
-                            "Couldn't get a fresh location fix yet. Check GPS or Google Location Accuracy and tap Locate to retry.$diagSuffix"
+                            "Couldn't get a location fix indoors yet. Move near a window or search your city below.$diagSuffix"
                         } else {
                             "Couldn't get a location fix yet. Using preview area — tap Locate to retry.$diagSuffix"
                         }
                         showEnablePermissionButton = false
+                        showSearchAreaButton = true
                         if (requireFreshFix) {
                             val resolvable = LocationHelper.checkLocationSettingsResolution(context)
                             if (resolvable != null && locationRequestSeq == requestId) {
@@ -722,33 +735,48 @@ fun MapHomeScreen(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     shadowElevation = 3.dp
                 ) {
-                    Row(
-                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 4.dp)
                     ) {
-                        Icon(Icons.Rounded.LocationOff, null, tint = SaathCoral, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = locationHintMessage.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (showEnablePermissionButton) {
-                            TextButton(
-                                onClick = {
-                                    locationLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.ACCESS_COARSE_LOCATION,
-                                            Manifest.permission.ACCESS_FINE_LOCATION
-                                        )
-                                    )
-                                }
-                            ) {
-                                Text("Enable")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.LocationOff, null, tint = SaathCoral, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = locationHintMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { locationHintMessage = null }) {
+                                Icon(Icons.Rounded.Close, "Dismiss", modifier = Modifier.size(16.dp))
                             }
                         }
-                        IconButton(onClick = { locationHintMessage = null }) {
-                            Icon(Icons.Rounded.Close, "Dismiss", modifier = Modifier.size(16.dp))
+                        if (showEnablePermissionButton || showSearchAreaButton) {
+                            Row(
+                                modifier = Modifier.padding(start = 22.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (showEnablePermissionButton) {
+                                    TextButton(
+                                        onClick = {
+                                            locationLauncher.launch(
+                                                arrayOf(
+                                                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                                                    Manifest.permission.ACCESS_FINE_LOCATION
+                                                )
+                                            )
+                                        }
+                                    ) {
+                                        Text("Enable")
+                                    }
+                                } else if (showSearchAreaButton) {
+                                    TextButton(
+                                        onClick = { showSearchSheet = true },
+                                        modifier = Modifier.testTag("location_search_area_button")
+                                    ) {
+                                        Text("Search area")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

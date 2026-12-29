@@ -356,6 +356,23 @@ fun NotificationSettingsScreen(
                                 isPositive = backendPositive
                             )
 
+                            if (systemEnabled && !isSyncingToken && tokenPositive && backendPositive && prefs.enabled) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("live_push_active_note")
+                                ) {
+                                    Text(
+                                        text = "Live alerts are active for messages, events, meetups, friendships, and likes. The button below sends a quick self-check.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    )
+                                }
+                            }
+
                             testFeedback?.let { (isSuccess, message) ->
                                 Surface(
                                     shape = MaterialTheme.shapes.medium,
