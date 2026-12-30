@@ -73,8 +73,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.account.AccountDeletionState
 import com.example.account.DeleteAccountFlowDialog
+import com.example.account.GraceDeletionRequestState
 import com.example.authentication.AuthValidation
 import com.example.authentication.EmailAuthManager
 import com.example.common.ErrorBanner
@@ -103,12 +103,13 @@ fun SettingsScreen(
     onOpenNotificationSettings: () -> Unit,
     onOpenAppUpdates: () -> Unit,
     hasUpdateAvailable: Boolean = false,
-    accountDeletionState: AccountDeletionState = AccountDeletionState.Idle,
+    accountDeletionState: GraceDeletionRequestState = GraceDeletionRequestState.Idle,
     onDeleteAccountWithPassword: (String) -> Unit = {},
     onDeleteAccountWithGoogle: () -> Unit = {},
     onRetryDeleteAccount: () -> Unit = {},
     onResetDeleteAccountState: () -> Unit = {},
     onResetDeleteAccountToReauth: () -> Unit = onResetDeleteAccountState,
+    onSignOutAfterDeletionScheduled: () -> Unit = {},
     onSignOutClick: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
@@ -364,7 +365,7 @@ fun SettingsScreen(
                     SettingsActionRow(
                         icon = Icons.Rounded.DeleteForever,
                         title = "Delete account",
-                        subtitle = "Permanently remove your account and personal data",
+                        subtitle = "Schedule deletion with a 7-day recovery period",
                         isDestructive = true,
                         onClick = {
                             onResetDeleteAccountState()
@@ -751,19 +752,24 @@ fun SettingsScreen(
         DeleteAccountFlowDialog(
             email = currentUser.email,
             providers = providers,
-            deletionState = accountDeletionState,
+            requestState = accountDeletionState,
             onDismiss = {
-                if (accountDeletionState !is AccountDeletionState.Deleting &&
-                    accountDeletionState !is AccountDeletionState.Reauthenticating
+                if (accountDeletionState !is GraceDeletionRequestState.Submitting &&
+                    accountDeletionState !is GraceDeletionRequestState.Reauthenticating &&
+                    accountDeletionState !is GraceDeletionRequestState.Scheduled
                 ) {
                     showDeleteAccountDialog = false
                     onResetDeleteAccountState()
                 }
             },
             onResetToReauth = onResetDeleteAccountToReauth,
-            onConfirmPasswordDeletion = onDeleteAccountWithPassword,
-            onConfirmGoogleDeletion = onDeleteAccountWithGoogle,
-            onRetryDeletionAfterReauth = onRetryDeleteAccount
+            onConfirmPasswordRequest = onDeleteAccountWithPassword,
+            onConfirmGoogleRequest = onDeleteAccountWithGoogle,
+            onRetryRequestAfterReauth = onRetryDeleteAccount,
+            onSignOutAfterScheduled = {
+                showDeleteAccountDialog = false
+                onSignOutAfterDeletionScheduled()
+            }
         )
     }
 }

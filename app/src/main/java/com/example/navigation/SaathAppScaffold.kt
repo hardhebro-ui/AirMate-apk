@@ -91,10 +91,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.account.AccountDeletionCoordinator
-import com.example.account.AccountDeletionState
+import com.example.account.AccountDeletionGraceCoordinator
 import com.example.account.DeletionReauthOutcome
-import com.example.account.FirestoreAccountDeletionDataSource
+import com.example.account.GraceDeletionRequestState
+import com.example.account.HttpAccountDeletionBackendClient
 import com.example.authentication.EmailAuthManager
 import com.example.authentication.reauthenticateWithGoogle
 import com.example.authentication.signOutFromSaath
@@ -198,28 +198,12 @@ fun SaathAppScaffold(
     val preferencesRepo = remember(context) {
         AppPreferencesRepository(context.applicationContext)
     }
-    val accountDeletionCoordinator = remember(user.uid, db, preferencesRepo, credentialManager) {
-        AccountDeletionCoordinator(
-            FirestoreAccountDeletionDataSource(
-                context = context.applicationContext,
-                db = db,
-                auth = Firebase.auth,
-                preferencesRepository = preferencesRepo,
-                credentialManager = credentialManager
-            )
+    val accountDeletionCoordinator = remember(user.uid) {
+        AccountDeletionGraceCoordinator(
+            HttpAccountDeletionBackendClient(auth = Firebase.auth)
         )
     }
-    val accountDeletionState by accountDeletionCoordinator.state.collectAsStateWithLifecycle()
-
-    LaunchedEffect(accountDeletionState) {
-        if (accountDeletionState is AccountDeletionState.Success) {
-            showSettings = false
-            showNotificationSettings = false
-            showAppUpdates = false
-            showEditProfile = false
-            activeChat = null
-        }
-    }
+    val accountDeletionState by accountDeletionCoordinator.requestState.collectAsStateWithLifecycle()
 
     val mapViewModel: MapViewModel = viewModel(
         key = "map_${user.uid}",
@@ -670,10 +654,7 @@ fun SaathAppScaffold(
                         accountDeletionCoordinator.markReauthenticating()
                         when (val reauth = EmailAuthManager.reauthenticateWithPassword(password)) {
                             DeletionReauthOutcome.Success -> {
-                                accountDeletionCoordinator.executeDeletion(
-                                    expectedUid = user.uid,
-                                    onBeforeDataCleanup = { notificationViewModel.cancelListeners() }
-                                )
+                                accountDeletionCoordinator.submitDeletionRequest(expectedUid = user.uid)
                             }
                             DeletionReauthOutcome.Cancelled -> accountDeletionCoordinator.recordReauthCancelled()
                             is DeletionReauthOutcome.Failure -> accountDeletionCoordinator.recordReauthFailure(reauth)
@@ -685,10 +666,7 @@ fun SaathAppScaffold(
                         accountDeletionCoordinator.markReauthenticating()
                         when (val reauth = reauthenticateWithGoogle(context, credentialManager)) {
                             DeletionReauthOutcome.Success -> {
-                                accountDeletionCoordinator.executeDeletion(
-                                    expectedUid = user.uid,
-                                    onBeforeDataCleanup = { notificationViewModel.cancelListeners() }
-                                )
+                                accountDeletionCoordinator.submitDeletionRequest(expectedUid = user.uid)
                             }
                             DeletionReauthOutcome.Cancelled -> accountDeletionCoordinator.recordReauthCancelled()
                             is DeletionReauthOutcome.Failure -> accountDeletionCoordinator.recordReauthFailure(reauth)
@@ -697,18 +675,26 @@ fun SaathAppScaffold(
                 },
                 onRetryDeleteAccount = {
                     scope.launch {
-                        accountDeletionCoordinator.executeDeletion(
-                            expectedUid = user.uid,
-                            onBeforeDataCleanup = { notificationViewModel.cancelListeners() }
-                        )
+                        accountDeletionCoordinator.submitDeletionRequest(expectedUid = user.uid)
                     }
                 },
                 onResetDeleteAccountState = {
-                    // Preserves completedSteps if partial cleanup already ran so retry stays safe.
-                    accountDeletionCoordinator.resetErrorIfIdle()
+                    accountDeletionCoordinator.resetIfIdle()
                 },
                 onResetDeleteAccountToReauth = {
-                    accountDeletionCoordinator.resetErrorIfIdle()
+                    accountDeletionCoordinator.resetIfIdle()
+                },
+                onSignOutAfterDeletionScheduled = {
+                    showSettings = false
+                    showNotificationSettings = false
+                    showAppUpdates = false
+                    showEditProfile = false
+                    activeChat = null
+                    notificationViewModel.cancelListeners()
+                    scope.launch {
+                        runCatching { FcmTokenManager.removeCurrentTokenBeforeSignOut(context) }
+                        signOutFromSaath(credentialManager, scope)
+                    }
                 },
                 onSignOutClick = {
                     showSettings = false

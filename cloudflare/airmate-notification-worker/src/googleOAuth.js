@@ -10,9 +10,52 @@ const REQUIRED_SCOPES = [
 ];
 const REFRESH_BUFFER_MS = 120_000;
 
-let cachedToken = null;
-let cachedTokenKey = "";
-let cachedTokenExpiresAt = 0;
+const MAX_OAUTH_CACHE_ENTRIES = 16;
+
+const tokenCache = new Map();
+
+function normalizeScopeString(scopes) {
+  const rawList = Array.isArray(scopes)
+    ? scopes
+    : String(scopes || "")
+        .split(/\s+/);
+  const unique = Array.from(
+    new Set(rawList.map((s) => String(s || "").trim()).filter(Boolean))
+  ).sort();
+  return unique.join(" ");
+}
+
+function buildCacheKey(clientEmail, scopes) {
+  return `${clientEmail}|${normalizeScopeString(scopes)}`;
+}
+
+function pruneTokenCache(nowMs) {
+  for (const [key, entry] of tokenCache.entries()) {
+    if (!entry || nowMs >= entry.expiresAt) {
+      tokenCache.delete(key);
+    }
+  }
+  while (tokenCache.size > MAX_OAUTH_CACHE_ENTRIES) {
+    const oldestKey = tokenCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    tokenCache.delete(oldestKey);
+  }
+}
+
+export function hasValidCachedOAuthToken({
+  serviceAccountJson,
+  scopes = REQUIRED_SCOPES,
+  nowMs = Date.now(),
+}) {
+  try {
+    const sa = parseServiceAccount(serviceAccountJson);
+    const cacheKey = buildCacheKey(sa.clientEmail, scopes);
+    const entry = tokenCache.get(cacheKey);
+    return Boolean(entry && nowMs < entry.expiresAt);
+  } catch {
+    return false;
+  }
+}
 
 function base64UrlEncodeBytes(bytes) {
   let binary = "";
@@ -44,9 +87,7 @@ function pemToArrayBuffer(pem) {
 }
 
 export function resetOAuthCacheForTests() {
-  cachedToken = null;
-  cachedTokenKey = "";
-  cachedTokenExpiresAt = 0;
+  tokenCache.clear();
 }
 
 export function parseServiceAccount(rawJson) {
@@ -84,11 +125,16 @@ export async function getGoogleAccessToken({
   nowMs = Date.now(),
 }) {
   const sa = parseServiceAccount(serviceAccountJson);
-  const scopeString = Array.isArray(scopes) ? scopes.join(" ") : String(scopes);
+  const scopeString = normalizeScopeString(scopes);
   const cacheKey = `${sa.clientEmail}|${scopeString}`;
 
-  if (cachedToken && cachedTokenKey === cacheKey && nowMs < cachedTokenExpiresAt) {
-    return cachedToken;
+  pruneTokenCache(nowMs);
+  const cached = tokenCache.get(cacheKey);
+  if (cached && nowMs < cached.expiresAt) {
+    // Refresh insertion order for simple LRU eviction.
+    tokenCache.delete(cacheKey);
+    tokenCache.set(cacheKey, cached);
+    return cached.token;
   }
 
   const nowSec = Math.floor(nowMs / 1000);
@@ -146,10 +192,10 @@ export async function getGoogleAccessToken({
     throw new Error("Google OAuth response missing access_token");
   }
   const expiresInSec = Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600;
-  cachedToken = data.access_token;
-  cachedTokenKey = cacheKey;
-  cachedTokenExpiresAt = nowMs + Math.max(60_000, expiresInSec * 1000 - REFRESH_BUFFER_MS);
-  return cachedToken;
+  const expiresAt = nowMs + Math.max(60_000, expiresInSec * 1000 - REFRESH_BUFFER_MS);
+  tokenCache.set(cacheKey, { token: data.access_token, expiresAt });
+  pruneTokenCache(nowMs);
+  return data.access_token;
 }
 
-export { REQUIRED_SCOPES, ALLOWED_TOKEN_URI };
+export { REQUIRED_SCOPES, ALLOWED_TOKEN_URI, MAX_OAUTH_CACHE_ENTRIES };

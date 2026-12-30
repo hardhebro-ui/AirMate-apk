@@ -1,18 +1,30 @@
 /**
- * AirMate Spark-compatible push notification backend on Cloudflare Workers Free.
+ * AirMate Spark-compatible push notification & account deletion lifecycle backend
+ * on Cloudflare Workers Free.
  *
  * Routes:
- *   GET  /health                     -> Lightweight health check (no secrets or Firestore reads)
- *   POST /v1/notifications/dispatch  -> Authenticated event dispatch with full Firestore verification
- *   POST /v1/notifications/test      -> Authenticated self-only live push check (rate-limited)
- *   POST /v1/account/cleanup         -> Authenticated owner-only cross-collection deletion cleanup
+ *   GET  /health                       -> Lightweight health check (no secrets or Firestore reads)
+ *   POST /v1/notifications/dispatch    -> Authenticated event dispatch with full Firestore verification
+ *   POST /v1/notifications/test        -> Authenticated self-only live push check (rate-limited)
+ *   POST /v1/account/deletion/request  -> Authenticated 7-day account deletion request
+ *   GET  /v1/account/deletion/status   -> Authenticated pending deletion status check
+ *   POST /v1/account/deletion/cancel   -> Authenticated account restoration during grace period
+ *   POST /v1/account/cleanup           -> Retired immediate deletion route (returns 410 Gone)
  */
 
 import { AuthError, verifyFirebaseIdToken } from "./firebaseAuth.js";
 import { getGoogleAccessToken } from "./googleOAuth.js";
 import { FirestoreRestClient } from "./firestoreRest.js";
+import { FirebaseAdminAuthClient } from "./firebaseAdminAuth.js";
 import { handleDispatchEvent, ValidationError } from "./eventHandlers.js";
-import { AccountCleanupError, handleAccountCleanup } from "./accountCleanup.js";
+import {
+  AccountDeletionError,
+  cancelAccountDeletion,
+  getAccountDeletionStatus,
+  requestAccountDeletion,
+  resolveDeletionConfig,
+  runScheduledAccountDeletion,
+} from "./accountDeletion.js";
 import {
   parseBooleanFlag,
   runCancelledEventCleanup,
@@ -52,6 +64,8 @@ export function createWorkerHandler(deps = {}) {
   const getAccessTokenFn = deps.getGoogleAccessToken || getGoogleAccessToken;
   const createFirestoreFn =
     deps.createFirestore || ((cfg) => new FirestoreRestClient(cfg));
+  const createAuthAdminFn =
+    deps.createAuthAdmin || ((cfg) => new FirebaseAdminAuthClient(cfg));
   const fetchFn = deps.fetchFn || ((url, init) => fetch(url, init));
   const nowProvider = deps.nowProvider || (() => new Date());
 
@@ -75,55 +89,83 @@ export function createWorkerHandler(deps = {}) {
       const isDispatchRoute = url.pathname === "/v1/notifications/dispatch";
       const isTestRoute = url.pathname === "/v1/notifications/test";
       const isAccountCleanupRoute = url.pathname === "/v1/account/cleanup";
-      if (!isDispatchRoute && !isTestRoute && !isAccountCleanupRoute) {
+      const isDeletionRequestRoute = url.pathname === "/v1/account/deletion/request";
+      const isDeletionStatusRoute = url.pathname === "/v1/account/deletion/status";
+      const isDeletionCancelRoute = url.pathname === "/v1/account/deletion/cancel";
+      if (
+        !isDispatchRoute &&
+        !isTestRoute &&
+        !isAccountCleanupRoute &&
+        !isDeletionRequestRoute &&
+        !isDeletionStatusRoute &&
+        !isDeletionCancelRoute
+      ) {
         return jsonResponse({ ok: false, error: "Not found" }, 404);
       }
 
-      if (request.method !== "POST") {
+      if (isDeletionStatusRoute) {
+        if (request.method !== "GET") {
+          return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+        }
+      } else if (request.method !== "POST") {
         return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
       }
 
-      const contentType = request.headers.get("content-type") || "";
-      if (!contentType.toLowerCase().includes("application/json")) {
-        return jsonResponse({ ok: false, error: "Content-Type must be application/json" }, 415);
+      // Immediately reject retired immediate deletion route so old APKs cannot bypass the 7-day grace period.
+      if (isAccountCleanupRoute) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: "Immediate account deletion has been replaced by a 7-day grace period. Please update AirMate to request account deletion.",
+            errorCode: "GRACE_PERIOD_REQUIRED",
+            retryable: false,
+          },
+          410
+        );
       }
 
-      let rawBody;
-      try {
-        rawBody = await request.text();
-      } catch {
-        return jsonResponse({ ok: false, error: "Failed to read request body" }, 400);
-      }
-      if (new TextEncoder().encode(rawBody).byteLength > MAX_REQUEST_BODY_BYTES) {
-        return jsonResponse({ ok: false, error: "Request body too large" }, 413);
-      }
-
-      let parsedBody;
-      try {
-        parsedBody = JSON.parse(rawBody);
-      } catch {
-        return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
-      }
-
-      if (isTestRoute) {
-        if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
-          return jsonResponse({ ok: false, error: "Request body must be a JSON object" }, 400);
+      let parsedBody = {};
+      if (!isDeletionStatusRoute) {
+        const contentType = request.headers.get("content-type") || "";
+        if (!contentType.toLowerCase().includes("application/json")) {
+          return jsonResponse({ ok: false, error: "Content-Type must be application/json" }, 415);
         }
-        for (const key of Object.keys(parsedBody)) {
-          if (FORBIDDEN_TEST_KEYS.has(key)) {
-            return jsonResponse({ ok: false, error: `Disallowed request field: ${key}` }, 400);
+
+        let rawBody;
+        try {
+          rawBody = await request.text();
+        } catch {
+          return jsonResponse({ ok: false, error: "Failed to read request body" }, 400);
+        }
+        if (new TextEncoder().encode(rawBody).byteLength > MAX_REQUEST_BODY_BYTES) {
+          return jsonResponse({ ok: false, error: "Request body too large" }, 413);
+        }
+
+        try {
+          parsedBody = JSON.parse(rawBody);
+        } catch {
+          return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+        }
+
+        if (isTestRoute) {
+          if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+            return jsonResponse({ ok: false, error: "Request body must be a JSON object" }, 400);
+          }
+          for (const key of Object.keys(parsedBody)) {
+            if (FORBIDDEN_TEST_KEYS.has(key)) {
+              return jsonResponse({ ok: false, error: `Disallowed request field: ${key}` }, 400);
+            }
           }
         }
-      }
 
-      if (isAccountCleanupRoute) {
-        if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
-          return jsonResponse({ ok: false, error: "Request body must be a JSON object" }, 400);
-        }
-        // Reject ALL client-supplied fields (never accept uid/userId/path/collection from client).
-        const suppliedKeys = Object.keys(parsedBody);
-        if (suppliedKeys.length > 0) {
-          return jsonResponse({ ok: false, error: "Request body must be empty" }, 400);
+        if (isDeletionRequestRoute || isDeletionCancelRoute) {
+          if (!parsedBody || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+            return jsonResponse({ ok: false, error: "Request body must be a JSON object" }, 400);
+          }
+          // Reject ALL client-supplied fields (never trust UID, email, deadline, or status from client).
+          if (Object.keys(parsedBody).length > 0) {
+            return jsonResponse({ ok: false, error: "Request body must be empty" }, 400);
+          }
         }
       }
 
@@ -179,38 +221,83 @@ export function createWorkerHandler(deps = {}) {
         fetchFn,
       });
 
-      if (isAccountCleanupRoute) {
+      if (isDeletionRequestRoute || isDeletionStatusRoute || isDeletionCancelRoute) {
         try {
-          const result = await handleAccountCleanup({
-            authUid: authClaims.uid,
-            authTime: authClaims.authTime,
-            nowSec: Math.floor(nowProvider().getTime() / 1000),
-            firestore,
+          const nowMs = nowProvider().getTime();
+          const authAdmin = createAuthAdminFn({
+            projectId,
+            serviceAccountJson: env && env.AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON,
+            fetchFn,
+            nowProvider,
           });
-          console.log(
-            JSON.stringify({
-              event: "account_cleanup_pass",
-              projectId,
-              hasMore: result.hasMore,
-              deleted: result.deleted,
-            })
-          );
+          let result;
+          if (isDeletionRequestRoute) {
+            result = await requestAccountDeletion({
+              authUid: authClaims.uid,
+              authTime: authClaims.rawAuthTime,
+              authEmail: authClaims.email || null,
+              nowMs,
+              firestore,
+              authAdmin,
+              env: env || {},
+              fetchFn,
+            });
+            console.log(
+              JSON.stringify({
+                event: "account_deletion_requested",
+                projectId,
+                status: result.status,
+                alreadyPending: Boolean(result.alreadyPending),
+                emailStatus: result.emailStatus || null,
+              })
+            );
+          } else if (isDeletionStatusRoute) {
+            result = await getAccountDeletionStatus({
+              authUid: authClaims.uid,
+              nowMs,
+              firestore,
+            });
+          } else {
+            result = await cancelAccountDeletion({
+              authUid: authClaims.uid,
+              nowMs,
+              firestore,
+              env: env || {},
+              fetchFn,
+            });
+            console.log(
+              JSON.stringify({
+                event: "account_deletion_cancelled",
+                projectId,
+                status: result.status,
+                alreadyRestored: Boolean(result.alreadyRestored),
+                emailStatus: result.emailStatus || null,
+              })
+            );
+          }
           return jsonResponse(result, 200);
         } catch (err) {
           const status =
-            err instanceof AccountCleanupError || (err && Number.isInteger(err.status))
+            err instanceof AccountDeletionError || (err && Number.isInteger(err.status))
               ? err.status
               : 500;
           const errorCode =
-            (err && typeof err.errorCode === "string" && err.errorCode) || "CLEANUP_ERROR";
+            (err && typeof err.errorCode === "string" && err.errorCode) || "DELETION_ERROR";
           const safeMessage =
             status >= 400 && status < 500
               ? err.message
-              : "Temporary account cleanup failure";
+              : status === 503 && err instanceof AccountDeletionError
+              ? err.message
+              : "Temporary account deletion service failure";
+          const retryable =
+            err instanceof AccountDeletionError
+              ? Boolean(err.retryable)
+              : status === 429 || status >= 500;
           console.error(
             JSON.stringify({
-              event: "account_cleanup_error",
+              event: "account_deletion_error",
               projectId,
+              route: url.pathname,
               status,
               errorCode,
             })
@@ -220,7 +307,7 @@ export function createWorkerHandler(deps = {}) {
               ok: false,
               error: safeMessage,
               errorCode,
-              retryable: status === 429 || status >= 500,
+              retryable,
             },
             status
           );
@@ -373,18 +460,28 @@ export function createWorkerHandler(deps = {}) {
       }
     },
 
-    async scheduled(_controller, env, ctx) {
+    async scheduled(controller, env, ctx) {
       const projectId = (env && env.FIREBASE_PROJECT_ID) || "project-life-1066c";
       const databaseId = (env && env.FIRESTORE_DATABASE_ID) || "(default)";
-      const enabled = parseBooleanFlag(env && env.CANCELLED_EVENT_CLEANUP_ENABLED, false);
+      const cronExpr = controller && typeof controller.cron === "string" ? controller.cron : "";
 
-      if (!enabled) {
-        console.log(
-          JSON.stringify({
-            event: "cancelled_event_cleanup_disabled",
-            projectId,
-          })
-        );
+      const shouldRunCancelledEvents =
+        (!cronExpr || cronExpr === "0 3 * * *") &&
+        parseBooleanFlag(env && env.CANCELLED_EVENT_CLEANUP_ENABLED, false);
+      const deletionCfg = resolveDeletionConfig(env || {});
+      const shouldRunAccountDeletion =
+        (!cronExpr || cronExpr === "0 * * * *") &&
+        (deletionCfg.graceEnabled || deletionCfg.processingEnabled);
+
+      if (!shouldRunCancelledEvents && !shouldRunAccountDeletion) {
+        if (!cronExpr || cronExpr === "0 3 * * *") {
+          console.log(
+            JSON.stringify({
+              event: "cancelled_event_cleanup_disabled",
+              projectId,
+            })
+          );
+        }
         return;
       }
 
@@ -402,7 +499,7 @@ export function createWorkerHandler(deps = {}) {
             (err && typeof err.errorCode === "string" && err.errorCode) || "OAUTH_ERROR";
           console.error(
             JSON.stringify({
-              event: "cancelled_event_cleanup_oauth_error",
+              event: "scheduled_oauth_error",
               projectId,
               errorCode,
             })
@@ -417,41 +514,93 @@ export function createWorkerHandler(deps = {}) {
           fetchFn,
         });
 
-        try {
-          const report = await runCancelledEventCleanup({
-            firestore,
-            env: env || {},
-            nowMs,
-            initialSubrequestsUsed: 1, // Account conservatively for OAuth token exchange
-          });
-          console.log(
-            JSON.stringify({
-              event: "cancelled_event_cleanup_run",
+        if (shouldRunCancelledEvents) {
+          try {
+            const report = await runCancelledEventCleanup({
+              firestore,
+              env: env || {},
+              nowMs,
+              initialSubrequestsUsed: 1, // Account conservatively for OAuth token exchange
+            });
+            console.log(
+              JSON.stringify({
+                event: "cancelled_event_cleanup_run",
+                projectId,
+                status: report.status,
+                dryRun: report.dryRun,
+                retentionDays: report.retentionDays,
+                hasMore: report.hasMore,
+                subrequestsUsed: report.subrequestsUsed,
+                eventsEvaluated: report.eventsEvaluated,
+                eventsEligible: report.eventsEligible,
+                eventsDeleted: report.eventsDeleted,
+                skipped: report.skipped,
+                deletedChildren: report.deletedChildren,
+                anomalyCount: report.anomalies.length,
+                errorCount: report.errors.length,
+              })
+            );
+          } catch (err) {
+            const errorCode =
+              (err && typeof err.name === "string" && err.name) || "CLEANUP_FAILED";
+            console.error(
+              JSON.stringify({
+                event: "cancelled_event_cleanup_failed",
+                projectId,
+                errorCode,
+              })
+            );
+          }
+        }
+
+        if (shouldRunAccountDeletion) {
+          try {
+            const authAdmin = createAuthAdminFn({
               projectId,
-              status: report.status,
-              dryRun: report.dryRun,
-              retentionDays: report.retentionDays,
-              hasMore: report.hasMore,
-              subrequestsUsed: report.subrequestsUsed,
-              eventsEvaluated: report.eventsEvaluated,
-              eventsEligible: report.eventsEligible,
-              eventsDeleted: report.eventsDeleted,
-              skipped: report.skipped,
-              deletedChildren: report.deletedChildren,
-              anomalyCount: report.anomalies.length,
-              errorCount: report.errors.length,
-            })
-          );
-        } catch (err) {
-          const errorCode =
-            (err && typeof err.name === "string" && err.name) || "CLEANUP_FAILED";
-          console.error(
-            JSON.stringify({
-              event: "cancelled_event_cleanup_failed",
-              projectId,
-              errorCode,
-            })
-          );
+              serviceAccountJson: env && env.AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON,
+              fetchFn,
+              nowProvider,
+            });
+            const report = await runScheduledAccountDeletion({
+              firestore,
+              authAdmin,
+              env: env || {},
+              nowMs,
+              fetchFn,
+              initialSubrequestsUsed: 1,
+            });
+            console.log(
+              JSON.stringify({
+                event: "account_deletion_scheduled_run",
+                projectId,
+                status: report.status,
+                dryRun: report.dryRun,
+                emailDryRun: report.emailDryRun,
+                graceEnabled: report.graceEnabled,
+                processingEnabled: report.processingEnabled,
+                remindersDue: report.remindersDue,
+                remindersSent: report.remindersSent,
+                deletionsDue: report.deletionsDue,
+                deletionsClaimed: report.deletionsClaimed,
+                deletionsCompleted: report.deletionsCompleted,
+                deletionsPartial: report.deletionsPartial,
+                outboxRetried: report.outboxRetried,
+                outboxSent: report.outboxSent,
+                subrequestsUsed: report.subrequestsUsed,
+                errorCount: report.errors.length,
+              })
+            );
+          } catch (err) {
+            const errorCode =
+              (err && typeof err.name === "string" && err.name) || "DELETION_JOB_FAILED";
+            console.error(
+              JSON.stringify({
+                event: "account_deletion_scheduled_failed",
+                projectId,
+                errorCode,
+              })
+            );
+          }
         }
       })();
 

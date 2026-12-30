@@ -9,13 +9,27 @@ CANCELLED_EVENT_RETENTION_DAYS = "30"
 # Safety-by-default: keep disabled + dry-run until explicitly approved & deployed.
 CANCELLED_EVENT_CLEANUP_ENABLED = "false"
 CLEANUP_DRY_RUN = "true"
+# 7-day account deletion grace period (keep safely disabled + dry-run until secrets & rules are deployed).
+ACCOUNT_DELETION_GRACE_ENABLED = "false"
+ACCOUNT_DELETION_PROCESSING_ENABLED = "false"
+ACCOUNT_DELETION_DRY_RUN = "true"
+ACCOUNT_DELETION_EMAIL_DRY_RUN = "true"
+ACCOUNT_DELETION_GRACE_DAYS = "7"
 
-# Daily low-frequency scheduled cleanup (1 of 5 free Cron Triggers allowed on Workers Free).
+# Low-frequency scheduled jobs (2 of 5 free Cron Triggers allowed on Workers Free):
+#   - 0 3 * * * : daily cancelled-event retention cleanup
+#   - 0 * * * * : hourly 24h deletion reminders, due grace-period deletions, and email outbox retries
 [triggers]
-crons = ["0 3 * * *"]
+crons = ["0 3 * * *", "0 * * * *"]
 
-# Required Cloudflare Worker Secret (set via GitHub Actions deploy workflow, NEVER commit):
-#   AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON
+# Required Cloudflare Worker Secrets (set via GitHub Actions / wrangler secret, NEVER commit):
+#   AIRMATE_FIREBASE_SERVICE_ACCOUNT_JSON  (Firestore, FCM, and Identity Toolkit Admin for Auth deletion)
+#   EMAIL_API_KEY                          (Optional until transactional email provider is enabled)
+#
+# Optional non-secret email variables (configure when enabling transactional emails):
+#   EMAIL_PROVIDER = "resend"
+#   EMAIL_FROM_ADDRESS = "AirMate <noreply@yourdomain.com>"
+#   EMAIL_REPLY_TO = "support@yourdomain.com"
 #
 # Free plan constraints:
 #   - No paid bindings (no D1, no Durable Objects, no Queues, no paid Workers plan).

@@ -3295,3 +3295,251 @@ test("Task 6: cancelledAt enforces server-controlled timestamps, immutability, a
     aliceDb.collection("maintenanceState").doc("cancelledEventCleanup").set({ lockedUntil: null })
   );
 });
+
+test("Account deletion step 5: legacy CANCELLED anonymize backfill, stray cancelledAt cleanup, and solo event deletion", async () => {
+  const firebaseCompat = require("firebase/compat/app");
+  require("firebase/compat/firestore");
+  const { FieldValue } = firebaseCompat.firestore;
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const past = new Date(Date.now() - 60_000);
+
+  const baseEvt = {
+    hostId: ALICE_UID,
+    hostName: "Alice",
+    title: "Evening Coffee Meetup",
+    description: "Casual hangout.",
+    category: "COFFEE",
+    areaLabel: "SoMa",
+    coarseLat: 37.78,
+    coarseLng: -122.4,
+    visibility: "PUBLIC",
+    attendeeCount: 2,
+    maxAttendees: 10,
+    scheduledLabel: "Tomorrow 6 PM",
+    hasBanner: false,
+    requiresApproval: true,
+    createdAt: past,
+    updatedAt: past,
+  };
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("events").doc("evt_del_legacy_cancelled").set({ ...baseEvt, status: "CANCELLED" });
+    await db.collection("events").doc("evt_del_cancelled_with_ts").set({ ...baseEvt, status: "CANCELLED", cancelledAt: past });
+    await db.collection("events").doc("evt_del_completed_stray_ts").set({ ...baseEvt, status: "COMPLETED", cancelledAt: past });
+    await db.collection("events").doc("evt_del_solo").set({
+      ...baseEvt,
+      visibility: "PRIVATE",
+      attendeeCount: 1,
+      hasBanner: true,
+      status: "ACTIVE",
+    });
+    await db.collection("eventBanners").doc("evt_del_solo").set({
+      eventId: "evt_del_solo",
+      hostId: ALICE_UID,
+      imageBase64: makeValidBase64(120),
+      mimeType: "image/jpeg",
+      byteSize: 120,
+      width: 800,
+      height: 400,
+      updatedAt: past,
+    });
+    await db.collection("eventInvitations").doc(`evt_del_solo_${BOB_UID}`).set({
+      eventId: "evt_del_solo",
+      eventTitle: "Evening Coffee Meetup",
+      hostId: ALICE_UID,
+      hostName: "Alice",
+      inviteeId: BOB_UID,
+      status: "PENDING",
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("events").doc("evt_del_solo").collection("attendees").doc(BOB_UID).set({
+      eventId: "evt_del_solo",
+      userId: BOB_UID,
+      displayName: "Bob",
+      status: "REQUESTED",
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("events").doc("evt_del_solo").collection("comments").doc("c_solo_1").set({
+      eventId: "evt_del_solo",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      text: "See you soon!",
+      createdAt: past,
+      updatedAt: past,
+    });
+  });
+
+  // Legacy CANCELLED without cancelledAt denies anonymize update omitting cancelledAt, succeeds with serverTimestamp()
+  await assertFails(
+    aliceDb.collection("events").doc("evt_del_legacy_cancelled").update({
+      hostName: "Deleted member",
+      hostPhotoUrl: FieldValue.delete(),
+      hasBanner: false,
+      bannerUrl: FieldValue.delete(),
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_del_legacy_cancelled").update({
+      hostName: "Deleted member",
+      hostPhotoUrl: FieldValue.delete(),
+      hasBanner: false,
+      bannerUrl: FieldValue.delete(),
+      cancelledAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+  );
+
+  // Already-CANCELLED with cancelledAt succeeds when keeping cancelledAt untouched
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_del_cancelled_with_ts").update({
+      hostName: "Deleted member",
+      hostPhotoUrl: FieldValue.delete(),
+      hasBanner: false,
+      bannerUrl: FieldValue.delete(),
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+  );
+
+  // COMPLETED with stray cancelledAt denies update retaining it, succeeds when deleting it
+  await assertFails(
+    aliceDb.collection("events").doc("evt_del_completed_stray_ts").update({
+      hostName: "Deleted member",
+      hostPhotoUrl: FieldValue.delete(),
+      hasBanner: false,
+      bannerUrl: FieldValue.delete(),
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("events").doc("evt_del_completed_stray_ts").update({
+      hostName: "Deleted member",
+      hostPhotoUrl: FieldValue.delete(),
+      hasBanner: false,
+      bannerUrl: FieldValue.delete(),
+      cancelledAt: FieldValue.delete(),
+      updatedAt: FieldValue.serverTimestamp(),
+    })
+  );
+
+  // Solo hosted event cleanly deletes banner, invitations, non-approved attendees, comments, and event doc
+  await assertSucceeds(aliceDb.collection("eventBanners").doc("evt_del_solo").delete());
+  const invSnap = await assertSucceeds(
+    aliceDb.collection("eventInvitations").where("eventId", "==", "evt_del_solo").where("hostId", "==", ALICE_UID).get()
+  );
+  const invBatch = aliceDb.batch();
+  invSnap.docs.forEach((d) => invBatch.delete(d.ref));
+  await assertSucceeds(invBatch.commit());
+
+  const attSnap = await assertSucceeds(
+    aliceDb.collection("events").doc("evt_del_solo").collection("attendees").get()
+  );
+  const attBatch = aliceDb.batch();
+  attSnap.docs.forEach((d) => attBatch.delete(d.ref));
+  await assertSucceeds(attBatch.commit());
+
+  const cmtSnap = await assertSucceeds(
+    aliceDb.collection("events").doc("evt_del_solo").collection("comments").get()
+  );
+  const cmtBatch = aliceDb.batch();
+  cmtSnap.docs.forEach((d) => cmtBatch.delete(d.ref));
+  await assertSucceeds(cmtBatch.commit());
+
+  await assertSucceeds(aliceDb.collection("events").doc("evt_del_solo").delete());
+});
+
+test("7-day account deletion grace period blocks PENDING/PROCESSING client access, keeps deletion/outbox server-only, and restores normal access on RESTORED", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const past = new Date(Date.now() - 60_000);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      username: "alice_gp",
+      bio: "",
+      postsCount: 0,
+      friendsCount: 0,
+      joinedEventsCount: 0,
+      hostedEventsCount: 0,
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("publicProfiles").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      username: "alice_gp",
+      bio: "",
+      areaLabel: "SoMa",
+      discoverable: true,
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("publicProfiles").doc(BOB_UID).set({
+      userId: BOB_UID,
+      displayName: "Bob",
+      username: "bob_gp",
+      bio: "",
+      areaLabel: "SoMa",
+      discoverable: true,
+      createdAt: past,
+      updatedAt: past,
+    });
+    await db.collection("accountDeletionRequests").doc(ALICE_UID).set({
+      uid: ALICE_UID,
+      status: "PENDING",
+      scheduledDeletionAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    });
+    await db.collection("emailOutbox").doc(`delreq_${ALICE_UID}_v1`).set({
+      eventId: `delreq_${ALICE_UID}_v1`,
+      uid: ALICE_UID,
+      status: "PENDING",
+    });
+  });
+
+  // Server-only collections strictly denied for clients
+  await assertFails(aliceDb.collection("accountDeletionRequests").doc(ALICE_UID).get());
+  await assertFails(aliceDb.collection("accountDeletionRequests").doc(ALICE_UID).update({ status: "RESTORED" }));
+  await assertFails(aliceDb.collection("accountDeletionRequests").doc(ALICE_UID).delete());
+  await assertFails(aliceDb.collection("emailOutbox").doc(`delreq_${ALICE_UID}_v1`).get());
+  await assertFails(aliceDb.collection("emailOutbox").doc(`delreq_${ALICE_UID}_v1`).delete());
+
+  // PENDING user denied read & write across protected collections
+  await assertFails(aliceDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(aliceDb.collection("users").doc(ALICE_UID).update({ bio: "blocked", updatedAt: past }));
+  await assertFails(aliceDb.collection("publicProfiles").doc(ALICE_UID).get());
+  await assertFails(aliceDb.collection("notifications").where("userId", "==", ALICE_UID).get());
+  await assertFails(
+    aliceDb.collection("reports").doc("rep_blocked").set({
+      reporterId: ALICE_UID,
+      targetType: "USER",
+      targetId: BOB_UID,
+      reason: "Test",
+      status: "OPEN",
+      createdAt: past,
+    })
+  );
+
+  // Active unrelated user (Bob) remains completely unaffected
+  await assertSucceeds(bobDb.collection("publicProfiles").doc(BOB_UID).get());
+
+  // PROCESSING user also denied read & write
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("accountDeletionRequests").doc(ALICE_UID).update({ status: "PROCESSING" });
+  });
+  await assertFails(aliceDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(aliceDb.collection("publicProfiles").doc(ALICE_UID).get());
+
+  // RESTORED user immediately regains normal client access
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("accountDeletionRequests").doc(ALICE_UID).update({ status: "RESTORED" });
+  });
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).get());
+  await assertSucceeds(aliceDb.collection("publicProfiles").doc(ALICE_UID).get());
+});
+

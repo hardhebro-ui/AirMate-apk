@@ -1,12 +1,6 @@
 name: Deploy AirMate Notification Worker (Cloudflare Free)
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "cloudflare/airmate-notification-worker/**"
-      - ".github/workflows/deploy-airmate-notification-worker.yml"
   workflow_dispatch:
 
 permissions:
@@ -74,6 +68,26 @@ jobs:
               raise SystemExit("ERROR: Service account project_id does not match 'project-life-1066c'.")
           print("Required secrets verified (values not printed).")
           PY
+
+      - name: Preflight email configuration status (secret-safe)
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'JS'
+          import fs from "node:fs";
+          const toml = fs.readFileSync("cloudflare/airmate-notification-worker/wrangler.toml", "utf8");
+          const hasProvider = /^\s*EMAIL_PROVIDER\s*=\s*"[^"]+"/m.test(toml);
+          const hasFrom = /^\s*EMAIL_FROM_ADDRESS\s*=\s*"[^"]+"/m.test(toml);
+          const hasReplyTo = /^\s*EMAIL_REPLY_TO\s*=\s*"[^"]+"/m.test(toml);
+          const emailDryRun = /^\s*ACCOUNT_DELETION_EMAIL_DRY_RUN\s*=\s*"false"/m.test(toml) ? "false" : "true";
+          console.log(JSON.stringify({
+            preflight: "email_config_status",
+            hasEmailProviderVar: hasProvider,
+            hasEmailFromAddressVar: hasFrom,
+            hasEmailReplyToVar: hasReplyTo,
+            accountDeletionEmailDryRun: emailDryRun,
+            note: "EMAIL_API_KEY is stored directly as a Cloudflare Worker secret (not printed or duplicated here)."
+          }));
+          JS
 
       - name: Deploy Worker using Wrangler Action
         id: deploy

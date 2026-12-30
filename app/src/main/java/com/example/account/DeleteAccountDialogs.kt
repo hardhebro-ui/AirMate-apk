@@ -13,7 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DeleteForever
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
@@ -24,7 +24,6 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -53,21 +52,22 @@ private enum class DeleteDialogStage {
 }
 
 /**
- * Multi-step permanent account deletion dialog:
- * Step 1: Explains permanent impact (what is deleted vs. preserved for shared/safety integrity).
- * Step 2: Requires explicit checkbox + typing "DELETE" + fresh reauthentication (Google or Password).
- * During execution: Locks dismissal and shows live per-step progress or retryable error feedback.
+ * 7-day grace-period account deletion request dialog:
+ * Step 1: Explains the 7-day recovery window (account & data remain intact during the grace period).
+ * Step 2: Requires checkbox + typing "DELETE" + fresh reauthentication (Password or Google).
+ * On acceptance: Displays server-authoritative scheduled deletion date/time & requires Sign Out.
  */
 @Composable
 fun DeleteAccountFlowDialog(
     email: String?,
     providers: ConnectedAuthProviders,
-    deletionState: AccountDeletionState,
+    requestState: GraceDeletionRequestState,
     onDismiss: () -> Unit,
     onResetToReauth: () -> Unit = {},
-    onConfirmPasswordDeletion: (password: String) -> Unit,
-    onConfirmGoogleDeletion: () -> Unit,
-    onRetryDeletionAfterReauth: () -> Unit
+    onConfirmPasswordRequest: (password: String) -> Unit,
+    onConfirmGoogleRequest: () -> Unit,
+    onRetryRequestAfterReauth: () -> Unit,
+    onSignOutAfterScheduled: () -> Unit
 ) {
     var stage by remember { mutableStateOf(DeleteDialogStage.IMPACT_EXPLANATION) }
     var understoodChecked by remember { mutableStateOf(false) }
@@ -75,12 +75,12 @@ fun DeleteAccountFlowDialog(
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
 
-    val isBusy = deletionState is AccountDeletionState.Reauthenticating ||
-        deletionState is AccountDeletionState.Deleting
+    val isBusy = requestState is GraceDeletionRequestState.Reauthenticating ||
+        requestState is GraceDeletionRequestState.Submitting
     val phraseMatches = confirmPhrase.trim().equals("DELETE", ignoreCase = true)
 
-    when (deletionState) {
-        is AccountDeletionState.Reauthenticating -> {
+    when (requestState) {
+        is GraceDeletionRequestState.Reauthenticating -> {
             AlertDialog(
                 onDismissRequest = {},
                 icon = {
@@ -89,7 +89,7 @@ fun DeleteAccountFlowDialog(
                 title = { Text("Verifying identity") },
                 text = {
                     Text(
-                        "Confirming your credentials before permanently deleting your AirMate account…",
+                        "Confirming your credentials before scheduling account deletion…",
                         style = MaterialTheme.typography.bodyMedium
                     )
                 },
@@ -98,52 +98,88 @@ fun DeleteAccountFlowDialog(
             return
         }
 
-        is AccountDeletionState.Deleting -> {
-            val progress = (deletionState.completedSteps.size.toFloat() / AccountDeletionStep.totalCount.toFloat())
-                .coerceIn(0.05f, 1f)
+        is GraceDeletionRequestState.Submitting -> {
             AlertDialog(
                 onDismissRequest = {},
                 icon = {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteForever,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.error
-                    )
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
                 },
-                title = { Text("Deleting account…") },
+                title = { Text("Scheduling deletion…") },
                 text = {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        LinearProgressIndicator(
-                            progress = { progress },
-                            modifier = Modifier.fillMaxWidth(),
-                            color = MaterialTheme.colorScheme.error
-                        )
-                        Text(
-                            text = "${deletionState.currentStep.label} (${deletionState.completedSteps.size}/${AccountDeletionStep.totalCount})",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = "Please keep AirMate open until deletion finishes. Your sign-in account is removed only after data cleanup completes.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        "Submitting your 7-day account deletion request. Your account data remains intact during the grace period.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 },
                 confirmButton = {}
             )
             return
         }
 
-        is AccountDeletionState.Success -> {
-            // App AuthStateListener automatically transitions to AuthScreen on sign-out.
+        is GraceDeletionRequestState.Scheduled -> {
+            val deadlineText = GraceDeletionLogic.formatDeadlineDisplay(requestState.info.scheduledDeletionAt)
+            val remainingText = GraceDeletionLogic.formatRemainingTime(requestState.info.remainingSeconds)
+            val emailNotice = GraceDeletionLogic.formatEmailStatusNotice(requestState.info.emailStatus)
+            AlertDialog(
+                onDismissRequest = {},
+                icon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Schedule,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
+                title = { Text("Deletion scheduled") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "Your AirMate account is scheduled for permanent deletion on:",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = deadlineText,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.testTag("scheduled_deletion_date_text")
+                                )
+                                Text(
+                                    text = remainingText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Your account and data remain intact during the 7-day grace period. Sign back in anytime before the deadline to restore your account. $emailNotice",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = onSignOutAfterScheduled,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("deletion_scheduled_sign_out_button")
+                    ) {
+                        Text("Sign Out")
+                    }
+                }
+            )
             return
         }
 
-        is AccountDeletionState.Error -> {
+        is GraceDeletionRequestState.Error -> {
             AlertDialog(
                 onDismissRequest = onDismiss,
                 icon = {
@@ -155,55 +191,47 @@ fun DeleteAccountFlowDialog(
                 },
                 title = {
                     Text(
-                        if (deletionState.requiresRecentLogin) "Verify again to continue"
-                        else "Deletion paused"
+                        if (requestState.requiresRecentLogin) "Verify again to continue"
+                        else "Couldn't schedule deletion"
                     )
                 },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(deletionState.message, style = MaterialTheme.typography.bodyMedium)
-                        if (deletionState.completedSteps.isNotEmpty()) {
-                            Text(
-                                text = "Completed steps (${deletionState.completedSteps.size}/${AccountDeletionStep.totalCount}) will be skipped safely when you retry.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+                    Text(requestState.message, style = MaterialTheme.typography.bodyMedium)
                 },
                 confirmButton = {
-                    if (deletionState.canRetry) {
+                    if (requestState.canRetry) {
                         Button(
                             onClick = {
-                                if (deletionState.failedStep == AccountDeletionStep.REAUTHENTICATE || deletionState.requiresRecentLogin) {
+                                if (requestState.requiresRecentLogin || requestState.type == GraceErrorType.CANCELLED) {
                                     password = ""
                                     stage = DeleteDialogStage.CONFIRM_AND_REAUTH
                                     onResetToReauth()
                                 } else {
-                                    onRetryDeletionAfterReauth()
+                                    onRetryRequestAfterReauth()
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                            modifier = Modifier.testTag("delete_account_retry_button")
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("delete_account_retry_button")
                         ) {
-                            Text(
-                                if (deletionState.requiresRecentLogin || deletionState.failedStep == AccountDeletionStep.REAUTHENTICATE) {
-                                    "Verify Again"
-                                } else {
-                                    "Retry"
-                                }
-                            )
+                            Text(if (requestState.requiresRecentLogin) "Verify Again" else "Retry")
                         }
                     }
                 },
                 dismissButton = {
-                    TextButton(onClick = onDismiss) { Text("Close") }
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("Close")
+                    }
                 }
             )
             return
         }
 
-        AccountDeletionState.Idle -> Unit
+        GraceDeletionRequestState.Idle -> Unit
     }
 
     if (stage == DeleteDialogStage.IMPACT_EXPLANATION) {
@@ -211,55 +239,51 @@ fun DeleteAccountFlowDialog(
             onDismissRequest = { if (!isBusy) onDismiss() },
             icon = {
                 Icon(
-                    imageVector = Icons.Rounded.Warning,
+                    imageVector = Icons.Rounded.Schedule,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.error
                 )
             },
-            title = { Text("Delete AirMate account?") },
+            title = { Text("Delete your AirMate account?") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Surface(
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
                         shape = MaterialTheme.shapes.small,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "This action is permanent and cannot be undone.",
+                            text = "7-day grace period: Your account and all data remain intact for 7 days. Sign back in anytime before the deadline to restore your account.",
                             style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.padding(10.dp)
                         )
                     }
                     Text(
-                        text = "What will be deleted:",
+                        text = "What happens after 7 days:",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "• Private account details (email, date of birth, gender)\n" +
-                            "• Public profile, bio, profile picture & reserved username\n" +
-                            "• Push notification tokens, preferences & your alerts\n" +
-                            "• Saved bookmarks, block list & live availability status\n" +
-                            "• Your feed posts, Find Company activities & solo hosted events\n" +
-                            "• Pending outgoing meetup requests & host invitations\n" +
-                            "• Local device preferences, caches & pending background work",
+                        text = "• Your login, profile details, picture & username are permanently deleted\n" +
+                            "• Your posts, activities, solo events, notifications, bookmarks & blocks are removed\n" +
+                            "• Pending outgoing meetup requests & invitations are removed",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "What is kept or anonymized for other members:",
+                        text = "What is preserved for other members & safety:",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "• Hosted events with approved attendees are cancelled (if active) and shown as \"Deleted member\"\n" +
-                            "• Past shared conversations, messages, completed meetups & verified friendships stay visible to the other member\n" +
-                            "• Safety & moderation reports remain stored as required for community safety",
+                        text = "• Shared events with approved attendees are cancelled (if active) and shown as \"Deleted member\"\n" +
+                            "• Past shared messages, completed meetups & verified friendships stay intact\n" +
+                            "• Safety & moderation reports remain preserved as required",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -269,13 +293,20 @@ fun DeleteAccountFlowDialog(
                 Button(
                     onClick = { stage = DeleteDialogStage.CONFIRM_AND_REAUTH },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    modifier = Modifier.testTag("delete_account_continue_button")
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("delete_account_continue_button")
                 ) {
                     Text("Continue")
                 }
             },
             dismissButton = {
-                TextButton(onClick = onDismiss) { Text("Cancel") }
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("Cancel")
+                }
             }
         )
     } else {
@@ -283,12 +314,12 @@ fun DeleteAccountFlowDialog(
             onDismissRequest = { if (!isBusy) onDismiss() },
             icon = {
                 Icon(
-                    imageVector = Icons.Rounded.DeleteForever,
+                    imageVector = Icons.Rounded.Schedule,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.error
                 )
             },
-            title = { Text("Confirm & verify identity") },
+            title = { Text("Confirm deletion request") },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -305,7 +336,7 @@ fun DeleteAccountFlowDialog(
                         )
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            text = "I understand my account and personal data will be permanently deleted.",
+                            text = "I understand my account will be scheduled for permanent deletion after 7 days unless I restore it.",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -323,7 +354,7 @@ fun DeleteAccountFlowDialog(
                     if (providers.hasPassword) {
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "Enter your password${if (!email.isNullOrBlank()) " for $email" else ""}:",
+                            text = "Verify your password${if (!email.isNullOrBlank()) " for $email" else ""}:",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -350,14 +381,15 @@ fun DeleteAccountFlowDialog(
 
                     if (providers.hasGoogle) {
                         OutlinedButton(
-                            onClick = onConfirmGoogleDeletion,
+                            onClick = onConfirmGoogleRequest,
                             enabled = understoodChecked && phraseMatches && !isBusy,
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .height(48.dp)
                                 .testTag("delete_account_google_verify_button")
                         ) {
                             Text(
-                                text = "Verify with Google & Delete",
+                                text = "Verify with Google & Request Deletion",
                                 color = if (understoodChecked && phraseMatches) {
                                     MaterialTheme.colorScheme.error
                                 } else {
@@ -372,18 +404,21 @@ fun DeleteAccountFlowDialog(
                 if (providers.hasPassword) {
                     Button(
                         enabled = understoodChecked && phraseMatches && password.isNotBlank() && !isBusy,
-                        onClick = { onConfirmPasswordDeletion(password) },
+                        onClick = { onConfirmPasswordRequest(password) },
                         colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                        modifier = Modifier.testTag("delete_account_confirm_button")
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("delete_account_confirm_button")
                     ) {
-                        Text("Delete Forever")
+                        Text("Request Account Deletion")
                     }
                 }
             },
             dismissButton = {
                 TextButton(
                     enabled = !isBusy,
-                    onClick = onDismiss
+                    onClick = onDismiss,
+                    modifier = Modifier.height(48.dp)
                 ) {
                     Text("Cancel")
                 }

@@ -48,6 +48,9 @@ object NotificationDispatchLogic {
     private const val HEALTH_PATH = "/health"
     private const val TEST_PATH = "/v1/notifications/test"
     private const val ACCOUNT_CLEANUP_PATH = "/v1/account/cleanup"
+    private const val ACCOUNT_DELETION_REQUEST_PATH = "/v1/account/deletion/request"
+    private const val ACCOUNT_DELETION_STATUS_PATH = "/v1/account/deletion/status"
+    private const val ACCOUNT_DELETION_CANCEL_PATH = "/v1/account/deletion/cancel"
     const val MAX_RETRY_ATTEMPTS = 4
 
     /**
@@ -89,6 +92,21 @@ object NotificationDispatchLogic {
     fun buildAccountCleanupEndpoint(rawBaseUrl: String?): String? {
         val base = normalizeWorkerBaseUrl(rawBaseUrl) ?: return null
         return "$base$ACCOUNT_CLEANUP_PATH"
+    }
+
+    fun buildAccountDeletionRequestEndpoint(rawBaseUrl: String?): String? {
+        val base = normalizeWorkerBaseUrl(rawBaseUrl) ?: return null
+        return "$base$ACCOUNT_DELETION_REQUEST_PATH"
+    }
+
+    fun buildAccountDeletionStatusEndpoint(rawBaseUrl: String?): String? {
+        val base = normalizeWorkerBaseUrl(rawBaseUrl) ?: return null
+        return "$base$ACCOUNT_DELETION_STATUS_PATH"
+    }
+
+    fun buildAccountDeletionCancelEndpoint(rawBaseUrl: String?): String? {
+        val base = normalizeWorkerBaseUrl(rawBaseUrl) ?: return null
+        return "$base$ACCOUNT_DELETION_CANCEL_PATH"
     }
 
     fun parseHealthResponse(statusCode: Int, rawBody: String?): WorkerHealthStatus {

@@ -104,14 +104,17 @@ class FirestoreAccountDeletionDataSource(
         )
     }
 
-    override suspend fun cleanupUserContentAndEvents(uid: String): Result<ContentCleanupResult> =
-        runSafe("contentAndEvents") {
+    override suspend fun cleanupUserContentAndEvents(uid: String): Result<ContentCleanupResult> {
+        var substage = "posts_delete"
+        return runSafe("contentAndEvents", substageProvider = { substage }) {
             val postsRemoved = deleteQueryBatches(
                 query = db.collection("posts").whereEqualTo("authorId", uid)
             )
+            substage = "activities_delete"
             val activitiesRemoved = deleteQueryBatches(
                 query = db.collection("activities").whereEqualTo("creatorId", uid)
             )
+            substage = "event_memories_delete"
             val memoriesRemoved = deleteQueryBatches(
                 query = db.collection("eventMemories").whereEqualTo("authorId", uid)
             )
@@ -120,6 +123,7 @@ class FirestoreAccountDeletionDataSource(
             var eventsCancelledAndAnonymized = 0
             var lastEventDoc: com.google.firebase.firestore.DocumentSnapshot? = null
             while (true) {
+                substage = "events_list"
                 var query = db.collection("events")
                     .whereEqualTo("hostId", uid)
                     .limit(BATCH_SIZE.toLong())
@@ -135,20 +139,31 @@ class FirestoreAccountDeletionDataSource(
                     val eventRef = doc.reference
                     val status = doc.getString("status") ?: "ACTIVE"
                     val attendeeCount = (doc.getLong("attendeeCount") ?: 0L)
+                    substage = "event_attendees_check"
                     val approvedAttendees = eventRef.collection("attendees")
                         .whereEqualTo("status", "APPROVED")
                         .limit(1)
                         .get()
                         .await()
-                    val hasSharedAttendees = attendeeCount > 0L || !approvedAttendees.isEmpty
+                    val shared = hasSharedAttendees(
+                        attendeeCount = attendeeCount,
+                        hasApprovedAttendeeDoc = !approvedAttendees.isEmpty
+                    )
 
-                    if (hasSharedAttendees) {
+                    if (shared) {
                         // Preserve shared event integrity for attendees; anonymize host identity & remove banner.
+                        val hasExistingCancelledAt = doc.get("cancelledAt") != null
+                        val cancelledAtAction = cancelledAtActionForAnonymize(
+                            status = status,
+                            hasExistingCancelledAt = hasExistingCancelledAt
+                        )
                         val alreadyAnonymized = doc.getString("hostName") == DELETED_MEMBER_LABEL &&
                             doc.getString("hostPhotoUrl").isNullOrEmpty() &&
                             doc.getBoolean("hasBanner") != true &&
-                            (status != "ACTIVE")
+                            status != "ACTIVE" &&
+                            cancelledAtAction == CancelledAtAction.KEEP_EXISTING
                         if (!alreadyAnonymized) {
+                            substage = "event_banner_delete"
                             deleteDocIfExists(db.collection("eventBanners").document(eventId))
                             val updates = mutableMapOf<String, Any>(
                                 "hostName" to DELETED_MEMBER_LABEL,
@@ -157,23 +172,37 @@ class FirestoreAccountDeletionDataSource(
                                 "bannerUrl" to FieldValue.delete(),
                                 "updatedAt" to FieldValue.serverTimestamp()
                             )
-                            if (status == "ACTIVE") {
-                                updates["status"] = "CANCELLED"
-                                updates["cancelledAt"] = FieldValue.serverTimestamp()
+                            when (cancelledAtAction) {
+                                CancelledAtAction.SET_SERVER_TIMESTAMP -> {
+                                    if (status == "ACTIVE") {
+                                        updates["status"] = "CANCELLED"
+                                    }
+                                    updates["cancelledAt"] = FieldValue.serverTimestamp()
+                                }
+                                CancelledAtAction.DELETE_FIELD -> {
+                                    updates["cancelledAt"] = FieldValue.delete()
+                                }
+                                CancelledAtAction.KEEP_EXISTING -> Unit
                             }
+                            substage = "event_anonymize_update"
                             eventRef.update(updates).await()
                             eventsCancelledAndAnonymized++
                         }
                     } else {
-                        // Safe to delete event and host-owned sub-resources when no approved attendees exist.
+                        // Safe to delete event and host-owned sub-resources when no other approved attendees exist.
+                        substage = "event_banner_delete"
                         deleteDocIfExists(db.collection("eventBanners").document(eventId))
+                        substage = "event_invitations_delete"
                         deleteQueryBatches(
                             db.collection("eventInvitations")
                                 .whereEqualTo("eventId", eventId)
                                 .whereEqualTo("hostId", uid)
                         )
+                        substage = "event_attendees_delete"
                         deleteQueryBatches(eventRef.collection("attendees"))
+                        substage = "event_comments_delete"
                         deleteQueryBatches(eventRef.collection("comments"))
+                        substage = "event_delete"
                         eventRef.delete().await()
                         eventsDeleted++
                     }
@@ -190,6 +219,7 @@ class FirestoreAccountDeletionDataSource(
                 eventMemoriesRemoved = memoriesRemoved
             )
         }
+    }
 
     override suspend fun cleanupMeetupsAndHostInvitations(uid: String): Result<MeetupsCleanupResult> =
         runSafe("meetupsAndInvites") {
@@ -406,31 +436,34 @@ class FirestoreAccountDeletionDataSource(
     override fun classifyFailure(
         throwable: Throwable,
         step: AccountDeletionStep
-    ): AccountDeletionErrorCode = when (throwable) {
-        is FirebaseAuthRecentLoginRequiredException -> AccountDeletionErrorCode.RECENT_LOGIN_REQUIRED
-        is FirebaseNetworkException, is IOException -> AccountDeletionErrorCode.NETWORK_ERROR
-        is SecurityException -> AccountDeletionErrorCode.USER_MISMATCH
-        is FirebaseAuthException -> when (throwable.errorCode) {
-            "ERROR_REQUIRES_RECENT_LOGIN" -> AccountDeletionErrorCode.RECENT_LOGIN_REQUIRED
-            "ERROR_NETWORK_REQUEST_FAILED" -> AccountDeletionErrorCode.NETWORK_ERROR
-            "ERROR_WRONG_PASSWORD", "ERROR_INVALID_CREDENTIAL" -> AccountDeletionErrorCode.INVALID_CREDENTIALS
-            "ERROR_USER_MISMATCH" -> AccountDeletionErrorCode.USER_MISMATCH
+    ): AccountDeletionErrorCode {
+        val root = (throwable as? AccountDeletionSubstageException)?.cause ?: throwable
+        return when (root) {
+            is FirebaseAuthRecentLoginRequiredException -> AccountDeletionErrorCode.RECENT_LOGIN_REQUIRED
+            is FirebaseNetworkException, is IOException -> AccountDeletionErrorCode.NETWORK_ERROR
+            is SecurityException -> AccountDeletionErrorCode.USER_MISMATCH
+            is FirebaseAuthException -> when (root.errorCode) {
+                "ERROR_REQUIRES_RECENT_LOGIN" -> AccountDeletionErrorCode.RECENT_LOGIN_REQUIRED
+                "ERROR_NETWORK_REQUEST_FAILED" -> AccountDeletionErrorCode.NETWORK_ERROR
+                "ERROR_WRONG_PASSWORD", "ERROR_INVALID_CREDENTIAL" -> AccountDeletionErrorCode.INVALID_CREDENTIALS
+                "ERROR_USER_MISMATCH" -> AccountDeletionErrorCode.USER_MISMATCH
+                else -> if (step == AccountDeletionStep.DELETE_AUTH_ACCOUNT) {
+                    AccountDeletionErrorCode.AUTH_DELETE_FAILED
+                } else {
+                    AccountDeletionErrorCode.UNKNOWN
+                }
+            }
+            is FirebaseFirestoreException -> when (root.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED -> AccountDeletionErrorCode.PERMISSION_DENIED
+                FirebaseFirestoreException.Code.UNAVAILABLE,
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> AccountDeletionErrorCode.NETWORK_ERROR
+                else -> AccountDeletionErrorCode.PARTIAL_CLEANUP_FAILED
+            }
             else -> if (step == AccountDeletionStep.DELETE_AUTH_ACCOUNT) {
                 AccountDeletionErrorCode.AUTH_DELETE_FAILED
             } else {
-                AccountDeletionErrorCode.UNKNOWN
+                AccountDeletionErrorCode.PARTIAL_CLEANUP_FAILED
             }
-        }
-        is FirebaseFirestoreException -> when (throwable.code) {
-            FirebaseFirestoreException.Code.PERMISSION_DENIED -> AccountDeletionErrorCode.PERMISSION_DENIED
-            FirebaseFirestoreException.Code.UNAVAILABLE,
-            FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> AccountDeletionErrorCode.NETWORK_ERROR
-            else -> AccountDeletionErrorCode.PARTIAL_CLEANUP_FAILED
-        }
-        else -> if (step == AccountDeletionStep.DELETE_AUTH_ACCOUNT) {
-            AccountDeletionErrorCode.AUTH_DELETE_FAILED
-        } else {
-            AccountDeletionErrorCode.PARTIAL_CLEANUP_FAILED
         }
     }
 
@@ -438,28 +471,32 @@ class FirestoreAccountDeletionDataSource(
         code: AccountDeletionErrorCode,
         step: AccountDeletionStep,
         throwable: Throwable
-    ): String = when (code) {
-        AccountDeletionErrorCode.RECENT_LOGIN_REQUIRED ->
-            "For your security, please verify your identity again before deleting your sign-in account. Already-deleted items will be skipped when you retry."
-        AccountDeletionErrorCode.INVALID_CREDENTIALS ->
-            "The password or sign-in credential was incorrect. Please try again."
-        AccountDeletionErrorCode.USER_MISMATCH ->
-            "The account you verified does not match your currently signed-in account."
-        AccountDeletionErrorCode.NETWORK_ERROR ->
-            "Connection interrupted during \"${step.label}\". Your sign-in account has not been deleted. Reconnect and tap Retry to resume safely."
-        AccountDeletionErrorCode.PERMISSION_DENIED ->
-            "Permission denied during \"${step.label}\". Your sign-in account was kept intact so no data is orphaned. Please try again later."
-        AccountDeletionErrorCode.AUTH_DELETE_FAILED ->
-            "Your data cleanup completed, but deleting your sign-in account failed. Tap Retry to finish deleting your account."
-        AccountDeletionErrorCode.CANCELLED ->
-            "Verification was cancelled. Your account was not deleted."
-        AccountDeletionErrorCode.ALREADY_IN_PROGRESS ->
-            "Account deletion is already running."
-        AccountDeletionErrorCode.NOT_SIGNED_IN ->
-            "You must be signed in to delete your account."
-        AccountDeletionErrorCode.PARTIAL_CLEANUP_FAILED,
-        AccountDeletionErrorCode.UNKNOWN ->
-            "Could not complete \"${step.label}\". Your sign-in account is still active. Tap Retry to continue safely."
+    ): String {
+        val substage = (throwable as? AccountDeletionSubstageException)?.substage
+        val refSuffix = if (!substage.isNullOrBlank()) " (ref: $substage)" else ""
+        return when (code) {
+            AccountDeletionErrorCode.RECENT_LOGIN_REQUIRED ->
+                "For your security, please verify your identity again before deleting your sign-in account. Already-deleted items will be skipped when you retry."
+            AccountDeletionErrorCode.INVALID_CREDENTIALS ->
+                "The password or sign-in credential was incorrect. Please try again."
+            AccountDeletionErrorCode.USER_MISMATCH ->
+                "The account you verified does not match your currently signed-in account."
+            AccountDeletionErrorCode.NETWORK_ERROR ->
+                "Connection interrupted during \"${step.label}\"$refSuffix. Your sign-in account has not been deleted. Reconnect and tap Retry to resume safely."
+            AccountDeletionErrorCode.PERMISSION_DENIED ->
+                "Permission denied during \"${step.label}\"$refSuffix. Your sign-in account was kept intact so no data is orphaned. Please try again later."
+            AccountDeletionErrorCode.AUTH_DELETE_FAILED ->
+                "Your data cleanup completed, but deleting your sign-in account failed. Tap Retry to finish deleting your account."
+            AccountDeletionErrorCode.CANCELLED ->
+                "Verification was cancelled. Your account was not deleted."
+            AccountDeletionErrorCode.ALREADY_IN_PROGRESS ->
+                "Account deletion is already running."
+            AccountDeletionErrorCode.NOT_SIGNED_IN ->
+                "You must be signed in to delete your account."
+            AccountDeletionErrorCode.PARTIAL_CLEANUP_FAILED,
+            AccountDeletionErrorCode.UNKNOWN ->
+                "Could not complete \"${step.label}\"$refSuffix. Your sign-in account is still active. Tap Retry to continue safely."
+        }
     }
 
     private suspend fun deleteDocIfExists(ref: DocumentReference): Boolean {
@@ -489,13 +526,37 @@ class FirestoreAccountDeletionDataSource(
         return totalDeleted
     }
 
-    private suspend fun <T> runSafe(stage: String, block: suspend () -> T): Result<T> = try {
+    private suspend fun <T> runSafe(
+        stage: String,
+        substageProvider: (() -> String)? = null,
+        block: suspend () -> T
+    ): Result<T> = try {
         Result.success(block())
     } catch (ce: CancellationException) {
         throw ce
     } catch (e: Exception) {
-        Log.w(TAG, "stage=$stage outcome=failed class=${e.javaClass.simpleName}")
-        Result.failure(e)
+        val substage = substageProvider?.invoke()
+        val fsCode = (e as? FirebaseFirestoreException)?.code?.name
+        Log.w(
+            TAG,
+            "stage=$stage substage=${substage ?: stage} outcome=failed class=${e.javaClass.simpleName} fsCode=${fsCode ?: "NONE"}"
+        )
+        if (!substage.isNullOrBlank()) {
+            Result.failure(AccountDeletionSubstageException(substage, e))
+        } else {
+            Result.failure(e)
+        }
+    }
+
+    internal class AccountDeletionSubstageException(
+        val substage: String,
+        cause: Throwable
+    ) : RuntimeException("Account deletion failed at $substage", cause)
+
+    internal enum class CancelledAtAction {
+        SET_SERVER_TIMESTAMP,
+        DELETE_FIELD,
+        KEEP_EXISTING
     }
 
     internal data class ParsedCrossCollectionCleanup(
@@ -510,6 +571,33 @@ class FirestoreAccountDeletionDataSource(
         private const val BATCH_SIZE = 50
         private const val MAX_CROSS_COLLECTION_PASSES = 10
         private const val DELETED_MEMBER_LABEL = "Deleted member"
+
+        /**
+         * Events in AirMate start with attendeeCount = 1L (the host), so only events with
+         * attendeeCount > 1L or at least one APPROVED attendee document are shared.
+         */
+        internal fun hasSharedAttendees(
+            attendeeCount: Long,
+            hasApprovedAttendeeDoc: Boolean
+        ): Boolean = attendeeCount > 1L || hasApprovedAttendeeDoc
+
+        /**
+         * Matches firestore.rules isValidCancelledAtOnUpdate(ex, inc):
+         * - ACTIVE -> transitions to CANCELLED with serverTimestamp()
+         * - legacy CANCELLED missing cancelledAt -> backfills cancelledAt = serverTimestamp()
+         * - CANCELLED with existing cancelledAt -> preserves existing timestamp immutably
+         * - non-CANCELLED with stray cancelledAt -> removes cancelledAt
+         */
+        internal fun cancelledAtActionForAnonymize(
+            status: String,
+            hasExistingCancelledAt: Boolean
+        ): CancelledAtAction = when {
+            status == "ACTIVE" -> CancelledAtAction.SET_SERVER_TIMESTAMP
+            status == "CANCELLED" && !hasExistingCancelledAt -> CancelledAtAction.SET_SERVER_TIMESTAMP
+            status == "CANCELLED" -> CancelledAtAction.KEEP_EXISTING
+            hasExistingCancelledAt -> CancelledAtAction.DELETE_FIELD
+            else -> CancelledAtAction.KEEP_EXISTING
+        }
 
         internal fun parseCrossCollectionCleanupResponse(rawJson: String): ParsedCrossCollectionCleanup {
             val hasMore = Regex("\"hasMore\"\\s*:\\s*true").containsMatchIn(rawJson)

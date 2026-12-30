@@ -186,9 +186,18 @@ export async function verifyFirebaseIdToken({
     throw new AuthError("Invalid token signature");
   }
 
+  const rawEmail = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
+  const normalizedEmail = rawEmail && rawEmail.includes("@") && rawEmail.length <= 254 ? rawEmail : null;
+  const rawAuthTime =
+    typeof payload.auth_time === "number" && Number.isFinite(payload.auth_time) && payload.auth_time > 0
+      ? payload.auth_time
+      : null;
+
   return {
     uid: payload.sub,
     authTime: payload.auth_time || payload.iat,
+    rawAuthTime,
     emailVerified: Boolean(payload.email_verified),
+    email: normalizedEmail,
   };
 }

@@ -44,9 +44,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.account.DeletionGateState
+import com.example.account.GraceApiResult
+import com.example.account.GraceDeletionLogic
+import com.example.account.GraceErrorType
+import com.example.account.HttpAccountDeletionBackendClient
+import com.example.account.PendingDeletionGateScreen
+import com.example.account.RecoveryActionState
 import com.example.authentication.AUTH_LOG_TAG
 import com.example.authentication.AuthScreen
 import com.example.authentication.signOutFromSaath
@@ -195,6 +205,81 @@ private fun SaathRoot(
         )
     } else {
         key(user.uid) {
+            PendingDeletionGate(
+                user = user,
+                isDarkTheme = isDarkTheme,
+                preferences = preferences,
+                pendingNotificationTap = pendingNotificationTap,
+                onConsumeNotificationTap = onConsumeNotificationTap,
+                onSetThemeMode = onSetThemeMode,
+                onSetDefaultRadiusKm = onSetDefaultRadiusKm,
+                onSetMeetupAlerts = onSetMeetupAlerts,
+                onSetEventAlerts = onSetEventAlerts,
+                onMarkNotificationPrompted = onMarkNotificationPrompted
+            )
+        }
+    }
+}
+
+@Composable
+private fun PendingDeletionGate(
+    user: FirebaseUser,
+    isDarkTheme: Boolean,
+    preferences: AppPreferences,
+    pendingNotificationTap: NotificationTapPayload?,
+    onConsumeNotificationTap: () -> Unit,
+    onSetThemeMode: (AppThemeMode) -> Unit,
+    onSetDefaultRadiusKm: (Int) -> Unit,
+    onSetMeetupAlerts: (Boolean) -> Unit,
+    onSetEventAlerts: (Boolean) -> Unit,
+    onMarkNotificationPrompted: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val gateway = remember(user.uid) { HttpAccountDeletionBackendClient(Firebase.auth) }
+
+    var gateState by remember { mutableStateOf<DeletionGateState>(DeletionGateState.Checking) }
+    var checkToken by remember { mutableIntStateOf(0) }
+    var hasCompletedInitialCheck by remember { mutableStateOf(false) }
+
+    LaunchedEffect(user.uid, checkToken) {
+        if (!hasCompletedInitialCheck) {
+            gateState = DeletionGateState.Checking
+        }
+        when (val res = gateway.fetchStatus()) {
+            is GraceApiResult.Success -> {
+                hasCompletedInitialCheck = true
+                gateState = GraceDeletionLogic.decideGateState(res.value)
+            }
+            is GraceApiResult.Failure -> {
+                // Fail closed: never bypass the recovery gate on network or server errors.
+                gateState = DeletionGateState.Error(res.message)
+            }
+        }
+    }
+
+    // Re-check deletion status whenever the app returns to foreground.
+    DisposableEffect(lifecycleOwner, user.uid) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && hasCompletedInitialCheck) {
+                checkToken += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val performSignOut: () -> Unit = {
+        scope.launch {
+            runCatching { FcmTokenManager.removeCurrentTokenBeforeSignOut(context) }
+            signOutFromSaath(credentialManager, scope)
+        }
+    }
+
+    when (val current = gateState) {
+        DeletionGateState.AllowApp -> {
             AuthenticatedOnboardingGate(
                 user = user,
                 isDarkTheme = isDarkTheme,
@@ -206,6 +291,53 @@ private fun SaathRoot(
                 onSetMeetupAlerts = onSetMeetupAlerts,
                 onSetEventAlerts = onSetEventAlerts,
                 onMarkNotificationPrompted = onMarkNotificationPrompted
+            )
+        }
+
+        else -> {
+            PendingDeletionGateScreen(
+                state = current,
+                onRestoreConfirmed = {
+                    val pending = gateState as? DeletionGateState.PendingRecovery ?: return@PendingDeletionGateScreen
+                    scope.launch {
+                        gateState = pending.copy(actionState = RecoveryActionState.Restoring)
+                        when (val res = gateway.restoreAccount()) {
+                            is GraceApiResult.Success -> {
+                                gateState = GraceDeletionLogic.decideGateState(res.value)
+                            }
+                            is GraceApiResult.Failure -> {
+                                gateState = when (res.type) {
+                                    GraceErrorType.ALREADY_PROCESSING ->
+                                        DeletionGateState.BlockedProcessing(pending.info)
+                                    GraceErrorType.ALREADY_COMPLETED ->
+                                        DeletionGateState.CompletedDeletion
+                                    GraceErrorType.GRACE_EXPIRED ->
+                                        pending.copy(
+                                            info = pending.info.copy(canRestore = false),
+                                            actionState = RecoveryActionState.Error(
+                                                message = res.message,
+                                                canRetry = false,
+                                                terminal = true
+                                            )
+                                        )
+                                    else ->
+                                        pending.copy(
+                                            actionState = RecoveryActionState.Error(
+                                                message = res.message,
+                                                canRetry = res.retryable,
+                                                terminal = false
+                                            )
+                                        )
+                                }
+                            }
+                        }
+                    }
+                },
+                onRetryStatus = {
+                    hasCompletedInitialCheck = false
+                    checkToken += 1
+                },
+                onSignOut = performSignOut
             )
         }
     }

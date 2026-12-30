@@ -22,6 +22,7 @@ const TERMINAL_OR_ACTIVE_STATUSES = new Set([
   "SKIPPED_PREF",
   "SKIPPED_BLOCKED",
   "SKIPPED_SELF",
+  "SKIPPED_PENDING_DELETION",
   "IN_FLIGHT",
 ]);
 
@@ -237,6 +238,14 @@ export async function deliverVerifiedNotification({
     String(event.type || "").toUpperCase() === "SAFETY" ||
     String(event.category || "").toUpperCase() === "ACCOUNT_SECURITY" ||
     String(event.category || "").toUpperCase() === "SAFETY_UPDATE";
+
+  if (!isSafety && typeof firestore.getAccountDeletionRequest === "function") {
+    const deletionDoc = await firestore.getAccountDeletionRequest(recipientId);
+    const deletionStatus = String(deletionDoc?.data?.status || "").toUpperCase();
+    if (deletionStatus === "PENDING" || deletionStatus === "PROCESSING") {
+      return { status: "SKIPPED_PENDING_DELETION", dedupeKey };
+    }
+  }
 
   if (!skipBlockCheck && !isSafety && actorId) {
     const blocked = await isBlockedBetween(firestore, recipientId, actorId);

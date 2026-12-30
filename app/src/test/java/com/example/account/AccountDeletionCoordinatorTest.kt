@@ -482,4 +482,74 @@ class AccountDeletionCoordinatorTest {
         assertTrue(res.summary.skippedCrossCollectionDueToDeployment)
         assertTrue(res.summary.authAccountDeleted)
     }
+
+    @Test
+    fun hasSharedAttendees_treatsSoloHostEventAsDeletableAndSharedEventAsPreserved() {
+        assertFalse(
+            FirestoreAccountDeletionDataSource.hasSharedAttendees(
+                attendeeCount = 0L,
+                hasApprovedAttendeeDoc = false
+            )
+        )
+        assertFalse(
+            FirestoreAccountDeletionDataSource.hasSharedAttendees(
+                attendeeCount = 1L,
+                hasApprovedAttendeeDoc = false
+            )
+        )
+        assertTrue(
+            FirestoreAccountDeletionDataSource.hasSharedAttendees(
+                attendeeCount = 1L,
+                hasApprovedAttendeeDoc = true
+            )
+        )
+        assertTrue(
+            FirestoreAccountDeletionDataSource.hasSharedAttendees(
+                attendeeCount = 2L,
+                hasApprovedAttendeeDoc = false
+            )
+        )
+    }
+
+    @Test
+    fun cancelledAtActionForAnonymize_matchesFirestoreCancelledAtRule() {
+        assertEquals(
+            FirestoreAccountDeletionDataSource.CancelledAtAction.SET_SERVER_TIMESTAMP,
+            FirestoreAccountDeletionDataSource.cancelledAtActionForAnonymize(
+                status = "ACTIVE",
+                hasExistingCancelledAt = false
+            )
+        )
+        // Legacy pre-Task-6 CANCELLED event missing cancelledAt must backfill serverTimestamp().
+        assertEquals(
+            FirestoreAccountDeletionDataSource.CancelledAtAction.SET_SERVER_TIMESTAMP,
+            FirestoreAccountDeletionDataSource.cancelledAtActionForAnonymize(
+                status = "CANCELLED",
+                hasExistingCancelledAt = false
+            )
+        )
+        // Existing cancelledAt on CANCELLED event must stay strictly immutable.
+        assertEquals(
+            FirestoreAccountDeletionDataSource.CancelledAtAction.KEEP_EXISTING,
+            FirestoreAccountDeletionDataSource.cancelledAtActionForAnonymize(
+                status = "CANCELLED",
+                hasExistingCancelledAt = true
+            )
+        )
+        // Non-CANCELLED event with stray cancelledAt must delete it.
+        assertEquals(
+            FirestoreAccountDeletionDataSource.CancelledAtAction.DELETE_FIELD,
+            FirestoreAccountDeletionDataSource.cancelledAtActionForAnonymize(
+                status = "COMPLETED",
+                hasExistingCancelledAt = true
+            )
+        )
+        assertEquals(
+            FirestoreAccountDeletionDataSource.CancelledAtAction.KEEP_EXISTING,
+            FirestoreAccountDeletionDataSource.cancelledAtActionForAnonymize(
+                status = "COMPLETED",
+                hasExistingCancelledAt = false
+            )
+        )
+    }
 }

@@ -12,6 +12,19 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    // Server-controlled 7-day deletion grace period: blocks all normal client Firestore access
+    // while accountDeletionRequests/{uid}.status is PENDING or PROCESSING.
+    // Single cached doc lookup per rule evaluation (counts as 1 toward the 10-call single-document
+    // limit and 20-call multi-document/transaction limit; adds 1 read toward Spark daily quota).
+    function isNotPendingDeletion() {
+      return !exists(/databases/$(database)/documents/accountDeletionRequests/$(request.auth.uid)) ||
+             !(get(/databases/$(database)/documents/accountDeletionRequests/$(request.auth.uid)).data.status in ['PENDING', 'PROCESSING']);
+    }
+
+    function isActiveUser() {
+      return isSignedIn() && isNotPendingDeletion();
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -543,40 +556,40 @@ service cloud.firestore {
 
     // Private User Accounts (strict owner-only; contains email, dateOfBirth, gender PII)
     match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
-      allow create: if isSignedIn() && isValidId(userId) &&
+      allow get: if isActiveUser() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if isActiveUser() && existing().userId == request.auth.uid;
+      allow create: if isActiveUser() && isValidId(userId) &&
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'username', 'bio', 'postsCount', 'friendsCount', 'joinedEventsCount', 'hostedEventsCount', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['userId', 'displayName', 'username', 'bio', 'email', 'photoUrl', 'dateOfBirth', 'city', 'gender', 'interests', 'profileCompleted', 'postsCount', 'friendsCount', 'joinedEventsCount', 'hostedEventsCount', 'createdAt', 'updatedAt']) &&
                        isValidUserAccount(incoming());
-      allow update: if isSignedIn() && isValidId(userId) &&
+      allow update: if isActiveUser() && isValidId(userId) &&
                        isValidUserAccount(incoming()) &&
                        request.auth.uid == userId &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'email', 'photoUrl', 'dateOfBirth', 'city', 'gender', 'interests', 'profileCompleted', 'postsCount', 'friendsCount', 'joinedEventsCount', 'hostedEventsCount', 'updatedAt']);
-      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow delete: if isActiveUser() && isValidId(userId) && request.auth.uid == userId;
 
       // Owner-only safety block list (used server-side via isBlockedBetween)
       match /blockedUsers/{blockedUid} {
-        allow get: if isSignedIn() && isValidId(userId) && isValidId(blockedUid) && request.auth.uid == userId;
-        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
-        allow create: if isSignedIn() && isValidId(userId) && isValidId(blockedUid) &&
+        allow get: if isActiveUser() && isValidId(userId) && isValidId(blockedUid) && request.auth.uid == userId;
+        allow list: if isActiveUser() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isActiveUser() && isValidId(userId) && isValidId(blockedUid) &&
                          request.auth.uid == userId &&
                          incoming().keys().hasAll(['blockerId', 'blockedUserId', 'createdAt']) &&
                          incoming().keys().hasOnly(['blockerId', 'blockedUserId', 'blockedDisplayName', 'reason', 'createdAt']) &&
                          isValidBlockedUser(incoming(), userId, blockedUid);
         allow update: if false;
-        allow delete: if isSignedIn() && isValidId(userId) && isValidId(blockedUid) && request.auth.uid == userId;
+        allow delete: if isActiveUser() && isValidId(userId) && isValidId(blockedUid) && request.auth.uid == userId;
       }
 
       // Owner-only private saved post bookmarks (never exposed to other users)
       match /bookmarks/{postId} {
-        allow get: if isSignedIn() && isValidId(userId) && isValidId(postId) && request.auth.uid == userId;
-        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
-        allow create: if isSignedIn() && isValidId(userId) && isValidId(postId) &&
+        allow get: if isActiveUser() && isValidId(userId) && isValidId(postId) && request.auth.uid == userId;
+        allow list: if isActiveUser() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isActiveUser() && isValidId(userId) && isValidId(postId) &&
                          request.auth.uid == userId &&
                          incoming().keys().hasAll(['userId', 'postId', 'createdAt']) &&
                          incoming().keys().hasOnly(['userId', 'postId', 'createdAt']) &&
@@ -585,127 +598,127 @@ service cloud.firestore {
                          (get(/databases/$(database)/documents/posts/$(postId)).data.visibility == 'PUBLIC' ||
                           get(/databases/$(database)/documents/posts/$(postId)).data.authorId == request.auth.uid);
         allow update: if false;
-        allow delete: if isSignedIn() && isValidId(userId) && isValidId(postId) && request.auth.uid == userId;
+        allow delete: if isActiveUser() && isValidId(userId) && isValidId(postId) && request.auth.uid == userId;
       }
 
       // Owner-only FCM device registration tokens (hashed doc IDs; multi-device support)
       match /fcmTokens/{tokenId} {
-        allow get: if isSignedIn() && isValidId(userId) && isValidId(tokenId) && request.auth.uid == userId;
-        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
-        allow create: if isSignedIn() && isValidId(userId) && isValidId(tokenId) &&
+        allow get: if isActiveUser() && isValidId(userId) && isValidId(tokenId) && request.auth.uid == userId;
+        allow list: if isActiveUser() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isActiveUser() && isValidId(userId) && isValidId(tokenId) &&
                          request.auth.uid == userId &&
                          incoming().keys().hasAll(['userId', 'token', 'platform', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly(['userId', 'token', 'platform', 'appVersion', 'deviceLabel', 'createdAt', 'updatedAt']) &&
                          isValidFcmToken(incoming(), userId);
-        allow update: if isSignedIn() && isValidId(userId) && isValidId(tokenId) &&
+        allow update: if isActiveUser() && isValidId(userId) && isValidId(tokenId) &&
                          request.auth.uid == userId &&
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          incoming().keys().hasOnly(['userId', 'token', 'platform', 'appVersion', 'deviceLabel', 'createdAt', 'updatedAt']) &&
                          isValidFcmToken(incoming(), userId);
-        allow delete: if isSignedIn() && isValidId(userId) && isValidId(tokenId) && request.auth.uid == userId;
+        allow delete: if isActiveUser() && isValidId(userId) && isValidId(tokenId) && request.auth.uid == userId;
       }
 
       // Owner-only Notification Preferences (enforced server-side by Cloud Functions)
       match /notificationPreferences/{prefId} {
-        allow get: if isSignedIn() && isValidId(userId) && prefId == 'default' && request.auth.uid == userId;
-        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
-        allow create: if isSignedIn() && isValidId(userId) && prefId == 'default' &&
+        allow get: if isActiveUser() && isValidId(userId) && prefId == 'default' && request.auth.uid == userId;
+        allow list: if isActiveUser() && isValidId(userId) && request.auth.uid == userId;
+        allow create: if isActiveUser() && isValidId(userId) && prefId == 'default' &&
                          request.auth.uid == userId &&
                          incoming().keys().hasAll(['userId', 'enabled', 'messages', 'events', 'meetups', 'friendships', 'feedActivity', 'accountAndSafety', 'updatedAt']) &&
                          incoming().keys().hasOnly(['userId', 'enabled', 'messages', 'events', 'meetups', 'friendships', 'feedActivity', 'accountAndSafety', 'updatedAt']) &&
                          isValidNotificationPreferences(incoming(), userId);
-        allow update: if isSignedIn() && isValidId(userId) && prefId == 'default' &&
+        allow update: if isActiveUser() && isValidId(userId) && prefId == 'default' &&
                          request.auth.uid == userId &&
                          incoming().userId == existing().userId &&
                          incoming().keys().hasOnly(['userId', 'enabled', 'messages', 'events', 'meetups', 'friendships', 'feedActivity', 'accountAndSafety', 'updatedAt']) &&
                          isValidNotificationPreferences(incoming(), userId);
-        allow delete: if isSignedIn() && isValidId(userId) && prefId == 'default' && request.auth.uid == userId;
+        allow delete: if isActiveUser() && isValidId(userId) && prefId == 'default' && request.auth.uid == userId;
       }
     }
 
     // Public Profiles (Split Collection: zero PII, no email/dateOfBirth/gender/phone/precise location)
     match /publicProfiles/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) &&
+      allow get: if isActiveUser() && isValidId(userId) &&
                     (request.auth.uid == userId || (resource != null && existing().discoverable == true));
-      allow list: if isSignedIn() &&
+      allow list: if isActiveUser() &&
                      (existing().discoverable == true || existing().userId == request.auth.uid);
-      allow create: if isSignedIn() && isValidId(userId) &&
+      allow create: if isActiveUser() && isValidId(userId) &&
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'username', 'bio', 'areaLabel', 'discoverable', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['userId', 'displayName', 'username', 'bio', 'areaLabel', 'photoUrl', 'interests', 'discoverable', 'createdAt', 'updatedAt']) &&
                        isValidPublicProfile(incoming());
-      allow update: if isSignedIn() && isValidId(userId) &&
+      allow update: if isActiveUser() && isValidId(userId) &&
                        isValidPublicProfile(incoming()) &&
                        request.auth.uid == userId &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'areaLabel', 'photoUrl', 'interests', 'discoverable', 'updatedAt']);
-      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow delete: if isActiveUser() && isValidId(userId) && request.auth.uid == userId;
     }
 
     // Unique Username Reservations (atomic claim, get-only uniqueness check, no listing/scraping)
     match /usernames/{username} {
-      allow get: if isSignedIn() && isValidUsernameId(username);
+      allow get: if isActiveUser() && isValidUsernameId(username);
       allow list: if false;
-      allow create: if isSignedIn() && isValidUsernameId(username) &&
+      allow create: if isActiveUser() && isValidUsernameId(username) &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'updatedAt']) &&
                        incoming().keys().hasOnly(['userId', 'updatedAt']) &&
                        isValidUsernameReservation(incoming());
       allow update: if false;
-      allow delete: if isSignedIn() && isValidUsernameId(username) &&
+      allow delete: if isActiveUser() && isValidUsernameId(username) &&
                        existing().userId == request.auth.uid;
     }
 
     // Compressed Base64 Profile Images (separate collection; max 512x512 px / 150 KB JPEG)
     match /profileImages/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) &&
+      allow get: if isActiveUser() && isValidId(userId) &&
                     (request.auth.uid == userId ||
                      (exists(/databases/$(database)/documents/publicProfiles/$(userId)) &&
                       get(/databases/$(database)/documents/publicProfiles/$(userId)).data.discoverable == true));
       allow list: if false;
-      allow create: if isSignedIn() && isValidId(userId) &&
+      allow create: if isActiveUser() && isValidId(userId) &&
                        request.auth.uid == userId &&
                        incoming().keys().hasAll(['uid', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
                        incoming().keys().hasOnly(['uid', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
                        isValidProfileImage(incoming(), userId);
-      allow update: if isSignedIn() && isValidId(userId) &&
+      allow update: if isActiveUser() && isValidId(userId) &&
                        request.auth.uid == userId &&
                        incoming().keys().hasAll(['uid', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
                        incoming().keys().hasOnly(['uid', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
                        isValidProfileImage(incoming(), userId);
-      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow delete: if isActiveUser() && isValidId(userId) && request.auth.uid == userId;
     }
 
     // Compressed Base64 Event Banners (separate collection; max 1200x600 px / 300 KB JPEG; host-only write)
     match /eventBanners/{eventId} {
-      allow get: if isSignedIn() && isValidId(eventId) && canAccessEvent(eventId);
+      allow get: if isActiveUser() && isValidId(eventId) && canAccessEvent(eventId);
       allow list: if false;
-      allow create: if isSignedIn() && isValidId(eventId) &&
+      allow create: if isActiveUser() && isValidId(eventId) &&
                        isEventHost(eventId) &&
                        incoming().hostId == request.auth.uid &&
                        incoming().keys().hasAll(['eventId', 'hostId', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
                        incoming().keys().hasOnly(['eventId', 'hostId', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
                        isValidEventBanner(incoming(), eventId);
-      allow update: if isSignedIn() && isValidId(eventId) &&
+      allow update: if isActiveUser() && isValidId(eventId) &&
                        isEventHost(eventId) &&
                        incoming().hostId == request.auth.uid &&
                        incoming().keys().hasAll(['eventId', 'hostId', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
                        incoming().keys().hasOnly(['eventId', 'hostId', 'imageBase64', 'mimeType', 'byteSize', 'width', 'height', 'updatedAt']) &&
                        isValidEventBanner(incoming(), eventId);
-      allow delete: if isSignedIn() && isValidId(eventId) && isEventHost(eventId);
+      allow delete: if isActiveUser() && isValidId(eventId) && isEventHost(eventId);
     }
 
     // Private Event Invitations (deterministic ID: ${eventId}_${inviteeId})
     match /eventInvitations/{invitationId} {
-      allow get: if isSignedIn() && isValidId(invitationId) &&
+      allow get: if isActiveUser() && isValidId(invitationId) &&
                     resource != null &&
                     (existing().hostId == request.auth.uid || existing().inviteeId == request.auth.uid);
-      allow list: if isSignedIn() &&
+      allow list: if isActiveUser() &&
                      (existing().hostId == request.auth.uid || existing().inviteeId == request.auth.uid);
-      allow create: if isSignedIn() && isValidId(invitationId) &&
+      allow create: if isActiveUser() && isValidId(invitationId) &&
                        invitationId == incoming().eventId + '_' + incoming().inviteeId &&
                        incoming().hostId == request.auth.uid &&
                        incoming().status == 'PENDING' &&
@@ -716,7 +729,7 @@ service cloud.firestore {
                        incoming().keys().hasAll(['eventId', 'eventTitle', 'hostId', 'hostName', 'inviteeId', 'status', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['eventId', 'eventTitle', 'hostId', 'hostName', 'inviteeId', 'inviteeName', 'status', 'createdAt', 'updatedAt']) &&
                        isValidEventInvitation(incoming());
-      allow update: if isSignedIn() && isValidId(invitationId) &&
+      allow update: if isActiveUser() && isValidId(invitationId) &&
                        isValidEventInvitation(incoming()) &&
                        existing().inviteeId == request.auth.uid &&
                        existing().status == 'PENDING' &&
@@ -726,19 +739,19 @@ service cloud.firestore {
                        incoming().inviteeId == existing().inviteeId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
-      allow delete: if isSignedIn() && isValidId(invitationId) && existing().hostId == request.auth.uid;
+      allow delete: if isActiveUser() && isValidId(invitationId) && existing().hostId == request.auth.uid;
     }
 
     // Events
     match /events/{eventId} {
-      allow get: if isSignedIn() && isValidId(eventId) &&
+      allow get: if isActiveUser() && isValidId(eventId) &&
                     (existing().visibility == 'PUBLIC' ||
                      existing().hostId == request.auth.uid ||
                      isEventInvited(eventId) ||
                      isApprovedAttendee(eventId));
-      allow list: if isSignedIn() &&
+      allow list: if isActiveUser() &&
                      (existing().visibility == 'PUBLIC' || existing().hostId == request.auth.uid);
-      allow create: if isSignedIn() && isValidId(eventId) &&
+      allow create: if isActiveUser() && isValidId(eventId) &&
                        incoming().hostId == request.auth.uid &&
                        incoming().keys().hasAll(['hostId', 'hostName', 'title', 'description', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'visibility', 'attendeeCount', 'maxAttendees', 'scheduledLabel', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['hostId', 'hostName', 'hostPhotoUrl', 'title', 'description', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'visibility', 'attendeeCount', 'maxAttendees', 'scheduledLabel', 'startTimeMillis', 'endTimeMillis', 'startTimestamp', 'endTimestamp', 'startedAt', 'venueLabel', 'contributionDetails', 'rules', 'hasBanner', 'bannerUrl', 'requiresApproval', 'status', 'cancelledAt', 'createdAt', 'updatedAt']) &&
@@ -746,23 +759,23 @@ service cloud.firestore {
                        (!('cancelledAt' in incoming()) || incoming().cancelledAt == request.time) &&
                        (!('status' in incoming()) || incoming().status != 'CANCELLED' || ('cancelledAt' in incoming())) &&
                        isValidEvent(incoming());
-      allow update: if isSignedIn() && isValidId(eventId) && canUpdateEvent(eventId);
-      allow delete: if isSignedIn() && isValidId(eventId) && existing().hostId == request.auth.uid;
+      allow update: if isActiveUser() && isValidId(eventId) && canUpdateEvent(eventId);
+      allow delete: if isActiveUser() && isValidId(eventId) && existing().hostId == request.auth.uid;
 
       // Event RSVP Attendees subcollection (attendeeCount changes allowed only in atomic join/leave tx)
       match /attendees/{userId} {
-        allow get: if isSignedIn() && isValidId(eventId) && isValidId(userId) &&
+        allow get: if isActiveUser() && isValidId(eventId) && isValidId(userId) &&
                       (request.auth.uid == userId ||
                        isEventHost(eventId) ||
                        (resource != null &&
                         canAccessEvent(eventId) &&
                         existing().status == 'APPROVED'));
-        allow list: if isSignedIn() && isValidId(eventId) &&
+        allow list: if isActiveUser() && isValidId(eventId) &&
                        exists(/databases/$(database)/documents/events/$(eventId)) &&
                        (isEventHost(eventId) ||
                         (canAccessEvent(eventId) &&
                          existing().status == 'APPROVED'));
-        allow create: if isSignedIn() && isValidId(eventId) && isValidId(userId) &&
+        allow create: if isActiveUser() && isValidId(eventId) && isValidId(userId) &&
                          request.auth.uid == userId &&
                          incoming().userId == request.auth.uid &&
                          incoming().eventId == eventId &&
@@ -785,7 +798,7 @@ service cloud.firestore {
                              ? 'REQUESTED'
                              : 'APPROVED'
                          );
-        allow update: if isSignedIn() && isValidId(eventId) && isValidId(userId) &&
+        allow update: if isActiveUser() && isValidId(eventId) && isValidId(userId) &&
                          isValidEventAttendee(incoming()) &&
                          isEventHost(eventId) &&
                          existing().status in ['REQUESTED', 'APPROVED'] &&
@@ -799,15 +812,15 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
-        allow delete: if isSignedIn() && isValidId(eventId) && isValidId(userId) &&
+        allow delete: if isActiveUser() && isValidId(eventId) && isValidId(userId) &&
                          (request.auth.uid == userId || isEventHost(eventId));
       }
 
       // Event Pre-Start Conversation & Text Memories (strictly text-only; zero image/Base64 fields)
       match /comments/{commentId} {
-        allow get: if isSignedIn() && isValidId(eventId) && isValidId(commentId) && canAccessEvent(eventId);
-        allow list: if isSignedIn() && isValidId(eventId) && canAccessEvent(eventId);
-        allow create: if isSignedIn() && isValidId(eventId) && isValidId(commentId) &&
+        allow get: if isActiveUser() && isValidId(eventId) && isValidId(commentId) && canAccessEvent(eventId);
+        allow list: if isActiveUser() && isValidId(eventId) && canAccessEvent(eventId);
+        allow create: if isActiveUser() && isValidId(eventId) && isValidId(commentId) &&
                          incoming().authorId == request.auth.uid &&
                          incoming().keys().hasAll(['eventId', 'authorId', 'authorName', 'text', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly(['eventId', 'authorId', 'authorName', 'text', 'kind', 'createdAt', 'updatedAt']) &&
@@ -821,7 +834,7 @@ service cloud.firestore {
                             incoming().createdAt == request.time &&
                             incoming().updatedAt == request.time)
                          );
-        allow update: if isSignedIn() && isValidId(eventId) && isValidId(commentId) &&
+        allow update: if isActiveUser() && isValidId(eventId) && isValidId(commentId) &&
                          existing().authorId == request.auth.uid &&
                          incoming().eventId == existing().eventId &&
                          incoming().authorId == existing().authorId &&
@@ -830,43 +843,43 @@ service cloud.firestore {
                          (!('kind' in existing()) || incoming().kind == existing().kind) &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt']) &&
                          isValidEventComment(incoming(), eventId);
-        allow delete: if isSignedIn() && isValidId(eventId) && isValidId(commentId) &&
+        allow delete: if isActiveUser() && isValidId(eventId) && isValidId(commentId) &&
                          (existing().authorId == request.auth.uid || isEventHost(eventId));
       }
     }
 
     // Find Company Activities
     match /activities/{activityId} {
-      allow get: if isSignedIn() && isValidId(activityId) &&
+      allow get: if isActiveUser() && isValidId(activityId) &&
                     (existing().status == 'OPEN' || existing().creatorId == request.auth.uid);
-      allow list: if isSignedIn() &&
+      allow list: if isActiveUser() &&
                      (existing().status == 'OPEN' || existing().creatorId == request.auth.uid);
-      allow create: if isSignedIn() && isValidId(activityId) &&
+      allow create: if isActiveUser() && isValidId(activityId) &&
                        incoming().creatorId == request.auth.uid &&
                        incoming().keys().hasAll(['creatorId', 'creatorName', 'title', 'description', 'activityType', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'status', 'neededCount', 'timeLabel', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['creatorId', 'creatorName', 'creatorPhotoUrl', 'title', 'description', 'activityType', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'status', 'neededCount', 'acceptedCount', 'timeLabel', 'scheduledTimeMillis', 'expiresAt', 'createdAt', 'updatedAt']) &&
                        (!('acceptedCount' in incoming()) || incoming().acceptedCount == 0) &&
                        isValidActivity(incoming());
-      allow update: if isSignedIn() && isValidId(activityId) &&
+      allow update: if isActiveUser() && isValidId(activityId) &&
                        isValidActivity(incoming()) &&
                        existing().creatorId == request.auth.uid &&
                        incoming().creatorId == existing().creatorId &&
                        incoming().createdAt == existing().createdAt &&
                        existing().status != 'CLOSED' &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'activityType', 'category', 'areaLabel', 'coarseLat', 'coarseLng', 'status', 'neededCount', 'acceptedCount', 'timeLabel', 'scheduledTimeMillis', 'expiresAt', 'updatedAt']);
-      allow delete: if isSignedIn() && isValidId(activityId) && existing().creatorId == request.auth.uid;
+      allow delete: if isActiveUser() && isValidId(activityId) && existing().creatorId == request.auth.uid;
     }
 
     // Available Now Presence (opt-in only, coarse area coordinates only, server-bounded expiration <= 4h)
     match /userAvailability/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) &&
+      allow get: if isActiveUser() && isValidId(userId) &&
                     (request.auth.uid == userId ||
                      (resource != null &&
                       existing().optedIn == true &&
                       (!('expiresAt' in existing()) || existing().expiresAt > request.time)));
-      allow list: if isSignedIn() &&
+      allow list: if isActiveUser() &&
                      (existing().optedIn == true || existing().userId == request.auth.uid);
-      allow create: if isSignedIn() && isValidId(userId) &&
+      allow create: if isActiveUser() && isValidId(userId) &&
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'optedIn', 'areaLabel', 'coarseLat', 'coarseLng', 'mood', 'note', 'updatedAt']) &&
@@ -876,7 +889,7 @@ service cloud.firestore {
                          incoming().expiresAt > request.time &&
                          incoming().expiresAt <= request.time + duration.value(240, 'm'))) &&
                        isValidAvailability(incoming());
-      allow update: if isSignedIn() && isValidId(userId) &&
+      allow update: if isActiveUser() && isValidId(userId) &&
                        isValidAvailability(incoming()) &&
                        request.auth.uid == userId &&
                        incoming().userId == existing().userId &&
@@ -885,23 +898,23 @@ service cloud.firestore {
                          incoming().expiresAt > request.time &&
                          incoming().expiresAt <= request.time + duration.value(240, 'm'))) &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'optedIn', 'areaLabel', 'coarseLat', 'coarseLng', 'mood', 'note', 'durationMinutes', 'expiresAt', 'updatedAt']);
-      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow delete: if isActiveUser() && isValidId(userId) && request.auth.uid == userId;
     }
 
     // Social Posts
     match /posts/{postId} {
-      allow get: if isSignedIn() && isValidId(postId) &&
+      allow get: if isActiveUser() && isValidId(postId) &&
                     (existing().visibility == 'PUBLIC' || existing().authorId == request.auth.uid);
-      allow list: if isSignedIn() &&
+      allow list: if isActiveUser() &&
                      (existing().visibility == 'PUBLIC' || existing().authorId == request.auth.uid);
-      allow create: if isSignedIn() && isValidId(postId) &&
+      allow create: if isActiveUser() && isValidId(postId) &&
                        incoming().authorId == request.auth.uid &&
                        incoming().mediaType == 'TEXT' &&
                        !('mediaUrl' in incoming()) &&
                        incoming().keys().hasAll(['authorId', 'authorName', 'authorUsername', 'caption', 'mediaType', 'visibility', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['authorId', 'authorName', 'authorUsername', 'authorPhotoUrl', 'caption', 'mediaType', 'locationLabel', 'visibility', 'likesCount', 'commentsCount', 'createdAt', 'updatedAt']) &&
                        isValidPost(incoming());
-      allow update: if isSignedIn() && isValidId(postId) &&
+      allow update: if isActiveUser() && isValidId(postId) &&
                        (
                          (isValidPost(incoming()) &&
                           existing().authorId == request.auth.uid &&
@@ -912,20 +925,20 @@ service cloud.firestore {
                           incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'locationLabel', 'visibility', 'likesCount', 'commentsCount', 'updatedAt'])) ||
                          canTogglePostLike(postId)
                        );
-      allow delete: if isSignedIn() && isValidId(postId) && existing().authorId == request.auth.uid;
+      allow delete: if isActiveUser() && isValidId(postId) && existing().authorId == request.auth.uid;
 
       // One persistent like per authenticated user per post (atomic with posts.likesCount)
       match /likes/{userId} {
-        allow get: if isSignedIn() && isValidId(postId) && isValidId(userId) &&
+        allow get: if isActiveUser() && isValidId(postId) && isValidId(userId) &&
                       (request.auth.uid == userId ||
                        (exists(/databases/$(database)/documents/posts/$(postId)) &&
                         (get(/databases/$(database)/documents/posts/$(postId)).data.visibility == 'PUBLIC' ||
                          get(/databases/$(database)/documents/posts/$(postId)).data.authorId == request.auth.uid)));
-        allow list: if isSignedIn() && isValidId(postId) &&
+        allow list: if isActiveUser() && isValidId(postId) &&
                        exists(/databases/$(database)/documents/posts/$(postId)) &&
                        (get(/databases/$(database)/documents/posts/$(postId)).data.visibility == 'PUBLIC' ||
                         get(/databases/$(database)/documents/posts/$(postId)).data.authorId == request.auth.uid);
-        allow create: if isSignedIn() && isValidId(postId) && isValidId(userId) &&
+        allow create: if isActiveUser() && isValidId(postId) && isValidId(userId) &&
                          request.auth.uid == userId &&
                          incoming().keys().hasAll(['postId', 'userId', 'createdAt']) &&
                          incoming().keys().hasOnly(['postId', 'userId', 'createdAt']) &&
@@ -936,7 +949,7 @@ service cloud.firestore {
                          getAfter(/databases/$(database)/documents/posts/$(postId)).data.likesCount ==
                            get(/databases/$(database)/documents/posts/$(postId)).data.likesCount + 1;
         allow update: if false;
-        allow delete: if isSignedIn() && isValidId(postId) && isValidId(userId) &&
+        allow delete: if isActiveUser() && isValidId(postId) && isValidId(userId) &&
                          request.auth.uid == userId &&
                          (!exists(/databases/$(database)/documents/posts/$(postId)) ||
                           getAfter(/databases/$(database)/documents/posts/$(postId)).data.likesCount ==
@@ -946,14 +959,14 @@ service cloud.firestore {
 
     // Event Memories (server-gated: event must exist, not be cancelled, and have started at request.time)
     match /eventMemories/{memoryId} {
-      allow get: if isSignedIn() && isValidId(memoryId) &&
+      allow get: if isActiveUser() && isValidId(memoryId) &&
                     (resource == null ||
                      existing().visibility == 'PUBLIC' ||
                      existing().authorId == request.auth.uid ||
                      isEventHost(existing().eventId));
-      allow list: if isSignedIn() &&
+      allow list: if isActiveUser() &&
                      (existing().visibility == 'PUBLIC' || existing().authorId == request.auth.uid);
-      allow create: if isSignedIn() && isValidId(memoryId) &&
+      allow create: if isActiveUser() && isValidId(memoryId) &&
                        incoming().authorId == request.auth.uid &&
                        incoming().keys().hasAll(['eventId', 'authorId', 'authorName', 'caption', 'visibility', 'createdAt']) &&
                        incoming().keys().hasOnly(['eventId', 'authorId', 'authorName', 'caption', 'mediaUrl', 'eventTitle', 'visibility', 'createdAt', 'updatedAt']) &&
@@ -963,7 +976,7 @@ service cloud.firestore {
                        incoming().visibility == get(/databases/$(database)/documents/events/$(incoming().eventId)).data.visibility &&
                        incoming().createdAt == request.time &&
                        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time);
-      allow update: if isSignedIn() && isValidId(memoryId) &&
+      allow update: if isActiveUser() && isValidId(memoryId) &&
                        existing().authorId == request.auth.uid &&
                        incoming().eventId == existing().eventId &&
                        incoming().authorId == existing().authorId &&
@@ -971,7 +984,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'updatedAt']) &&
                        isValidEventMemory(incoming());
-      allow delete: if isSignedIn() && isValidId(memoryId) &&
+      allow delete: if isActiveUser() && isValidId(memoryId) &&
                        (existing().authorId == request.auth.uid || isEventHost(existing().eventId));
     }
 
@@ -1035,9 +1048,9 @@ service cloud.firestore {
 
     // Meeting Requests (participant-only strict lifecycle + mutual completion confirmation)
     match /meetings/{meetingId} {
-      allow get: if isSignedIn() && isValidId(meetingId) && (request.auth.uid in existing().participantUids);
-      allow list: if isSignedIn() && (request.auth.uid in existing().participantUids);
-      allow create: if isSignedIn() && isValidId(meetingId) &&
+      allow get: if isActiveUser() && isValidId(meetingId) && (request.auth.uid in existing().participantUids);
+      allow list: if isActiveUser() && (request.auth.uid in existing().participantUids);
+      allow create: if isActiveUser() && isValidId(meetingId) &&
                        incoming().requesterId == request.auth.uid &&
                        incoming().requesterId != incoming().hostId &&
                        !isBlockedBetween(incoming().requesterId, incoming().hostId) &&
@@ -1052,17 +1065,17 @@ service cloud.firestore {
                        incoming().keys().hasAll(['requesterId', 'hostId', 'participantUids', 'targetType', 'targetId', 'title', 'status', 'message', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['requesterId', 'hostId', 'participantUids', 'targetType', 'targetId', 'title', 'status', 'message', 'requesterName', 'hostName', 'areaLabel', 'requesterConfirmedCompleted', 'hostConfirmedCompleted', 'expiresAt', 'createdAt', 'updatedAt']) &&
                        isValidMeeting(incoming());
-      allow update: if isSignedIn() && isValidId(meetingId) && canUpdateMeeting();
-      allow delete: if isSignedIn() && isValidId(meetingId) &&
+      allow update: if isActiveUser() && isValidId(meetingId) && canUpdateMeeting();
+      allow delete: if isActiveUser() && isValidId(meetingId) &&
                        existing().requesterId == request.auth.uid &&
                        existing().status == 'PENDING';
     }
 
     // Verified Friendships (strictly deterministic sorted ID; unlocked ONLY by a mutually completed meetup)
     match /friendships/{friendshipId} {
-      allow get: if isSignedIn() && isValidId(friendshipId) && (request.auth.uid in existing().participantUids);
-      allow list: if isSignedIn() && (request.auth.uid in existing().participantUids);
-      allow create: if isSignedIn() && isValidId(friendshipId) &&
+      allow get: if isActiveUser() && isValidId(friendshipId) && (request.auth.uid in existing().participantUids);
+      allow list: if isActiveUser() && (request.auth.uid in existing().participantUids);
+      allow create: if isActiveUser() && isValidId(friendshipId) &&
                        incoming().keys().hasAll(['requesterId', 'recipientId', 'participantUids', 'status', 'sourceMeetingId', 'verifiedAt', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['requesterId', 'recipientId', 'participantUids', 'status', 'sourceMeetingId', 'requesterName', 'recipientName', 'verifiedAt', 'createdAt', 'updatedAt']) &&
                        isValidFriendship(incoming()) &&
@@ -1081,9 +1094,9 @@ service cloud.firestore {
 
     // Conversations (participant-only; canonical dm_{uidA}_{uidB} prevents duplicate 1:1 chats)
     match /conversations/{conversationId} {
-      allow get: if isSignedIn() && isValidId(conversationId) && (request.auth.uid in existing().participantUids);
-      allow list: if isSignedIn() && (request.auth.uid in existing().participantUids);
-      allow create: if isSignedIn() && isValidId(conversationId) &&
+      allow get: if isActiveUser() && isValidId(conversationId) && (request.auth.uid in existing().participantUids);
+      allow list: if isActiveUser() && (request.auth.uid in existing().participantUids);
+      allow create: if isActiveUser() && isValidId(conversationId) &&
                        (request.auth.uid in incoming().participantUids) &&
                        incoming().keys().hasAll(['participantUids', 'title', 'lastMessage', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['participantUids', 'title', 'lastMessage', 'lastSenderId', 'createdAt', 'updatedAt']) &&
@@ -1095,7 +1108,7 @@ service cloud.firestore {
                         (incoming().participantUids.size() == 2 &&
                          incoming().participantUids[0] < incoming().participantUids[1] &&
                          conversationId == 'dm_' + incoming().participantUids[0] + '_' + incoming().participantUids[1]));
-      allow update: if isSignedIn() && isValidId(conversationId) &&
+      allow update: if isActiveUser() && isValidId(conversationId) &&
                        isValidConversation(incoming()) &&
                        (request.auth.uid in existing().participantUids) &&
                        isUnblockedTwoParty(existing().participantUids) &&
@@ -1107,12 +1120,12 @@ service cloud.firestore {
 
     // Messages subcollection (denormalized participantUids matched to parent conversation; immutable)
     match /conversations/{conversationId}/messages/{messageId} {
-      allow get: if isSignedIn() && isValidId(conversationId) && isValidId(messageId) &&
+      allow get: if isActiveUser() && isValidId(conversationId) && isValidId(messageId) &&
                     (request.auth.uid in existing().participantUids);
-      allow list: if isSignedIn() && isValidId(conversationId) &&
+      allow list: if isActiveUser() && isValidId(conversationId) &&
                      exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
                      (request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantUids);
-      allow create: if isSignedIn() && isValidId(conversationId) && isValidId(messageId) &&
+      allow create: if isActiveUser() && isValidId(conversationId) && isValidId(messageId) &&
                        incoming().conversationId == conversationId &&
                        incoming().senderId == request.auth.uid &&
                        (request.auth.uid in incoming().participantUids) &&
@@ -1130,20 +1143,20 @@ service cloud.firestore {
 
     // Notifications (recipient-only; clients may only create self-reminders, never notify others)
     match /notifications/{notificationId} {
-      allow get: if isSignedIn() && isValidId(notificationId) && existing().userId == request.auth.uid;
-      allow list: if isSignedIn() && existing().userId == request.auth.uid;
-      allow create: if isSignedIn() && isValidId(notificationId) &&
+      allow get: if isActiveUser() && isValidId(notificationId) && existing().userId == request.auth.uid;
+      allow list: if isActiveUser() && existing().userId == request.auth.uid;
+      allow create: if isActiveUser() && isValidId(notificationId) &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'type', 'title', 'body', 'read', 'createdAt']) &&
                        incoming().keys().hasOnly(['userId', 'type', 'title', 'body', 'read', 'category', 'actorId', 'actorName', 'targetType', 'targetId', 'secondaryId', 'dedupeKey', 'createdAt']) &&
                        isValidNotification(incoming());
-      allow update: if isSignedIn() && isValidId(notificationId) &&
+      allow update: if isActiveUser() && isValidId(notificationId) &&
                        isValidNotification(incoming()) &&
                        existing().userId == request.auth.uid &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly(['read']);
-      allow delete: if isSignedIn() && isValidId(notificationId) && existing().userId == request.auth.uid;
+      allow delete: if isActiveUser() && isValidId(notificationId) && existing().userId == request.auth.uid;
     }
 
     // Server-only push notification delivery & idempotency audit logs (Admin SDK only)
@@ -1151,11 +1164,21 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Server-only 7-day account deletion state machine (Admin/Worker only; zero client read/write)
+    match /accountDeletionRequests/{userId} {
+      allow read, write: if false;
+    }
+
+    // Server-only transactional email outbox (Admin/Worker only; zero client read/write)
+    match /emailOutbox/{eventId} {
+      allow read, write: if false;
+    }
+
     // Safety Reports (reporter-only create & read own)
     match /reports/{reportId} {
-      allow get: if isSignedIn() && isValidId(reportId) && existing().reporterId == request.auth.uid;
-      allow list: if isSignedIn() && existing().reporterId == request.auth.uid;
-      allow create: if isSignedIn() && isValidId(reportId) &&
+      allow get: if isActiveUser() && isValidId(reportId) && existing().reporterId == request.auth.uid;
+      allow list: if isActiveUser() && existing().reporterId == request.auth.uid;
+      allow create: if isActiveUser() && isValidId(reportId) &&
                        incoming().reporterId == request.auth.uid &&
                        incoming().status == 'OPEN' &&
                        incoming().keys().hasAll(['reporterId', 'targetType', 'targetId', 'reason', 'status', 'createdAt']) &&
