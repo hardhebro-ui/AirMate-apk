@@ -8,8 +8,9 @@
     "node": "22"
   },
   "scripts": {
-    "test": "node --test notifications.test.js",
-    "check": "node --check index.js && node --check notificationCore.js"
+    "test": "node --test notifications.test.js backendMigration.test.js",
+    "check": "node --check index.js && node --check config.js && node --check notificationCore.js && node --check eventHandlers.js && node --check accountDeletionStages.js && node --check accountDeletion.js && node --check cancelledEventCleanup.js && node --check httpApi.js",
+    "verify-sdk": "node -e \"const a=require('firebase-admin/app'),au=require('firebase-admin/auth'),fs=require('firebase-admin/firestore'),fn=require('firebase-admin/functions'),m=require('firebase-admin/messaging'),h=require('firebase-functions/v2/https'),f=require('firebase-functions/v2/firestore'),s=require('firebase-functions/v2/scheduler'),t=require('firebase-functions/v2/tasks'),idx=require('./index.js'); if(!a.initializeApp||!au.getAuth||!fs.getFirestore||!fn.getFunctions||!m.getMessaging||!h.onRequest||!f.onDocumentCreated||!s.onSchedule||!t.onTaskDispatched) process.exit(1); console.log('VERIFIED_EXPORTS=' + Object.keys(idx).length);\""
   },
   "dependencies": {
     "firebase-admin": "^13.2.0",

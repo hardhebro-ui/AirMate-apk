@@ -352,8 +352,12 @@ class AccountDeletionGraceTest {
     }
 
     @Test
-    fun formatEmailStatusNotice_reportsWaitingAndDryRunHonestly() {
+    fun formatEmailStatusNotice_reportsWaitingDryRunAndDisabledHonestly() {
         assertTrue(GraceDeletionLogic.formatEmailStatusNotice("SENT").contains("sent a confirmation email", ignoreCase = true))
+        assertTrue(GraceDeletionLogic.formatEmailStatusNotice("EMAIL_DISABLED").contains("disabled", ignoreCase = true))
+        assertFalse(GraceDeletionLogic.formatEmailStatusNotice("EMAIL_DISABLED").contains("We sent"))
+        assertTrue(GraceDeletionLogic.formatEmailStatusNotice("DISABLED").contains("disabled", ignoreCase = true))
+        assertFalse(GraceDeletionLogic.formatEmailStatusNotice("DISABLED").contains("We sent"))
         assertTrue(GraceDeletionLogic.formatEmailStatusNotice("WAITING_FOR_CONFIGURATION").contains("queued", ignoreCase = true))
         assertFalse(GraceDeletionLogic.formatEmailStatusNotice("WAITING_FOR_CONFIGURATION").contains("We sent"))
         assertTrue(GraceDeletionLogic.formatEmailStatusNotice("DRY_RUN").contains("dry-run", ignoreCase = true))

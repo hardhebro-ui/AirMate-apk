@@ -284,6 +284,8 @@ object GraceDeletionLogic {
 
     fun formatEmailStatusNotice(emailStatus: String?): String = when (emailStatus?.trim()?.uppercase(Locale.US)) {
         "SENT" -> "We sent a confirmation email with your scheduled deletion date."
+        "EMAIL_DISABLED", "DISABLED" ->
+            "Email notifications are currently disabled. You can sign back in before the deadline to check status or restore your account."
         "WAITING_FOR_CONFIGURATION", "NOT_CONFIGURED", "PENDING", "QUEUED_RETRYABLE" ->
             "Email notifications are queued and will be sent once the server email provider is active."
         "DRY_RUN" ->

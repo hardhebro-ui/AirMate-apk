@@ -18,4 +18,6 @@ local.properties
 debug.keystore
 .android-preview/
 *-debug.log
+node_modules/
+functions/node_modules/
 

@@ -1,0 +1,168 @@
+name: Deploy AirMate Google-Native Backend (Manual Only)
+
+# Strictly manual-only. Pushing to main MUST continue triggering only the Android APK build
+# (.github/workflows/airmate-release.yml), never backend deployments.
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: "Scoped deployment target (never runs unrestricted firebase deploy)"
+        required: true
+        default: "verify_only"
+        type: choice
+        options:
+          - verify_only
+          - firestore:indexes
+          - firestore:rules
+          - functions:airmateApi
+          - functions:tasks_and_schedulers
+          - all_functions_scoped
+      confirm_project_id:
+        description: "Type project-life-1066c to allow deployment (ignored for verify_only)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: airmate-google-backend-deploy
+  cancel-in-progress: false
+
+jobs:
+  verify-and-deploy:
+    name: Verify & Scoped Deploy (Google-Native Backend)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install locked dependencies, verify SDK imports, syntax, and unit tests (no deploy)
+        run: |
+          set -euo pipefail
+          npm --prefix functions ci --no-audit --no-fund
+          npm --prefix functions run check
+          npm --prefix functions run verify-sdk
+          npm --prefix functions test
+
+      - name: Verify safety defaults before any deployment
+        run: |
+          set -euo pipefail
+          node - <<'JS'
+          const { resolveConfig } = require("./functions/config.js");
+          const cfg = resolveConfig({});
+          if (cfg.emailEnabled !== false || cfg.emailStatus !== "EMAIL_DISABLED") {
+            throw new Error("Expected email delivery to remain disabled in this migration.");
+          }
+          console.log(JSON.stringify({
+            preflight: "google_backend_defaults",
+            projectId: cfg.projectId,
+            region: cfg.region,
+            emailStatus: cfg.emailStatus,
+            accountDeletionGraceEnabled: cfg.accountDeletionGraceEnabled,
+            accountDeletionProcessingEnabled: cfg.accountDeletionProcessingEnabled,
+            accountDeletionDryRun: cfg.accountDeletionDryRun,
+            cancelledEventCleanupEnabled: cfg.cancelledEventCleanupEnabled,
+            cleanupDryRun: cfg.cleanupDryRun,
+          }));
+          JS
+
+      - name: Stop here when deploy_target is verify_only
+        if: ${{ inputs.deploy_target == 'verify_only' }}
+        run: |
+          echo "Verification passed. No Firebase or Google Cloud resources were modified."
+
+      - name: Guard explicit project confirmation
+        if: ${{ inputs.deploy_target != 'verify_only' }}
+        env:
+          CONFIRM_PROJECT_ID: ${{ inputs.confirm_project_id }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM_PROJECT_ID" != "project-life-1066c" ]; then
+            echo "::error::Deployment aborted: confirm_project_id must equal 'project-life-1066c'."
+            exit 1
+          fi
+
+      - name: Verify GCP auth configuration (secret-safe)
+        if: ${{ inputs.deploy_target != 'verify_only' }}
+        env:
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_DEPLOY_SERVICE_ACCOUNT: ${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}
+        run: |
+          set -euo pipefail
+          MISSING=0
+          if [ -z "${GCP_WORKLOAD_IDENTITY_PROVIDER:-}" ]; then
+            echo "::error::Missing GitHub Secret: GCP_WORKLOAD_IDENTITY_PROVIDER (see GOOGLE_BACKEND_MIGRATION.md)"
+            MISSING=1
+          fi
+          if [ -z "${GCP_DEPLOY_SERVICE_ACCOUNT:-}" ]; then
+            echo "::error::Missing GitHub Secret: GCP_DEPLOY_SERVICE_ACCOUNT (see GOOGLE_BACKEND_MIGRATION.md)"
+            MISSING=1
+          fi
+          if [ "$MISSING" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Workload Identity Federation secrets present (values not printed)."
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        if: ${{ inputs.deploy_target != 'verify_only' }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Install functions production dependencies (locked)
+        if: ${{ inputs.deploy_target == 'functions:airmateApi' || inputs.deploy_target == 'functions:tasks_and_schedulers' || inputs.deploy_target == 'all_functions_scoped' }}
+        run: |
+          set -euo pipefail
+          npm --prefix functions ci --omit=dev --no-audit --no-fund
+
+      - name: Run scoped Firebase deployment
+        if: ${{ inputs.deploy_target != 'verify_only' }}
+        env:
+          DEPLOY_TARGET: ${{ inputs.deploy_target }}
+        run: |
+          set -euo pipefail
+          case "$DEPLOY_TARGET" in
+            firestore:indexes)
+              ONLY="firestore:indexes"
+              ;;
+            firestore:rules)
+              ONLY="firestore:rules"
+              ;;
+            functions:airmateApi)
+              ONLY="functions:airmateApi"
+              ;;
+            functions:tasks_and_schedulers)
+              ONLY="functions:processAccountDeletionTask,functions:reconcileAccountDeletions,functions:cleanupCancelledEvents"
+              ;;
+            all_functions_scoped)
+              ONLY="functions:airmateApi,functions:processAccountDeletionTask,functions:reconcileAccountDeletions,functions:cleanupCancelledEvents,functions:onConversationMessageCreated,functions:onEventAttendeeWritten,functions:onEventUpdated,functions:onEventCommentCreated,functions:onMeetingWritten,functions:onFriendshipCreated,functions:onPostLikeCreated,functions:onReportCreated,functions:onMeetupReminderTick"
+              ;;
+            *)
+              echo "::error::Unsupported deploy_target: $DEPLOY_TARGET"
+              exit 1
+              ;;
+          esac
+          npx --yes firebase-tools deploy --project project-life-1066c --only "$ONLY" --non-interactive
+
+      - name: Write deployment summary
+        if: ${{ inputs.deploy_target != 'verify_only' }}
+        run: |
+          {
+            echo "### AirMate Google-Native Backend Deployment"
+            echo ""
+            echo "- Target: \`${{ inputs.deploy_target }}\`"
+            echo "- Project: \`project-life-1066c\`"
+            echo "- Email status: \`EMAIL_DISABLED\` (no email provider configured)"
+            echo ""
+            echo "Next step: verify \`GET <cloud-run-service-url>/health\` before switching \`AIRMATE_NOTIFICATION_WORKER_URL\`."
+          } >> "$GITHUB_STEP_SUMMARY"

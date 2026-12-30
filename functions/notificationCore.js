@@ -24,8 +24,29 @@ const TERMINAL_OR_ACTIVE_STATUSES = new Set([
   "SKIPPED_PREF",
   "SKIPPED_BLOCKED",
   "SKIPPED_SELF",
+  "SKIPPED_PENDING_DELETION",
   "IN_FLIGHT",
 ]);
+
+const STALE_IN_FLIGHT_MS = 5 * 60 * 1000;
+
+function extractMillisSafe(raw) {
+  if (!raw) return null;
+  if (raw instanceof Date) return Number.isFinite(raw.getTime()) ? raw.getTime() : null;
+  if (typeof raw === "object" && typeof raw.toMillis === "function") {
+    const ms = raw.toMillis();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof raw === "object" && typeof raw.toDate === "function") {
+    const d = raw.toDate();
+    return d instanceof Date && Number.isFinite(d.getTime()) ? d.getTime() : null;
+  }
+  if (typeof raw === "string") {
+    const ms = Date.parse(raw.trim());
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
 
 function truncate(value, maxLen) {
   if (typeof value !== "string") return "";
@@ -146,6 +167,13 @@ async function isBlockedBetween(db, uidA, uidB) {
   return Boolean(aBlocksB.exists || bBlocksA.exists);
 }
 
+async function isPendingDeletionRecipient(db, recipientId) {
+  const snap = await db.collection("accountDeletionRequests").doc(recipientId).get();
+  if (!snap || !snap.exists) return false;
+  const status = String((snap.data() || {}).status || "").toUpperCase();
+  return status === "PENDING" || status === "PROCESSING";
+}
+
 async function loadRecipientPreferences(db, recipientId) {
   const snap = await db
     .collection("users")
@@ -194,16 +222,20 @@ function buildMulticastPayload(tokens, record, dedupeKey) {
 
 /**
  * Core server-side notification delivery pipeline.
- * Validates recipient, self-action exclusion, mutual block check, preferences,
- * transactional idempotency, persistent in-app record write, FCM multicast send,
- * and automatic stale token pruning. Never logs raw FCM tokens.
+ * Validates recipient, self-action exclusion, pending-deletion suppression,
+ * mutual block check, preferences, transactional idempotency (with stale IN_FLIGHT recovery),
+ * persistent in-app record write, FCM multicast send, and automatic stale token pruning.
+ * Never logs raw FCM tokens.
  */
 async function deliverNotification({
   db,
   messaging,
   event,
   nowProvider = () => new Date(),
+  nowMsProvider = () => Date.now(),
   skipBlockCheck = false,
+  allowSelf = false,
+  skipNotificationWrite = false,
 }) {
   if (!event || !event.recipientId) {
     return { status: "INVALID_EVENT", reason: "missing_recipient" };
@@ -223,7 +255,7 @@ async function deliverNotification({
         actorId,
       ]);
 
-  if (actorId && actorId === recipientId) {
+  if (!allowSelf && actorId && actorId === recipientId) {
     return { status: "SKIPPED_SELF", dedupeKey };
   }
 
@@ -231,6 +263,12 @@ async function deliverNotification({
     String(event.type || "").toUpperCase() === "SAFETY" ||
     String(event.category || "").toUpperCase() === "ACCOUNT_SECURITY" ||
     String(event.category || "").toUpperCase() === "SAFETY_UPDATE";
+
+  // Suppress non-safety notifications while recipient account deletion is PENDING or PROCESSING.
+  // Never deletes the recipient's FCM tokens so recovery preserves instant notification delivery.
+  if (!isSafety && (await isPendingDeletionRecipient(db, recipientId))) {
+    return { status: "SKIPPED_PENDING_DELETION", dedupeKey };
+  }
 
   if (!skipBlockCheck && !isSafety && actorId) {
     const blocked = await isBlockedBetween(db, recipientId, actorId);
@@ -245,10 +283,12 @@ async function deliverNotification({
   }
 
   const now = nowProvider();
+  const nowMs = nowMsProvider();
   const logRef = db.collection("notificationDeliveryLogs").doc(dedupeKey);
   const notifRef = db.collection("notifications").doc(dedupeKey);
 
-  // Transactional idempotency claim prevents duplicate writes/sends on function retries.
+  // Transactional idempotency claim prevents duplicate writes/sends on retries
+  // and safely recovers abandoned IN_FLIGHT entries older than 5 minutes.
   let claimed = false;
   let existingStatus = null;
   await db.runTransaction(async (tx) => {
@@ -257,7 +297,15 @@ async function deliverNotification({
       const data = snap.data() || {};
       existingStatus = data.status || "SENT";
       if (TERMINAL_OR_ACTIVE_STATUSES.has(existingStatus)) {
-        return;
+        if (existingStatus === "IN_FLIGHT") {
+          const updatedMs = extractMillisSafe(data.updatedAt) ?? extractMillisSafe(data.createdAt);
+          const isStale = updatedMs !== null && nowMs - updatedMs >= STALE_IN_FLIGHT_MS;
+          if (!isStale) {
+            return;
+          }
+        } else {
+          return;
+        }
       }
       tx.set(
         logRef,
@@ -293,7 +341,9 @@ async function deliverNotification({
   }
 
   const record = buildNotificationRecord({ ...event, dedupeKey }, now);
-  await notifRef.set(record, { merge: false });
+  if (!skipNotificationWrite) {
+    await notifRef.set(record, { merge: false });
+  }
 
   const tokenSnap = await db.collection("users").doc(recipientId).collection("fcmTokens").get();
   const seenTokens = new Set();
@@ -321,15 +371,32 @@ async function deliverNotification({
     return { status: "NO_TOKENS", dedupeKey, notificationWritten: true };
   }
 
-  const payload = buildMulticastPayload(
-    tokenEntries.map((t) => t.token),
-    record,
-    dedupeKey
-  );
+  const FCM_MAX_BATCH_SIZE = 500;
+  let successCount = 0;
+  let failureCount = 0;
+  const staleDocIds = [];
 
-  let response;
   try {
-    response = await messaging.sendEachForMulticast(payload);
+    for (let offset = 0; offset < tokenEntries.length; offset += FCM_MAX_BATCH_SIZE) {
+      const chunk = tokenEntries.slice(offset, offset + FCM_MAX_BATCH_SIZE);
+      const payload = buildMulticastPayload(
+        chunk.map((t) => t.token),
+        record,
+        dedupeKey
+      );
+      const response = await messaging.sendEachForMulticast(payload);
+      const responses = Array.isArray(response && response.responses) ? response.responses : [];
+      responses.forEach((item, index) => {
+        if (item && item.success === false) {
+          const code = item.error && item.error.code;
+          if (isInvalidTokenError(code) && chunk[index]) {
+            staleDocIds.push(chunk[index].docId);
+          }
+        }
+      });
+      successCount += Number(response && response.successCount) || 0;
+      failureCount += Number(response && response.failureCount) || 0;
+    }
   } catch (err) {
     await logRef.set(
       {
@@ -342,17 +409,6 @@ async function deliverNotification({
     throw err;
   }
 
-  const responses = Array.isArray(response && response.responses) ? response.responses : [];
-  const staleDocIds = [];
-  responses.forEach((item, index) => {
-    if (item && item.success === false) {
-      const code = item.error && item.error.code;
-      if (isInvalidTokenError(code) && tokenEntries[index]) {
-        staleDocIds.push(tokenEntries[index].docId);
-      }
-    }
-  });
-
   if (staleDocIds.length > 0) {
     await Promise.all(
       staleDocIds.map((docId) =>
@@ -361,8 +417,6 @@ async function deliverNotification({
     );
   }
 
-  const successCount = Number(response && response.successCount) || 0;
-  const failureCount = Number(response && response.failureCount) || 0;
   const finalStatus =
     failureCount === 0
       ? "SENT"
